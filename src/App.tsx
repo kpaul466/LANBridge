@@ -120,13 +120,17 @@ export default function App() {
           >
             <Download className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Download APK</span>
-            <span className="font-mono text-[11px] opacity-90">v1.0.0</span>
+            <span className="font-mono text-[11px] opacity-90">v1.1.0</span>
           </a>
         </div>
       </header>
 
       {/* Main Content Container */}
-      <main className="relative z-10 mx-auto max-w-6xl px-6 py-8 pb-20">
+      <main
+        className={`relative z-10 mx-auto ${
+          activeTab === 'bridge' ? 'max-w-[1440px] px-4 py-4' : 'max-w-6xl px-6 py-8 pb-20'
+        }`}
+      >
         {/* Keep TransferBridgeView mounted so switching tabs preserves active WebRTC room & peers */}
         <div className={activeTab === 'bridge' ? 'block' : 'hidden'}>
           <TransferBridgeView

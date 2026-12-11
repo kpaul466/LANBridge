@@ -12,8 +12,8 @@ android {
         applicationId = "com.lanbridge.share"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = System.getenv("LANBRIDGE_VERSION_CODE")?.toIntOrNull() ?: 2
+        versionName = System.getenv("LANBRIDGE_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

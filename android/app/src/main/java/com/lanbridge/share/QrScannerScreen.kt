@@ -65,9 +65,17 @@ import com.lanbridge.share.ui.theme.TextSecondary
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
+data class ScannedPairingPayload(
+    val roomCode: String,
+    val githubRepo: String? = null,
+    val latestVersionCode: Int? = null,
+    val latestVersionName: String? = null,
+    val apkUrl: String? = null
+)
+
 @Composable
 fun QrScannerScreen(
-    onRoomCodeScanned: (String) -> Unit,
+    onPairingScanned: (ScannedPairingPayload) -> Unit,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -122,10 +130,10 @@ fun QrScannerScreen(
                                             scanner = scanner,
                                             imageProxy = imageProxy,
                                             onRawValue = { raw ->
-                                                val parsedRoom = extractRoomIdFromQrPayload(raw)
-                                                if (!parsedRoom.isNullOrBlank() && hasDeliveredResult.compareAndSet(false, true)) {
+                                                val parsed = parseQrPairingPayload(raw)
+                                                if (parsed != null && hasDeliveredResult.compareAndSet(false, true)) {
                                                     ContextCompat.getMainExecutor(ctx).execute {
-                                                        onRoomCodeScanned(parsedRoom)
+                                                        onPairingScanned(parsed)
                                                     }
                                                 }
                                             }
@@ -267,19 +275,49 @@ private fun processQrImageProxy(
         }
 }
 
-fun extractRoomIdFromQrPayload(raw: String): String? {
+fun parseQrPairingPayload(raw: String): ScannedPairingPayload? {
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return null
 
-    // Handle intent://pair?room=XXXX#Intent;... and lanbridge://pair?room=XXXX and https://.../?room=XXXX
+    // Handle intent://pair?room=XXXX#Intent;... and lanbridge://pair?room=XXXX and https://user.github.io/repo/?room=XXXX
     val cleanedForUri = trimmed.substringBefore("#Intent;")
     val uri = runCatching { Uri.parse(cleanedForUri) }.getOrNull()
     val queryRoom = uri?.getQueryParameter("room")
     if (!queryRoom.isNullOrBlank()) {
-        return queryRoom.uppercase().filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(16)
+        val cleanRoom = queryRoom.uppercase().filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(16)
+        if (cleanRoom.length < 4) return null
+
+        val ghParam = uri.getQueryParameter("gh")?.takeIf { it.contains("/") }
+            ?: inferGitHubRepoFromUrl(uri)
+        val latestCode = uri.getQueryParameter("latestCode")?.toIntOrNull()
+            ?: uri.getQueryParameter("v")?.toIntOrNull()
+        val latestName = uri.getQueryParameter("latestName")?.takeIf { it.isNotBlank() }
+        val apkUrl = uri.getQueryParameter("apkUrl")?.takeIf { it.startsWith("https://") }
+            ?: ghParam?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
+
+        return ScannedPairingPayload(
+            roomCode = cleanRoom,
+            githubRepo = ghParam,
+            latestVersionCode = latestCode,
+            latestVersionName = latestName,
+            apkUrl = apkUrl
+        )
     }
 
     // Fallback: direct 4–16 character room code
     val direct = trimmed.uppercase().filter { it.isLetterOrDigit() || it == '_' || it == '-' }
-    return if (direct.length in 4..16 && direct == trimmed.uppercase()) direct else null
+    return if (direct.length in 4..16 && direct == trimmed.uppercase()) {
+        ScannedPairingPayload(roomCode = direct)
+    } else {
+        null
+    }
 }
+
+private fun inferGitHubRepoFromUrl(uri: Uri): String? {
+    val host = uri.host?.lowercase() ?: return null
+    if (!host.endsWith(".github.io")) return null
+    val user = host.removeSuffix(".github.io").trim()
+    val repo = uri.pathSegments.firstOrNull()?.trim()
+    return if (user.isNotBlank() && !repo.isNullOrBlank()) "$user/$repo" else null
+}
+

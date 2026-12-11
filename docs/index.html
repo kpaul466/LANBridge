@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>LANBridge</title>
-  <meta name="description" content="Scan the QR code to pair or download LANBridge for Android." />
+  <meta name="description" content="WhatsApp Web style local network & QR peer-to-peer file transfer for Android and desktop." />
   <meta name="theme-color" content="#090D16" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -16,131 +16,195 @@
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js" defer></script>
 </head>
 <body>
-  <div class="ambient ambient--top" aria-hidden="true"></div>
-  <div class="ambient ambient--bottom" aria-hidden="true"></div>
-
-  <!-- Centered single-card QR view when idle; switches to 2-column (QR+Devices left, Transfer+History right) when connected -->
-  <main id="stage" class="stage">
-    <aside class="left-rail">
-      <section class="card qr-card" aria-label="LANBridge QR Pairing">
-        <div class="brand-row">
-          <span class="brand-name">LANBridge</span>
-          <span class="status-text" id="statusText" role="status" aria-live="polite">Scan to pair</span>
+  <div id="appShell" class="wa-shell">
+    <!-- LEFT SIDEBAR: Brand + QR Pairing + Connected Devices List (WhatsApp Web Style) -->
+    <aside class="wa-sidebar" aria-label="QR Pairing and Connected Devices">
+      <header class="wa-sidebar-head">
+        <div class="wa-brand-group">
+          <span class="wa-brand">LANBridge</span>
+          <span id="statusText" class="wa-status" role="status" aria-live="polite">Waiting for scan</span>
         </div>
-
-        <div id="androidHandoff" class="handoff" hidden>
-          <p class="handoff__note">Launch LANBridge or download the Android APK automatically.</p>
-          <div class="handoff__actions">
-            <a id="androidIntentBtn" class="btn btn--primary" href="#">Open App / Download APK</a>
-            <a id="androidDirectApkBtn" class="btn btn--ghost" href="#" download>Direct APK</a>
-          </div>
-        </div>
-
-        <div class="qr-box">
-          <div class="qr-frame">
-            <canvas id="qrCanvas" width="248" height="248" aria-label="LANBridge pairing QR code"></canvas>
-          </div>
-          <div class="room-row">
-            <code id="roomCode" class="room-code">--------</code>
-            <div class="room-actions">
-              <button id="copyLinkBtn" type="button" class="icon-btn" title="Copy pairing link" aria-label="Copy pairing link">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                </svg>
-              </button>
-              <button id="regenerateBtn" type="button" class="icon-btn" title="New QR code" aria-label="Generate new QR code">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polyline points="23 4 23 10 17 10"></polyline>
-                  <polyline points="1 20 1 14 7 14"></polyline>
-                  <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
-                </svg>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <p class="caption">
-          Point your Android camera at the code to open LANBridge or download the APK.
-        </p>
-
-        <a id="apkLink" class="apk-link" href="#" download>
-          Download Android APK · <span id="apkRepoLabel">latest</span>
-        </a>
-      </section>
-
-      <!-- Connected Devices List (Left Side, shown when 1+ devices connect) -->
-      <section id="devicesCard" class="card devices-card" hidden aria-label="Connected Devices">
-        <div class="card-head">
-          <h2>Connected Devices</h2>
-          <span id="peerCountMeta" class="mono-meta">0 online</span>
-        </div>
-        <div class="target-row">
-          <button id="targetAllBtn" type="button" class="device-row device-row--active">
-            <span class="device-row__main">
-              <span class="device-row__name">All Connected Devices</span>
-              <span class="device-row__meta">Broadcast to every peer</span>
-            </span>
-            <span class="device-row__state">Target</span>
+        <div class="wa-icon-actions">
+          <button id="toggleQrBtn" type="button" class="icon-btn" title="Show or hide QR code" aria-label="Toggle QR code">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="7" height="7"></rect>
+              <rect x="14" y="3" width="7" height="7"></rect>
+              <rect x="3" y="14" width="7" height="7"></rect>
+              <path d="M14 14h3v3h-3zM20 14v3h-3M14 20h6"></path>
+            </svg>
+          </button>
+          <button id="copyLinkBtn" type="button" class="icon-btn" title="Copy pairing link" aria-label="Copy pairing link">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+            </svg>
+          </button>
+          <button id="regenerateBtn" type="button" class="icon-btn" title="Generate new QR room" aria-label="Generate new QR room">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <polyline points="1 20 1 14 7 14"></polyline>
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+            </svg>
           </button>
         </div>
-        <ul id="devicesList" class="devices-list"></ul>
+      </header>
+
+      <!-- Android Chrome Handoff Banner (only visible when opened on Android browser) -->
+      <div id="androidHandoff" class="handoff" hidden>
+        <p class="handoff__note">Launch LANBridge to connect immediately or download the latest Android APK.</p>
+        <div class="handoff__actions">
+          <a id="androidIntentBtn" class="btn btn--primary btn--sm" href="#">Open App / Download APK</a>
+          <a id="androidDirectApkBtn" class="btn btn--ghost btn--sm" href="#" download>Direct APK</a>
+        </div>
+      </div>
+
+      <!-- QR Code Panel (Left Sidebar) -->
+      <section id="qrPanel" class="wa-qr-panel" aria-label="Pairing QR Code">
+        <div class="wa-qr-frame">
+          <canvas id="qrCanvas" width="196" height="196" aria-label="LANBridge pairing QR code"></canvas>
+        </div>
+        <div class="wa-room-meta">
+          <div class="wa-room-row">
+            <span class="wa-room-label">Room</span>
+            <code id="roomCode" class="room-code">--------</code>
+          </div>
+          <a id="apkLink" class="apk-link" href="#" download>
+            Android APK · <span id="apkVersionLabel">v1.1.0</span>
+          </a>
+        </div>
       </section>
+
+      <!-- Search Devices Bar -->
+      <div class="wa-search-wrap">
+        <input
+          id="deviceSearchInput"
+          type="search"
+          class="wa-search-input"
+          placeholder="Search connected devices..."
+          aria-label="Search connected devices"
+        />
+      </div>
+
+      <!-- Connected Devices List -->
+      <div class="wa-list-header">
+        <span>Connected Devices</span>
+        <span id="peerCountMeta" class="mono-meta">0 online</span>
+      </div>
+
+      <div class="wa-devices-scroll">
+        <button id="targetAllBtn" type="button" class="wa-chat-row wa-chat-row--active">
+          <span class="wa-avatar wa-avatar--all" aria-hidden="true">ALL</span>
+          <span class="wa-chat-row__body">
+            <span class="wa-chat-row__top">
+              <span class="wa-chat-row__name">All Connected Devices</span>
+              <span id="allCountLabel" class="wa-chat-row__time">0 online</span>
+            </span>
+            <span class="wa-chat-row__sub">Send multiple files to every paired device</span>
+          </span>
+        </button>
+
+        <ul id="devicesList" class="wa-devices-list"></ul>
+
+        <div id="emptyDevicesHint" class="wa-empty-devices">
+          <span class="radar-ring" aria-hidden="true"></span>
+          <p class="wa-empty-devices__title">Waiting for devices to scan QR</p>
+          <p class="wa-empty-devices__sub">
+            Scan with Android Camera or LANBridge App, or open the copied link in another browser.
+          </p>
+        </div>
+      </div>
     </aside>
 
-    <!-- Right Workspace: Multi-File Sharing & Saved File History (shown when connected) -->
-    <section id="transferWorkspace" class="right-workspace" hidden aria-label="File Transfer Workspace">
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2>Send Multiple Files</h2>
-            <p class="card-sub" id="sendTargetSubtitle">Direct bidirectional transfer to all connected devices</p>
+    <!-- RIGHT MAIN PANE: WhatsApp Web Style File Transfer Stream & Composer -->
+    <main id="dropPane" class="wa-main" aria-label="File Transfer Conversation">
+      <div id="dropOverlay" class="wa-drop-overlay" hidden>
+        <div class="wa-drop-overlay__box">
+          <p class="wa-drop-overlay__title">Drop files to send</p>
+          <p class="wa-drop-overlay__sub">Multiple photos, videos, documents, and archives supported</p>
+        </div>
+      </div>
+
+      <!-- Conversation Header -->
+      <header class="wa-chat-head">
+        <div class="wa-chat-head__left">
+          <button id="mobileBackBtn" type="button" class="icon-btn wa-mobile-back" aria-label="Back to devices">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="19" y1="12" x2="5" y2="12"></line>
+              <polyline points="12 19 5 12 12 5"></polyline>
+            </svg>
+          </button>
+          <span id="activeAvatar" class="wa-avatar wa-avatar--all" aria-hidden="true">ALL</span>
+          <div class="wa-chat-head__info">
+            <h1 id="activeChatTitle" class="wa-chat-head__title">All Connected Devices</h1>
+            <p id="activeChatSub" class="wa-chat-head__sub">Scan the QR code on the left to pair your phone</p>
           </div>
+        </div>
+
+        <div class="wa-chat-head__right">
+          <button id="pushUpdateBtn" type="button" class="btn btn--amber btn--sm" hidden>Push App Update</button>
           <span id="speedLabel" class="speed-readout">0.00 MB/s</span>
-        </div>
-
-        <div id="dropZone" class="dropzone" role="button" tabindex="0">
-          <input id="fileInput" type="file" multiple hidden />
-          <p class="dropzone__title">Drop multiple files here or click to select</p>
-          <p class="dropzone__sub">Supports photos, videos, archives, and documents · 64 KB chunked streaming</p>
-          <button id="browseBtn" type="button" class="btn btn--cyan">Select Files</button>
-        </div>
-
-        <div class="queue-bar">
-          <span id="queueMeta" class="mono-meta">0 files queued</span>
-          <div class="queue-bar__actions">
-            <button id="clearQueueBtn" type="button" class="btn btn--ghost btn--sm" hidden>Clear</button>
-            <button id="sendQueueBtn" type="button" class="btn btn--primary btn--sm" disabled>Send Files</button>
+          <div class="tab-strip" role="tablist" aria-label="Filter file history">
+            <button type="button" class="tab-btn tab-btn--active" data-history-tab="all">All</button>
+            <button type="button" class="tab-btn" data-history-tab="received">Received</button>
+            <button type="button" class="tab-btn" data-history-tab="sent">Sent</button>
           </div>
+          <button id="downloadAllBtn" type="button" class="btn btn--cyan btn--sm" hidden>Download All</button>
+          <button id="clearHistoryBtn" type="button" class="btn btn--ghost btn--sm" hidden>Clear</button>
         </div>
+      </header>
 
-        <ul id="queueList" class="item-list"></ul>
+      <!-- Scrollable File Stream (WhatsApp Web Bubbles) -->
+      <section id="chatStream" class="wa-stream" aria-label="File Transfer History">
+        <div id="emptyStreamState" class="wa-welcome">
+          <h2>Ready to transfer files</h2>
+          <p>
+            Scan the QR code on the left with your Android phone. If LANBridge is installed it pairs immediately and checks for updates; otherwise Android downloads the latest APK automatically.
+          </p>
+          <p class="wa-welcome__meta">
+            Transfers are saved to your local browser history · Supports bidirectional multi-file sharing.
+          </p>
+        </div>
+        <ul id="historyList" class="wa-bubble-list"></ul>
+      </section>
+
+      <!-- Staged Multi-File Queue Tray (above composer) -->
+      <div id="stagedTray" class="wa-staged-tray" hidden>
+        <div class="wa-staged-tray__head">
+          <span id="queueMeta" class="mono-meta">0 files selected</span>
+          <button id="clearQueueBtn" type="button" class="link-btn">Clear selection</button>
+        </div>
+        <ul id="queueList" class="wa-staged-chips"></ul>
       </div>
 
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2>Saved File History</h2>
-            <p class="card-sub">Sent and received records saved locally in your browser</p>
-          </div>
-          <div class="history-controls">
-            <button id="downloadAllBtn" type="button" class="btn btn--cyan btn--sm" hidden>Download All</button>
-            <button id="clearHistoryBtn" type="button" class="btn btn--ghost btn--sm" hidden>Clear</button>
-          </div>
-        </div>
+      <!-- Bottom WhatsApp Web Composer Bar -->
+      <footer class="wa-composer">
+        <input id="fileInput" type="file" multiple hidden />
+        <input id="mediaInput" type="file" accept="image/*,video/*" multiple hidden />
 
-        <div class="tab-strip" role="tablist" aria-label="History filter">
-          <button type="button" class="tab-btn tab-btn--active" data-history-tab="all">All</button>
-          <button type="button" class="tab-btn" data-history-tab="received">Received</button>
-          <button type="button" class="tab-btn" data-history-tab="sent">Sent</button>
-        </div>
+        <button id="attachMediaBtn" type="button" class="icon-btn icon-btn--lg" title="Select photos & videos" aria-label="Select photos and videos">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+            <circle cx="8.5" cy="8.5" r="1.5"></circle>
+            <polyline points="21 15 16 10 5 21"></polyline>
+          </svg>
+        </button>
 
-        <ul id="historyList" class="item-list">
-          <li class="empty-item">No transfers recorded yet.</li>
-        </ul>
-      </div>
-    </section>
-  </main>
+        <button id="attachFileBtn" type="button" class="icon-btn icon-btn--lg" title="Select multiple files" aria-label="Select multiple files">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
+          </svg>
+        </button>
+
+        <button id="composerDropTrigger" type="button" class="wa-composer-input">
+          <span id="composerPrompt">Drop files anywhere or click to select multiple files...</span>
+        </button>
+
+        <button id="sendQueueBtn" type="button" class="btn btn--primary wa-send-btn" disabled>
+          Send
+        </button>
+      </footer>
+    </main>
+  </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 

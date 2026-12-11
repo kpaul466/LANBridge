@@ -154,6 +154,133 @@ class SocketTransferManager(
         }
     }
 
+    data class ExternalReceiveHandle(
+        val id: String,
+        val fileName: String,
+        val fileSize: Long,
+        val startedNanos: Long,
+        var receivedBytes: Long,
+        var lastUiUpdateMillis: Long,
+        internal val sink: BufferedOutputStream,
+        internal val displayPath: String,
+        internal val onComplete: () -> Unit,
+        internal val onAbort: () -> Unit
+    )
+
+    fun beginExternalIncoming(
+        transferId: String,
+        rawFileName: String,
+        fileSize: Long,
+        mimeType: String,
+        peerName: String
+    ): ExternalReceiveHandle? {
+        return try {
+            val safeName = sanitizeFileName(rawFileName)
+            val safeMime = mimeType.ifBlank { "application/octet-stream" }
+            addOrUpdateRecord(
+                TransferRecord(
+                    id = transferId,
+                    fileName = safeName,
+                    fileSize = fileSize.coerceAtLeast(0L),
+                    mimeType = safeMime,
+                    peerName = peerName,
+                    direction = TransferDirection.RECEIVED,
+                    progressPercent = 0,
+                    speedMbps = 0.0,
+                    status = TransferStatus.IN_PROGRESS
+                )
+            )
+            val sink = openDownloadSink(safeName, safeMime)
+            ExternalReceiveHandle(
+                id = transferId,
+                fileName = safeName,
+                fileSize = fileSize.coerceAtLeast(0L),
+                startedNanos = System.nanoTime(),
+                receivedBytes = 0L,
+                lastUiUpdateMillis = 0L,
+                sink = BufferedOutputStream(sink.outputStream, CHUNK_SIZE_BYTES),
+                displayPath = sink.displayPath,
+                onComplete = sink.onComplete,
+                onAbort = sink.onAbort
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed opening receive sink for WebRTC file $rawFileName", e)
+            markFailed(transferId, e.message ?: "Failed opening receive folder")
+            null
+        }
+    }
+
+    fun writeExternalIncomingChunk(handle: ExternalReceiveHandle, chunk: ByteArray) {
+        handle.sink.write(chunk)
+        handle.receivedBytes += chunk.size
+        val nowMillis = System.currentTimeMillis()
+        if (nowMillis - handle.lastUiUpdateMillis >= 100L || (handle.fileSize > 0L && handle.receivedBytes >= handle.fileSize)) {
+            handle.lastUiUpdateMillis = nowMillis
+            val elapsedSec = ((System.nanoTime() - handle.startedNanos) / 1_000_000_000.0).coerceAtLeast(0.05)
+            val speedMbps = (handle.receivedBytes / (1024.0 * 1024.0)) / elapsedSec
+            val pct = if (handle.fileSize > 0L) {
+                ((handle.receivedBytes * 100) / handle.fileSize).toInt().coerceIn(0, 100)
+            } else {
+                100
+            }
+            updateProgress(handle.id, pct, speedMbps)
+        }
+    }
+
+    fun finishExternalIncoming(handle: ExternalReceiveHandle) {
+        try {
+            handle.sink.flush()
+            handle.sink.close()
+            handle.onComplete()
+            val elapsedSec = ((System.nanoTime() - handle.startedNanos) / 1_000_000_000.0).coerceAtLeast(0.05)
+            val finalSpeed = (handle.receivedBytes / (1024.0 * 1024.0)) / elapsedSec
+            markCompleted(handle.id, finalSpeed, handle.displayPath)
+        } catch (e: Exception) {
+            handle.onAbort()
+            markFailed(handle.id, e.message ?: "Failed finalizing file")
+        }
+    }
+
+    fun failExternalIncoming(handle: ExternalReceiveHandle, reason: String) {
+        runCatching { handle.sink.close() }
+        runCatching { handle.onAbort() }
+        markFailed(handle.id, reason)
+    }
+
+    fun recordExternalOutgoingStart(
+        transferId: String,
+        fileName: String,
+        fileSize: Long,
+        mimeType: String,
+        peerName: String
+    ) {
+        addOrUpdateRecord(
+            TransferRecord(
+                id = transferId,
+                fileName = sanitizeFileName(fileName),
+                fileSize = fileSize,
+                mimeType = mimeType.ifBlank { "application/octet-stream" },
+                peerName = peerName,
+                direction = TransferDirection.SENT,
+                progressPercent = 0,
+                speedMbps = 0.0,
+                status = TransferStatus.IN_PROGRESS
+            )
+        )
+    }
+
+    fun recordExternalOutgoingProgress(transferId: String, percent: Int, speedMbps: Double) {
+        updateProgress(transferId, percent.coerceIn(0, 100), speedMbps)
+    }
+
+    fun recordExternalOutgoingComplete(transferId: String, speedMbps: Double, peerName: String) {
+        markCompleted(transferId, speedMbps, "Sent to $peerName")
+    }
+
+    fun recordExternalOutgoingFailed(transferId: String, reason: String) {
+        markFailed(transferId, reason)
+    }
+
     fun stopServer() {
         try {
             serverSocket?.close()

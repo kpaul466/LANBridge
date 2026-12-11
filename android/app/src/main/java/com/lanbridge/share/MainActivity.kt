@@ -108,6 +108,8 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var discoveryEngine: LanDiscoveryEngine
     private lateinit var transferManager: SocketTransferManager
+    private lateinit var updateManager: AppUpdateManager
+    private lateinit var webBridgeEngine: WebBridgeEngine
 
     private val _pairedRoomCode = MutableStateFlow<String?>(null)
     private val pairedRoomCode = _pairedRoomCode.asStateFlow()
@@ -121,6 +123,21 @@ class MainActivity : ComponentActivity() {
 
         discoveryEngine = LanDiscoveryEngine(this)
         transferManager = SocketTransferManager(this, discoveryEngine.friendlyDeviceName)
+        updateManager = AppUpdateManager(this)
+        webBridgeEngine = WebBridgeEngine(
+            context = this,
+            localDeviceName = discoveryEngine.friendlyDeviceName,
+            transferManager = transferManager,
+            onUpdatePushReceived = { versionCode, versionName, apkUrl ->
+                updateManager.checkAndPushUpdate(
+                    githubRepo = null,
+                    advertisedVersionCode = versionCode,
+                    advertisedVersionName = versionName,
+                    advertisedApkUrl = apkUrl,
+                    autoDownload = true
+                )
+            }
+        )
 
         handleIncomingIntent(intent)
 
@@ -133,9 +150,17 @@ class MainActivity : ComponentActivity() {
                 LanBridgeRootScreen(
                     discoveryEngine = discoveryEngine,
                     transferManager = transferManager,
+                    webBridgeEngine = webBridgeEngine,
+                    updateManager = updateManager,
                     pairedRoomFlow = pairedRoomCode,
                     stagedUrisFlow = stagedShareUris,
-                    onUpdatePairedRoom = { _pairedRoomCode.value = it },
+                    onPairingScanned = { payload ->
+                        activatePairedSession(payload)
+                    },
+                    onDisconnectPairedRoom = {
+                        _pairedRoomCode.value = null
+                        webBridgeEngine.disconnect()
+                    },
                     onAddStagedUris = { added ->
                         _stagedShareUris.update { existing -> (existing + added).distinct() }
                     },
@@ -155,20 +180,49 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        webBridgeEngine.destroy()
+        updateManager.destroy()
         discoveryEngine.destroy()
         transferManager.destroy()
         super.onDestroy()
     }
 
+    private fun activatePairedSession(payload: ScannedPairingPayload) {
+        val room = payload.roomCode.uppercase()
+        _pairedRoomCode.value = room
+        webBridgeEngine.connectToRoom(room)
+        updateManager.checkAndPushUpdate(
+            githubRepo = payload.githubRepo,
+            advertisedVersionCode = payload.latestVersionCode,
+            advertisedVersionName = payload.latestVersionName,
+            advertisedApkUrl = payload.apkUrl,
+            autoDownload = true
+        )
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
 
-        // 1. Handle lanbridge://pair?room=<ROOM_ID> deep link
+        // 1. Handle lanbridge://pair?room=<ROOM_ID>&gh=<USER/REPO>&latestCode=<N>&latestName=<VER> deep link
         val dataUri: Uri? = intent.data
         if (dataUri != null && dataUri.scheme == "lanbridge" && dataUri.host == "pair") {
             val room = dataUri.getQueryParameter("room")
             if (!room.isNullOrBlank()) {
-                _pairedRoomCode.value = room.uppercase()
+                val gh = dataUri.getQueryParameter("gh")?.takeIf { it.contains("/") }
+                val latestCode = dataUri.getQueryParameter("latestCode")?.toIntOrNull()
+                    ?: dataUri.getQueryParameter("v")?.toIntOrNull()
+                val latestName = dataUri.getQueryParameter("latestName")?.takeIf { it.isNotBlank() }
+                val apkUrl = dataUri.getQueryParameter("apkUrl")?.takeIf { it.startsWith("https://") }
+                    ?: gh?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
+                activatePairedSession(
+                    ScannedPairingPayload(
+                        roomCode = room.uppercase(),
+                        githubRepo = gh,
+                        latestVersionCode = latestCode,
+                        latestVersionName = latestName,
+                        apkUrl = apkUrl
+                    )
+                )
             }
         }
 
@@ -208,9 +262,12 @@ class MainActivity : ComponentActivity() {
 private fun LanBridgeRootScreen(
     discoveryEngine: LanDiscoveryEngine,
     transferManager: SocketTransferManager,
+    webBridgeEngine: WebBridgeEngine,
+    updateManager: AppUpdateManager,
     pairedRoomFlow: kotlinx.coroutines.flow.StateFlow<String?>,
     stagedUrisFlow: kotlinx.coroutines.flow.StateFlow<List<Uri>>,
-    onUpdatePairedRoom: (String?) -> Unit,
+    onPairingScanned: (ScannedPairingPayload) -> Unit,
+    onDisconnectPairedRoom: () -> Unit,
     onAddStagedUris: (List<Uri>) -> Unit,
     onRemoveStagedUri: (Uri) -> Unit,
     onClearStagedUris: () -> Unit
@@ -223,11 +280,15 @@ private fun LanBridgeRootScreen(
     val transfers by transferManager.transfers.collectAsState()
     val receiveFolderLabel by transferManager.receiveFolderLabel.collectAsState()
     val receiveFolderUri by transferManager.receiveFolderUri.collectAsState()
+    val webPeers by webBridgeEngine.webPeers.collectAsState()
+    val webStatus by webBridgeEngine.connectionState.collectAsState()
+    val updateState by updateManager.state.collectAsState()
     val pairedRoom by pairedRoomFlow.collectAsState()
     val stagedUris by stagedUrisFlow.collectAsState()
 
     var showQrScanner by remember { mutableStateOf(false) }
     var directSendTarget by remember { mutableStateOf<LanDevice?>(null) }
+    var directWebPeerTarget by remember { mutableStateOf<WebPeerDevice?>(null) }
     var historyTabIndex by remember { mutableIntStateOf(0) } // 0 = Received, 1 = Sent
 
     val requiredPermissions = remember { buildRequiredRuntimePermissions() }
@@ -262,14 +323,16 @@ private fun LanBridgeRootScreen(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            val target = directSendTarget
-            if (target != null) {
-                transferManager.sendFiles(target, uris)
-            } else {
-                onAddStagedUris(uris)
+            val lanTarget = directSendTarget
+            val webTarget = directWebPeerTarget
+            when {
+                lanTarget != null -> transferManager.sendFiles(lanTarget, uris)
+                webTarget != null -> webBridgeEngine.sendFilesToWebPeer(webTarget.peerId, uris)
+                else -> onAddStagedUris(uris)
             }
         }
         directSendTarget = null
+        directWebPeerTarget = null
     }
 
     // Manual Receive Folder Picker via Storage Access Framework
@@ -287,8 +350,8 @@ private fun LanBridgeRootScreen(
 
     if (showQrScanner) {
         QrScannerScreen(
-            onRoomCodeScanned = { code ->
-                onUpdatePairedRoom(code)
+            onPairingScanned = { payload ->
+                onPairingScanned(payload)
                 showQrScanner = false
             },
             onClose = { showQrScanner = false }
@@ -403,12 +466,37 @@ private fun LanBridgeRootScreen(
                 }
             }
 
-            // Paired Web/QR Session Banner
+            // App Update Push Banner (auto-checked after scanning QR or pushed from Web Portal)
+            if (updateState.status != UpdateStateStatus.IDLE && updateState.status != UpdateStateStatus.UP_TO_DATE) {
+                item {
+                    AppUpdateBannerCard(
+                        state = updateState,
+                        onDownloadNow = { updateManager.startDownloadNow() },
+                        onInstallNow = { updateManager.launchApkInstaller() },
+                        onDismiss = { updateManager.dismissNotice() }
+                    )
+                }
+            }
+
+            // Paired Web/QR Session Banner & Connected Web Peers
             if (!pairedRoom.isNullOrBlank()) {
                 item {
                     PairedRoomCard(
                         roomCode = pairedRoom!!,
-                        onClear = { onUpdatePairedRoom(null) }
+                        connectionStatus = webStatus,
+                        webPeers = webPeers,
+                        stagedCount = stagedUris.size,
+                        onSendToWebPeer = { peer ->
+                            if (stagedUris.isNotEmpty()) {
+                                webBridgeEngine.sendFilesToWebPeer(peer.peerId, stagedUris)
+                                onClearStagedUris()
+                            } else {
+                                directSendTarget = null
+                                directWebPeerTarget = peer
+                                filePickerLauncher.launch(arrayOf("*/*"))
+                            }
+                        },
+                        onClear = onDisconnectPairedRoom
                     )
                 }
             }
@@ -427,26 +515,36 @@ private fun LanBridgeRootScreen(
             item {
                 SelectFilesCard(
                     stagedUris = stagedUris,
-                    devices = devices,
+                    totalConnectedCount = devices.size + webPeers.size,
                     resolveDisplayName = { uri -> queryDisplayName(context, uri) },
                     onPickMedia = {
                         directSendTarget = null
+                        directWebPeerTarget = null
                         filePickerLauncher.launch(arrayOf("image/*", "video/*"))
                     },
                     onPickDocuments = {
                         directSendTarget = null
+                        directWebPeerTarget = null
                         filePickerLauncher.launch(arrayOf("application/pdf", "text/*", "application/*"))
                     },
                     onPickAnyFiles = {
                         directSendTarget = null
+                        directWebPeerTarget = null
                         filePickerLauncher.launch(arrayOf("*/*"))
                     },
                     onRemoveUri = onRemoveStagedUri,
                     onClearAll = onClearStagedUris,
                     onSendToAllDevices = {
-                        if (stagedUris.isNotEmpty() && devices.isNotEmpty()) {
-                            transferManager.sendFilesToMultipleDevices(devices, stagedUris)
-                            onClearStagedUris()
+                        if (stagedUris.isNotEmpty()) {
+                            if (devices.isNotEmpty()) {
+                                transferManager.sendFilesToMultipleDevices(devices, stagedUris)
+                            }
+                            if (webPeers.isNotEmpty()) {
+                                webBridgeEngine.sendFilesToWebPeer(null, stagedUris)
+                            }
+                            if (devices.isNotEmpty() || webPeers.isNotEmpty()) {
+                                onClearStagedUris()
+                            }
                         }
                     }
                 )
@@ -675,7 +773,7 @@ private fun ReceiveFolderCard(
 @Composable
 private fun SelectFilesCard(
     stagedUris: List<Uri>,
-    devices: List<LanDevice>,
+    totalConnectedCount: Int,
     resolveDisplayName: (Uri) -> String,
     onPickMedia: () -> Unit,
     onPickDocuments: () -> Unit,
@@ -776,7 +874,7 @@ private fun SelectFilesCard(
 
             Button(
                 onClick = onSendToAllDevices,
-                enabled = devices.isNotEmpty(),
+                enabled = totalConnectedCount > 0,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
@@ -785,10 +883,10 @@ private fun SelectFilesCard(
                 )
             ) {
                 Text(
-                    text = if (devices.isEmpty()) {
-                        "Waiting for a nearby LAN device (${stagedUris.size} queued)"
+                    text = if (totalConnectedCount == 0) {
+                        "Scan QR or open LANBridge on another device (${stagedUris.size} queued)"
                     } else {
-                        "Send ${stagedUris.size} ${if (stagedUris.size == 1) "File" else "Files"} to All (${devices.size})"
+                        "Send ${stagedUris.size} ${if (stagedUris.size == 1) "File" else "Files"} to All ($totalConnectedCount)"
                     },
                     fontWeight = FontWeight.SemiBold
                 )
@@ -872,38 +970,182 @@ private fun PermissionOnboardingCard(
 }
 
 @Composable
-private fun PairedRoomCard(
-    roomCode: String,
-    onClear: () -> Unit
+private fun AppUpdateBannerCard(
+    state: AppUpdateState,
+    onDownloadNow: () -> Unit,
+    onInstallNow: () -> Unit,
+    onDismiss: () -> Unit
 ) {
-    GlassCard(borderColor = CyanBorderGlow) {
+    val accent = when (state.status) {
+        UpdateStateStatus.ERROR -> RoseError
+        UpdateStateStatus.READY_TO_INSTALL -> EmeraldSuccess
+        else -> AmberScanning
+    }
+
+    GlassCard(borderColor = accent.copy(alpha = 0.45f)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Paired QR Session Active",
+                    text = when (state.status) {
+                        UpdateStateStatus.CHECKING -> "Checking App Version"
+                        UpdateStateStatus.DOWNLOADING -> "Downloading Update v${state.latestVersionName}"
+                        UpdateStateStatus.READY_TO_INSTALL -> "Update v${state.latestVersionName} Ready"
+                        UpdateStateStatus.ERROR -> "Update Notice"
+                        else -> "Update v${state.latestVersionName} Available"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    color = TextPrimary
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = state.message ?: "Installed v${state.installedVersionName} (Build ${state.installedVersionCode})",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = ElectricCyan
+                    color = TextSecondary
+                )
+            }
+            if (state.status != UpdateStateStatus.DOWNLOADING) {
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Dismiss update notice",
+                        tint = TextSecondary
+                    )
+                }
+            }
+        }
+
+        if (state.status == UpdateStateStatus.DOWNLOADING) {
+            Spacer(modifier = Modifier.height(12.dp))
+            LinearProgressIndicator(
+                progress = { state.downloadProgress / 100f },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(CircleShape),
+                color = ElectricCyan,
+                trackColor = HairlineBorder
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "${state.downloadProgress}% downloaded",
+                style = MaterialTheme.typography.labelMedium,
+                color = ElectricCyan
+            )
+        } else if (state.status == UpdateStateStatus.UPDATE_AVAILABLE || state.status == UpdateStateStatus.ERROR) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Button(
+                onClick = onDownloadNow,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ElectricCyan,
+                    contentColor = Color(0xFF06131F)
+                )
+            ) {
+                Text(text = "Download & Install v${state.latestVersionName}", fontWeight = FontWeight.SemiBold)
+            }
+        } else if (state.status == UpdateStateStatus.READY_TO_INSTALL) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Button(
+                onClick = onInstallNow,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = EmeraldSuccess,
+                    contentColor = Color(0xFF041A12)
+                )
+            ) {
+                Text(text = "Install Update Now", fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PairedRoomCard(
+    roomCode: String,
+    connectionStatus: String,
+    webPeers: List<WebPeerDevice>,
+    stagedCount: Int,
+    onSendToWebPeer: (WebPeerDevice) -> Unit,
+    onClear: () -> Unit
+) {
+    GlassCard(borderColor = if (webPeers.isNotEmpty()) EmeraldSuccess.copy(alpha = 0.45f) else CyanBorderGlow) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = connectionStatus,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (webPeers.isNotEmpty()) EmeraldSuccess else ElectricCyan
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "ROOM $roomCode",
+                    text = "ROOM $roomCode · v${BuildConfig.VERSION_NAME}",
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 20.sp,
-                    letterSpacing = 2.sp,
+                    fontSize = 18.sp,
+                    letterSpacing = 1.5.sp,
                     color = TextPrimary
                 )
             }
             IconButton(onClick = onClear) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
-                    contentDescription = "Clear paired room",
+                    contentDescription = "Disconnect paired room",
                     tint = TextSecondary
                 )
+            }
+        }
+
+        if (webPeers.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                webPeers.forEach { peer ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(ObsidianCanvas.copy(alpha = 0.72f))
+                            .border(1.dp, EmeraldSuccess.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                            .clickable { onSendToWebPeer(peer) }
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = peer.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${peer.platform} · WebRTC Connected",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = EmeraldSuccess
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { onSendToWebPeer(peer) },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = if (stagedCount > 0) "Send ($stagedCount)" else "Send",
+                                color = ElectricCyan,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
             }
         }
     }

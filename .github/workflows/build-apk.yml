@@ -18,6 +18,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Compute Monotonic App Version
+        id: version
+        shell: bash
+        run: |
+          VERSION_CODE=$((GITHUB_RUN_NUMBER + 1))
+          VERSION_NAME="1.1.${GITHUB_RUN_NUMBER}"
+          echo "LANBRIDGE_VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "LANBRIDGE_VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Building LANBridge v${VERSION_NAME} (code ${VERSION_CODE})"
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -80,7 +92,7 @@ jobs:
         working-directory: android
         run: ./gradlew assembleDebug assembleRelease --no-daemon
 
-      - name: Package app-release.apk
+      - name: Package app-release.apk & version.json
         shell: bash
         run: |
           mkdir -p dist
@@ -89,20 +101,33 @@ jobs:
           else
             cp android/app/build/outputs/apk/debug/app-debug.apk dist/app-release.apk
           fi
-          ls -lh dist/app-release.apk
+          cat <<EOF > dist/version.json
+          {
+            "versionCode": ${{ steps.version.outputs.version_code }},
+            "versionName": "${{ steps.version.outputs.version_name }}",
+            "apkUrl": "https://github.com/${{ github.repository }}/releases/latest/download/app-release.apk",
+            "commit": "${{ github.sha }}"
+          }
+          EOF
+          ls -lh dist/app-release.apk dist/version.json
 
       - name: Create or Update Latest GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: LANBridge Android APK (Latest)
+          name: LANBridge Android APK v${{ steps.version.outputs.version_name }}
           body: |
             Automated build of **LANBridge** for Android (API 26–35).
 
+            - **Version:** `v${{ steps.version.outputs.version_name }}` (Build `${{ steps.version.outputs.version_code }}`)
             - **Direct APK Download:** `app-release.apk`
             - **Commit:** `${{ github.sha }}`
-            - **Features:** Local mDNS discovery (`_lanbridge._tcp.`), 64 KB TCP socket streaming to `Downloads/LANBridge/`, CameraX + ML Kit QR scanner, and `lanbridge://pair` deep links.
+            - **Features:** WebRTC QR browser pairing, Local mDNS discovery (`_lanbridge._tcp.`), 64 KB streaming, custom receive folder, system Share Sheet, saved history, and automatic post-scan update checks.
+
+            <!-- LANBRIDGE_VERSION:{"versionCode":${{ steps.version.outputs.version_code }},"versionName":"${{ steps.version.outputs.version_name }}"} -->
           draft: false
           prerelease: false
           make_latest: true
-          files: dist/app-release.apk
+          files: |
+            dist/app-release.apk
+            dist/version.json

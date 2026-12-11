@@ -15,27 +15,35 @@ interface AndroidArchitectureViewProps {
 
 const MODULES = [
   {
-    title: 'Share Sheet, File Picker & Onboarding',
-    file: 'android/app/src/main/java/com/lanbridge/share/MainActivity.kt',
+    title: 'WebRTC QR Bridge & Connected Devices',
+    file: 'android/app/src/main/java/com/lanbridge/share/WebBridgeEngine.kt',
+    icon: Radio,
+    detail:
+      'Joins the exact Trystero WebRTC room immediately after scanning the QR code so the phone appears in the desktop Connected Devices list and exchanges multiple files bidirectionally.',
+    specs: 'Trystero WebRTC · 64 KB Streaming · Bidirectional',
+  },
+  {
+    title: 'Post-Scan Version Check & Auto-Update Push',
+    file: 'android/app/src/main/java/com/lanbridge/share/AppUpdateManager.kt',
     icon: ShieldCheck,
+    detail:
+      'Compares installed BuildConfig.VERSION_CODE against the scanned QR payload and GitHub Releases API, downloads newer APKs with live progress, and launches Android’s installer via FileProvider.',
+    specs: 'FileProvider · GitHub Releases API · Auto Push',
+  },
+  {
+    title: 'Share Sheet, File Pickers & Receive Folder',
+    file: 'android/app/src/main/java/com/lanbridge/share/MainActivity.kt',
+    icon: Cpu,
     detail:
       'Registers in Android’s system Share menu (ACTION_SEND & ACTION_SEND_MULTIPLE), provides in-app Photos/Video, Documents, and Any Files selectors, and handles lanbridge://pair deep links.',
     specs: 'API 26–35 · System Share Sheet · Material 3',
-  },
-  {
-    title: 'mDNS Wi-Fi Discovery Engine',
-    file: 'android/app/src/main/java/com/lanbridge/share/LanDiscoveryEngine.kt',
-    icon: Radio,
-    detail:
-      'Holds a WifiManager.MulticastLock so mDNS packets survive Android Doze/power management. Broadcasts and sequentially resolves _lanbridge._tcp. peers on the local subnet.',
-    specs: 'NsdManager · MulticastLock · StateFlow',
   },
   {
     title: 'TCP Streaming, Custom Folder & Saved History',
     file: 'android/app/src/main/java/com/lanbridge/share/SocketTransferManager.kt',
     icon: HardDriveDownload,
     detail:
-      'Streams 64 KB chunks over an embedded ServerSocket directly into a user-configured SAF folder (or Downloads/LANBridge) and persists Sent/Received transfer history across restarts.',
+      'Streams 64 KB chunks over an embedded ServerSocket or WebRTC bridge directly into a user-configured SAF folder (or Downloads/LANBridge) and persists Sent/Received transfer history.',
     specs: '64 KB Chunks · SAF Folder Picker · Saved History',
   },
   {
@@ -43,24 +51,16 @@ const MODULES = [
     file: 'android/app/src/main/java/com/lanbridge/share/QrScannerScreen.kt',
     icon: Camera,
     detail:
-      'Live CameraX PreviewView paired with Google ML Kit Barcode Scanning (FORMAT_QR_CODE), flashlight toggle, framing reticle, and intent:// / lanbridge:// URI extraction.',
+      'Live CameraX PreviewView paired with Google ML Kit Barcode Scanning (FORMAT_QR_CODE), flashlight toggle, framing reticle, and room + version metadata extraction.',
     specs: 'CameraX 1.4.1 · ML Kit 17.3.0',
   },
   {
-    title: 'Automated GitHub Actions APK Release',
+    title: 'Automated GitHub Actions APK & Version CI',
     file: '.github/workflows/build-apk.yml',
     icon: GitBranch,
     detail:
-      'Builds with JDK 17 + Android SDK, caches Gradle dependencies, signs with a PKCS12 keystore, renames to app-release.apk, and updates the permanent latest GitHub Release.',
-    specs: 'JDK 17 · Gradle 8.10.2 · gh-release@v2',
-  },
-  {
-    title: 'Cyber-Minimalist Material 3 Theme',
-    file: 'android/app/src/main/java/com/lanbridge/share/ui/theme/Theme.kt',
-    icon: Cpu,
-    detail:
-      'Shared visual constitution matching the web portal: Obsidian Canvas (#090D16), Frosted Slate (#111827), Electric Cyan (#38BDF8), Indigo-Cyan gradient, and 20dp rounded cards.',
-    specs: 'Compose BOM 2024.12.01 · Dark Scheme',
+      'Computes a monotonically increasing versionCode per build, signs app-release.apk, publishes version.json + release metadata, and updates the permanent latest GitHub Release.',
+    specs: 'JDK 17 · Gradle 8.10.2 · version.json',
   },
 ];
 

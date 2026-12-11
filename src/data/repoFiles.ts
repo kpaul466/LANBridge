@@ -10,6 +10,7 @@ import androidGradleProperties from '../../android/gradle.properties?raw';
 import androidAppGradle from '../../android/app/build.gradle.kts?raw';
 import androidProguard from '../../android/app/proguard-rules.pro?raw';
 import androidManifest from '../../android/app/src/main/AndroidManifest.xml?raw';
+import androidFilePathsXml from '../../android/app/src/main/res/xml/file_paths.xml?raw';
 import androidStringsXml from '../../android/app/src/main/res/values/strings.xml?raw';
 import androidThemesXml from '../../android/app/src/main/res/values/themes.xml?raw';
 import androidLauncherBg from '../../android/app/src/main/res/drawable/ic_launcher_background.xml?raw';
@@ -19,6 +20,8 @@ import androidLauncherRound from '../../android/app/src/main/res/mipmap-anydpi-v
 import mainActivityKt from '../../android/app/src/main/java/com/lanbridge/share/MainActivity.kt?raw';
 import lanDiscoveryEngineKt from '../../android/app/src/main/java/com/lanbridge/share/LanDiscoveryEngine.kt?raw';
 import socketTransferManagerKt from '../../android/app/src/main/java/com/lanbridge/share/SocketTransferManager.kt?raw';
+import webBridgeEngineKt from '../../android/app/src/main/java/com/lanbridge/share/WebBridgeEngine.kt?raw';
+import appUpdateManagerKt from '../../android/app/src/main/java/com/lanbridge/share/AppUpdateManager.kt?raw';
 import qrScannerScreenKt from '../../android/app/src/main/java/com/lanbridge/share/QrScannerScreen.kt?raw';
 import themeKt from '../../android/app/src/main/java/com/lanbridge/share/ui/theme/Theme.kt?raw';
 import readmeMd from '../../README.md?raw';
@@ -36,14 +39,14 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: '.github/workflows/build-apk.yml',
     category: 'CI/CD & Docs',
     language: 'yaml',
-    summary: 'Automated JDK 17 + Android SDK 35 APK builder, signer, and GitHub Releases publisher.',
+    summary: 'Automated JDK 17 + Android SDK 35 APK builder with monotonic versionCode, version.json, and GitHub Releases publisher.',
     content: buildApkYml,
   },
   {
     path: '.github/workflows/deploy-pages.yml',
     category: 'CI/CD & Docs',
     language: 'yaml',
-    summary: 'Automated GitHub Actions deployment of /docs QR homepage to GitHub Pages.',
+    summary: 'Automated GitHub Actions deployment of /docs portal to GitHub Pages.',
     content: deployPagesYml,
   },
   {
@@ -57,21 +60,21 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'docs/index.html',
     category: 'GitHub Pages Web',
     language: 'html',
-    summary: 'Minimal single-page GitHub Pages QR pairing portal.',
+    summary: 'WhatsApp Web style split-pane GitHub Pages portal with QR sidebar, Connected Devices list, and file bubble stream.',
     content: docsIndexHtml,
   },
   {
     path: 'docs/style.css',
     category: 'GitHub Pages Web',
     language: 'css',
-    summary: 'Single-screen Cyber-Minimalist Glass & Slate styles.',
+    summary: 'Full-viewport WhatsApp Web split layout in Cyber-Minimalist Glass & Slate aesthetic.',
     content: docsStyleCss,
   },
   {
     path: 'docs/app.js',
     category: 'GitHub Pages Web',
     language: 'javascript',
-    summary: 'Zero-blocking QR renderer, dynamic GitHub APK URL detection, and lazy WebRTC bridge.',
+    summary: 'QR renderer, dual WebRTC + BroadcastChannel discovery, saved file history, and post-scan Android update push.',
     content: docsAppJs,
   },
   {
@@ -106,7 +109,7 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'android/app/build.gradle.kts',
     category: 'Android Kotlin & Compose',
     language: 'kotlin',
-    summary: 'App module targeting API 26–35 with Material 3, CameraX, ML Kit, and CI signing.',
+    summary: 'App module targeting API 26–35 with CI versionCode/versionName, Material 3, CameraX, ML Kit, and DocumentFile.',
     content: androidAppGradle,
   },
   {
@@ -120,15 +123,36 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'android/app/src/main/AndroidManifest.xml',
     category: 'Android Kotlin & Compose',
     language: 'xml',
-    summary: 'Wi-Fi, Multicast, Nearby Devices, Camera permissions and lanbridge://pair deep link.',
+    summary: 'Permissions, FileProvider for APK updates, lanbridge://pair deep link, and Android Share Sheet filters.',
     content: androidManifest,
+  },
+  {
+    path: 'android/app/src/main/res/xml/file_paths.xml',
+    category: 'Android Kotlin & Compose',
+    language: 'xml',
+    summary: 'FileProvider cache path configuration for launching downloaded APK updates.',
+    content: androidFilePathsXml,
   },
   {
     path: 'android/app/src/main/java/com/lanbridge/share/MainActivity.kt',
     category: 'Android Kotlin & Compose',
     language: 'kotlin',
-    summary: 'Deep link handler, permission onboarding, radar UI, active transfers, and history tabs.',
+    summary: 'Deep link & Share Sheet handler, WebRTC bridge, auto-update banner, custom receive folder, file selectors, and history.',
     content: mainActivityKt,
+  },
+  {
+    path: 'android/app/src/main/java/com/lanbridge/share/WebBridgeEngine.kt',
+    category: 'Android Kotlin & Compose',
+    language: 'kotlin',
+    summary: 'Embedded Trystero WebRTC bridge connecting the Android app directly into the desktop browser room after scanning QR.',
+    content: webBridgeEngineKt,
+  },
+  {
+    path: 'android/app/src/main/java/com/lanbridge/share/AppUpdateManager.kt',
+    category: 'Android Kotlin & Compose',
+    language: 'kotlin',
+    summary: 'Checks installed versionCode after scanning QR or WebRTC push, downloads newer APK, and launches system installer.',
+    content: appUpdateManagerKt,
   },
   {
     path: 'android/app/src/main/java/com/lanbridge/share/LanDiscoveryEngine.kt',
@@ -141,14 +165,14 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'android/app/src/main/java/com/lanbridge/share/SocketTransferManager.kt',
     category: 'Android Kotlin & Compose',
     language: 'kotlin',
-    summary: 'Embedded ServerSocket, 64 KB binary framing protocol, and MediaStore Downloads streaming.',
+    summary: 'Embedded ServerSocket, 64 KB binary framing, manual SAF receive folder, WebRTC receive hooks, and saved history.',
     content: socketTransferManagerKt,
   },
   {
     path: 'android/app/src/main/java/com/lanbridge/share/QrScannerScreen.kt',
     category: 'Android Kotlin & Compose',
     language: 'kotlin',
-    summary: 'CameraX + ML Kit real-time QR code scanner with torch control and URI parser.',
+    summary: 'CameraX + ML Kit QR scanner parsing room code, GitHub repo, and latest APK version metadata.',
     content: qrScannerScreenKt,
   },
   {
