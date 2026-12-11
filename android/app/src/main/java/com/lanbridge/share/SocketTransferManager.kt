@@ -1,0 +1,455 @@
+package com.lanbridge.share
+
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.UUID
+
+enum class TransferDirection {
+    SENT,
+    RECEIVED
+}
+
+enum class TransferStatus {
+    IN_PROGRESS,
+    COMPLETED,
+    FAILED
+}
+
+data class TransferRecord(
+    val id: String = UUID.randomUUID().toString(),
+    val fileName: String,
+    val fileSize: Long,
+    val mimeType: String,
+    val peerName: String,
+    val direction: TransferDirection,
+    val progressPercent: Int = 0,
+    val speedMbps: Double = 0.0,
+    val status: TransferStatus = TransferStatus.IN_PROGRESS,
+    val savedLocation: String? = null,
+    val errorMessage: String? = null,
+    val timestampMillis: Long = System.currentTimeMillis()
+)
+
+class SocketTransferManager(
+    context: Context,
+    private val localDeviceName: String
+) {
+    companion object {
+        private const val TAG = "SocketTransferManager"
+        private const val CHUNK_SIZE_BYTES = 64 * 1024 // 64 KB streaming buffer
+        private const val CONNECT_TIMEOUT_MS = 10_000
+        private const val MAX_HEADER_BYTES = 64 * 1024
+        private const val SUBDIR_NAME = "LANBridge"
+    }
+
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private var serverSocket: ServerSocket? = null
+
+    private val _listeningPort = MutableStateFlow(0)
+    val listeningPort: StateFlow<Int> = _listeningPort.asStateFlow()
+
+    private val _transfers = MutableStateFlow<List<TransferRecord>>(emptyList())
+    val transfers: StateFlow<List<TransferRecord>> = _transfers.asStateFlow()
+
+    fun startServer(onPortReady: (Int) -> Unit) {
+        scope.launch {
+            try {
+                stopServer()
+                val socket = ServerSocket(0).apply {
+                    reuseAddress = true
+                }
+                serverSocket = socket
+                val assignedPort = socket.localPort
+                _listeningPort.value = assignedPort
+                onPortReady(assignedPort)
+                Log.d(TAG, "Embedded TCP file server listening on port $assignedPort")
+
+                while (isActive && !socket.isClosed) {
+                    val client = try {
+                        socket.accept()
+                    } catch (e: Exception) {
+                        if (!socket.isClosed) {
+                            Log.w(TAG, "ServerSocket accept interrupted", e)
+                        }
+                        break
+                    }
+                    launch { handleIncomingClient(client) }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to start TCP ServerSocket", e)
+            }
+        }
+    }
+
+    fun sendFiles(targetDevice: LanDevice, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        scope.launch {
+            for (uri in uris) {
+                sendSingleFile(targetDevice, uri)
+            }
+        }
+    }
+
+    fun stopServer() {
+        try {
+            serverSocket?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error closing ServerSocket", e)
+        }
+        serverSocket = null
+        _listeningPort.value = 0
+    }
+
+    fun destroy() {
+        stopServer()
+        scope.cancel()
+    }
+
+    private fun sendSingleFile(target: LanDevice, uri: Uri) {
+        val meta = queryUriMetadata(uri)
+        val transferId = UUID.randomUUID().toString()
+
+        addOrUpdateRecord(
+            TransferRecord(
+                id = transferId,
+                fileName = meta.fileName,
+                fileSize = meta.fileSize,
+                mimeType = meta.mimeType,
+                peerName = target.displayName,
+                direction = TransferDirection.SENT,
+                progressPercent = 0,
+                speedMbps = 0.0,
+                status = TransferStatus.IN_PROGRESS
+            )
+        )
+
+        try {
+            Socket().use { socket ->
+                socket.tcpNoDelay = true
+                socket.connect(InetSocketAddress(target.hostAddress, target.port), CONNECT_TIMEOUT_MS)
+
+                val dataOut = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), CHUNK_SIZE_BYTES))
+
+                val headerJson = JSONObject().apply {
+                    put("fileName", meta.fileName)
+                    put("fileSize", meta.fileSize)
+                    put("mimeType", meta.mimeType)
+                    put("senderName", localDeviceName)
+                }.toString().toByteArray(Charsets.UTF_8)
+
+                // Binary framing protocol: [4-byte HeaderLength][UTF-8 JSON Header][Raw File Stream]
+                dataOut.writeInt(headerJson.size)
+                dataOut.write(headerJson)
+
+                val inputStream = appContext.contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Cannot open selected file stream")
+
+                val buffer = ByteArray(CHUNK_SIZE_BYTES)
+                var totalSent = 0L
+                val startedNanos = System.nanoTime()
+                var lastUiUpdateMillis = 0L
+
+                BufferedInputStream(inputStream, CHUNK_SIZE_BYTES).use { bufferedIn ->
+                    while (true) {
+                        val read = bufferedIn.read(buffer)
+                        if (read == -1) break
+                        dataOut.write(buffer, 0, read)
+                        totalSent += read
+
+                        val nowMillis = System.currentTimeMillis()
+                        if (nowMillis - lastUiUpdateMillis >= 100L || totalSent == meta.fileSize) {
+                            lastUiUpdateMillis = nowMillis
+                            val elapsedSec = ((System.nanoTime() - startedNanos) / 1_000_000_000.0).coerceAtLeast(0.05)
+                            val speedMbps = (totalSent / (1024.0 * 1024.0)) / elapsedSec
+                            val percent = if (meta.fileSize > 0) {
+                                ((totalSent * 100) / meta.fileSize).toInt().coerceIn(0, 100)
+                            } else {
+                                100
+                            }
+                            updateProgress(transferId, percent, speedMbps)
+                        }
+                    }
+                }
+                dataOut.flush()
+
+                val elapsedSec = ((System.nanoTime() - startedNanos) / 1_000_000_000.0).coerceAtLeast(0.05)
+                val finalSpeed = (totalSent / (1024.0 * 1024.0)) / elapsedSec
+                markCompleted(transferId, finalSpeed, "Sent to ${target.displayName}")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed sending ${meta.fileName} to ${target.hostAddress}:${target.port}", e)
+            markFailed(transferId, e.message ?: "Socket transfer failed")
+        }
+    }
+
+    private fun handleIncomingClient(clientSocket: Socket) {
+        var transferId: String? = null
+        try {
+            clientSocket.use { socket ->
+                val dataIn = DataInputStream(BufferedInputStream(socket.getInputStream(), CHUNK_SIZE_BYTES))
+
+                val headerLength = dataIn.readInt()
+                if (headerLength <= 0 || headerLength > MAX_HEADER_BYTES) {
+                    throw IllegalArgumentException("Invalid header frame length: $headerLength")
+                }
+
+                val headerBytes = ByteArray(headerLength)
+                dataIn.readFully(headerBytes)
+                val header = JSONObject(String(headerBytes, Charsets.UTF_8))
+
+                val rawFileName = header.optString("fileName", "received_file.bin")
+                val safeFileName = sanitizeFileName(rawFileName)
+                val fileSize = header.optLong("fileSize", 0L).coerceAtLeast(0L)
+                val mimeType = header.optString("mimeType", "application/octet-stream")
+                val senderName = header.optString("senderName", socket.inetAddress?.hostAddress ?: "LAN Peer")
+
+                val id = UUID.randomUUID().toString()
+                transferId = id
+
+                addOrUpdateRecord(
+                    TransferRecord(
+                        id = id,
+                        fileName = safeFileName,
+                        fileSize = fileSize,
+                        mimeType = mimeType,
+                        peerName = senderName,
+                        direction = TransferDirection.RECEIVED,
+                        progressPercent = 0,
+                        speedMbps = 0.0,
+                        status = TransferStatus.IN_PROGRESS
+                    )
+                )
+
+                val sink = openDownloadSink(safeFileName, mimeType)
+                val buffer = ByteArray(CHUNK_SIZE_BYTES)
+                var totalReceived = 0L
+                val startedNanos = System.nanoTime()
+                var lastUiUpdateMillis = 0L
+
+                try {
+                    BufferedOutputStream(sink.outputStream, CHUNK_SIZE_BYTES).use { out ->
+                        while (fileSize == 0L || totalReceived < fileSize) {
+                            val toRead = if (fileSize > 0L) {
+                                minOf(buffer.size.toLong(), fileSize - totalReceived).toInt()
+                            } else {
+                                buffer.size
+                            }
+                            val read = dataIn.read(buffer, 0, toRead)
+                            if (read == -1) break
+                            out.write(buffer, 0, read)
+                            totalReceived += read
+
+                            val nowMillis = System.currentTimeMillis()
+                            if (nowMillis - lastUiUpdateMillis >= 100L || (fileSize > 0L && totalReceived >= fileSize)) {
+                                lastUiUpdateMillis = nowMillis
+                                val elapsedSec = ((System.nanoTime() - startedNanos) / 1_000_000_000.0).coerceAtLeast(0.05)
+                                val speedMbps = (totalReceived / (1024.0 * 1024.0)) / elapsedSec
+                                val percent = if (fileSize > 0L) {
+                                    ((totalReceived * 100) / fileSize).toInt().coerceIn(0, 100)
+                                } else {
+                                    100
+                                }
+                                updateProgress(id, percent, speedMbps)
+                            }
+                        }
+                        out.flush()
+                    }
+                    sink.onComplete()
+                } catch (writeErr: Exception) {
+                    sink.onAbort()
+                    throw writeErr
+                }
+
+                val elapsedSec = ((System.nanoTime() - startedNanos) / 1_000_000_000.0).coerceAtLeast(0.05)
+                val finalSpeed = (totalReceived / (1024.0 * 1024.0)) / elapsedSec
+                markCompleted(id, finalSpeed, sink.displayPath)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error receiving incoming file stream", e)
+            transferId?.let { markFailed(it, e.message ?: "Receive failed") }
+        }
+    }
+
+    private data class DownloadSink(
+        val outputStream: OutputStream,
+        val displayPath: String,
+        val onComplete: () -> Unit,
+        val onAbort: () -> Unit
+    )
+
+    private fun openDownloadSink(fileName: String, mimeType: String): DownloadSink {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = appContext.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$SUBDIR_NAME")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Failed to create MediaStore entry in Downloads/$SUBDIR_NAME")
+
+            val stream = resolver.openOutputStream(itemUri)
+                ?: throw IllegalStateException("Failed to open MediaStore output stream")
+
+            DownloadSink(
+                outputStream = stream,
+                displayPath = "Downloads/$SUBDIR_NAME/$fileName",
+                onComplete = {
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    resolver.update(itemUri, doneValues, null, null)
+                },
+                onAbort = {
+                    resolver.delete(itemUri, null, null)
+                }
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val targetDir = File(downloadsDir, SUBDIR_NAME).apply {
+                if (!exists()) mkdirs()
+            }
+            val targetFile = deduplicateFile(targetDir, fileName)
+            DownloadSink(
+                outputStream = FileOutputStream(targetFile),
+                displayPath = targetFile.absolutePath,
+                onComplete = {},
+                onAbort = {
+                    if (targetFile.exists()) targetFile.delete()
+                }
+            )
+        }
+    }
+
+    private fun deduplicateFile(directory: File, fileName: String): File {
+        var candidate = File(directory, fileName)
+        if (!candidate.exists()) return candidate
+        val dotIndex = fileName.lastIndexOf('.')
+        val base = if (dotIndex > 0) fileName.substring(0, dotIndex) else fileName
+        val ext = if (dotIndex > 0) fileName.substring(dotIndex) else ""
+        var counter = 1
+        while (candidate.exists()) {
+            candidate = File(directory, "${base}_($counter)$ext")
+            counter++
+        }
+        return candidate
+    }
+
+    private data class UriFileMeta(
+        val fileName: String,
+        val fileSize: Long,
+        val mimeType: String
+    )
+
+    private fun queryUriMetadata(uri: Uri): UriFileMeta {
+        var name = "file_${System.currentTimeMillis()}"
+        var size = 0L
+        val mime = appContext.contentResolver.getType(uri) ?: "application/octet-stream"
+
+        appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) {
+                        cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { name = it }
+                    }
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        size = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+
+        return UriFileMeta(
+            fileName = sanitizeFileName(name),
+            fileSize = size,
+            mimeType = mime
+        )
+    }
+
+    private fun sanitizeFileName(raw: String): String {
+        return raw.substringAfterLast('/').substringAfterLast('\\')
+            .replace(Regex("[\\r\\n\\t:*?\"<>|]"), "_")
+            .trim()
+            .ifBlank { "lanbridge_file_${System.currentTimeMillis()}" }
+    }
+
+    private fun addOrUpdateRecord(record: TransferRecord) {
+        _transfers.update { list -> listOf(record) + list }
+    }
+
+    private fun updateProgress(id: String, progressPercent: Int, speedMbps: Double) {
+        _transfers.update { list ->
+            list.map { item ->
+                if (item.id == id) {
+                    item.copy(progressPercent = progressPercent, speedMbps = speedMbps)
+                } else {
+                    item
+                }
+            }
+        }
+    }
+
+    private fun markCompleted(id: String, finalSpeedMbps: Double, savedLocation: String) {
+        _transfers.update { list ->
+            list.map { item ->
+                if (item.id == id) {
+                    item.copy(
+                        progressPercent = 100,
+                        speedMbps = finalSpeedMbps,
+                        status = TransferStatus.COMPLETED,
+                        savedLocation = savedLocation
+                    )
+                } else {
+                    item
+                }
+            }
+        }
+    }
+
+    private fun markFailed(id: String, error: String) {
+        _transfers.update { list ->
+            list.map { item ->
+                if (item.id == id) {
+                    item.copy(
+                        status = TransferStatus.FAILED,
+                        errorMessage = error
+                    )
+                } else {
+                    item
+                }
+            }
+        }
+    }
+}

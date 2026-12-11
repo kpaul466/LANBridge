@@ -1,0 +1,6 @@
+{
+  "name": "LANBridge",
+  "description": "Zero-config local network and QR-paired peer-to-peer file transfer system for Web and Android.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
