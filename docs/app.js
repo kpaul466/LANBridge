@@ -1,12 +1,10 @@
 /**
- * LANBridge Static GitHub Pages Portal — WhatsApp Web Layout
- * 1. Big QR on screen (280x280 hero when idle + 210x210 left sidebar always accessible)
- * 2. Manual editable device name persisted locally & broadcast live to peers
- * 3. IndexedDB local database (LANBridgeLocalDB) saving file history with sending device name
- * 4. Unrestricted Any File picker + Media picker + drag-and-drop
- * 5. PC output folder selector (File System Access API persisted in IndexedDB) or automatic Downloads
- * 6. 1-hour persistent QR session + 15s WebRTC keep-alive heartbeat + WakeLock/visibility reconnect
- * 7. Post-scan Android version check & automatic WebRTC APK update push
+ * LANBridge Static GitHub Pages Portal — Zero-Dependency Instant P2P Bridge
+ * - Dual-broker MQTT-over-WSS (broker.emqx.io + broker.hivemq.com) for instant (<300ms) detection
+ * - Automatic Native WebRTC P2P upgrade (RTCPeerConnection + RTCDataChannel) + seamless WSS relay fallback
+ * - Immediate "1 device detected" browser response & auto-hide of right-side big QR
+ * - PC Settings menu drawer (Device Name, PC Output Folder / Auto Downloads, Connection, IndexedDB, APK)
+ * - 1-hour persistent session hold + 12s keep-alive heartbeat + WakeLock
  */
 
 (function () {
@@ -15,24 +13,50 @@
   var FALLBACK_GITHUB_USER = 'lanbridge-dev';
   var FALLBACK_GITHUB_REPO = 'lanbridge-share';
   var ANDROID_PACKAGE_ID = 'com.lanbridge.share';
-  var TRYSTERO_APP_ID = 'lanbridge-share-webrtc-v1';
   var LEGACY_HISTORY_KEY = 'lanbridge_file_history_v1';
   var DEVICE_NAME_KEY = 'lanbridge_device_name_v1';
   var SESSION_STORAGE_KEY = 'lanbridge_active_session_v1';
   var ONE_HOUR_MS = 60 * 60 * 1000;
-  var CHUNK_SIZE = 64 * 1024;
   var DEFAULT_LATEST_VERSION = { versionCode: 2, versionName: '1.1.0' };
   var DB_NAME = 'LANBridgeLocalDB';
   var DB_VERSION = 1;
+
+  var MQTT_BROKERS = [
+    'wss://broker.emqx.io:8084/mqtt',
+    'wss://broker.hivemq.com:8884/mqtt',
+  ];
+  var ICE_SERVERS = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:global.stun.twilio.com:3478' },
+  ];
+
+  var textEncoder = new TextEncoder();
+  var textDecoder = new TextDecoder();
 
   var el = {
     appShell: document.getElementById('appShell'),
     statusText: document.getElementById('statusText'),
     toggleQrBtn: document.getElementById('toggleQrBtn'),
+    openSettingsBtn: document.getElementById('openSettingsBtn'),
+    headerSettingsBtn: document.getElementById('headerSettingsBtn'),
+    settingsBackdrop: document.getElementById('settingsBackdrop'),
+    closeSettingsBtn: document.getElementById('closeSettingsBtn'),
+    settingsFolderText: document.getElementById('settingsFolderText'),
+    settingsChooseFolderBtn: document.getElementById('settingsChooseFolderBtn'),
+    settingsResetFolderBtn: document.getElementById('settingsResetFolderBtn'),
+    settingsConnectionText: document.getElementById('settingsConnectionText'),
+    settingsReconnectBtn: document.getElementById('settingsReconnectBtn'),
+    settingsNewRoomBtn: document.getElementById('settingsNewRoomBtn'),
+    settingsDbText: document.getElementById('settingsDbText'),
     qrPanel: document.getElementById('qrPanel'),
     qrCanvasSidebar: document.getElementById('qrCanvasSidebar'),
     qrCanvasHero: document.getElementById('qrCanvasHero'),
     bigQrHero: document.getElementById('bigQrHero'),
+    detectedBanner: document.getElementById('detectedBanner'),
+    detectedBannerText: document.getElementById('detectedBannerText'),
     roomCode: document.getElementById('roomCode'),
     heroRoomCode: document.getElementById('heroRoomCode'),
     sessionTimerBadge: document.getElementById('sessionTimerBadge'),
@@ -61,7 +85,6 @@
     activeChatSub: document.getElementById('activeChatSub'),
     chooseFolderBtn: document.getElementById('chooseFolderBtn'),
     outputFolderLabel: document.getElementById('outputFolderLabel'),
-    resetFolderBtn: document.getElementById('resetFolderBtn'),
     pushUpdateBtn: document.getElementById('pushUpdateBtn'),
     speedLabel: document.getElementById('speedLabel'),
     downloadAllBtn: document.getElementById('downloadAllBtn'),
@@ -84,10 +107,11 @@
     toast: document.getElementById('toast'),
   };
 
-  var localClientId = 'web-' + Math.random().toString(36).slice(2, 10);
+  var localClientId = 'web-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
 
   var state = {
     roomId: '',
+    topic: '',
     sessionExpiresAt: 0,
     deviceName: loadDeviceName(),
     latestRelease: {
@@ -97,11 +121,13 @@
     },
     db: null,
     outputDirHandle: null,
-    room: null,
-    actions: null,
+    brokers: [],
     bc: null,
-    peers: new Map(), // peerId -> { id, name, platform, transport, versionCode, versionName, updatePushed }
-    selectedTargetId: null, // null = All Connected Devices
+    peers: new Map(),
+    rtcSessions: new Map(),
+    seenIds: new Set(),
+    seenQueue: [],
+    selectedTargetId: null,
     searchQuery: '',
     queue: [],
     history: [],
@@ -109,9 +135,113 @@
     incomingBuffers: new Map(),
     toastTimer: null,
     keepAliveTimer: null,
+    pruneTimer: null,
     sessionClockTimer: null,
     wakeLock: null,
   };
+
+  /* ===================== MQTT 3.1.1 + BINARY CODEC ===================== */
+  function encodeVarInt(n) {
+    var out = [];
+    do {
+      var b = n % 128;
+      n = Math.floor(n / 128);
+      if (n > 0) b |= 128;
+      out.push(b);
+    } while (n > 0);
+    return out;
+  }
+
+  function encodeMqttStr(str) {
+    var bytes = textEncoder.encode(str);
+    var out = new Uint8Array(2 + bytes.length);
+    out[0] = (bytes.length >> 8) & 0xff;
+    out[1] = bytes.length & 0xff;
+    out.set(bytes, 2);
+    return out;
+  }
+
+  function concatBytes(parts) {
+    var total = 0;
+    for (var i = 0; i < parts.length; i++) total += parts[i].length;
+    var res = new Uint8Array(total);
+    var off = 0;
+    for (var j = 0; j < parts.length; j++) {
+      res.set(parts[j], off);
+      off += parts[j].length;
+    }
+    return res;
+  }
+
+  function buildMqttConnect(cid) {
+    var vh = concatBytes([encodeMqttStr('MQTT'), new Uint8Array([4, 2, 0, 60])]);
+    var pl = encodeMqttStr(cid);
+    var rem = encodeVarInt(vh.length + pl.length);
+    return concatBytes([new Uint8Array([0x10].concat(rem)), vh, pl]);
+  }
+
+  function buildMqttSubscribe(pid, topic) {
+    var vh = new Uint8Array([(pid >> 8) & 0xff, pid & 0xff]);
+    var pl = concatBytes([encodeMqttStr(topic), new Uint8Array([0])]);
+    var rem = encodeVarInt(vh.length + pl.length);
+    return concatBytes([new Uint8Array([0x82].concat(rem)), vh, pl]);
+  }
+
+  function buildMqttPublish(topic, text) {
+    var vh = encodeMqttStr(topic);
+    var pl = textEncoder.encode(text);
+    var rem = encodeVarInt(vh.length + pl.length);
+    return concatBytes([new Uint8Array([0x30].concat(rem)), vh, pl]);
+  }
+
+  function bytesToBase64(bytes) {
+    var binary = '';
+    var step = 0x8000;
+    for (var i = 0; i < bytes.length; i += step) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    }
+    return btoa(binary);
+  }
+
+  function base64ToBytes(b64) {
+    var binary = atob(b64);
+    var out = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+    return out;
+  }
+
+  function packBinaryChunk(id, chunkBytes) {
+    var idBytes = textEncoder.encode(id);
+    var out = new Uint8Array(2 + idBytes.length + chunkBytes.byteLength);
+    out[0] = (idBytes.length >> 8) & 0xff;
+    out[1] = idBytes.length & 0xff;
+    out.set(idBytes, 2);
+    out.set(chunkBytes, 2 + idBytes.length);
+    return out;
+  }
+
+  function unpackBinaryChunk(ab) {
+    var view = new Uint8Array(ab);
+    if (view.byteLength < 3) return null;
+    var idLen = (view[0] << 8) | view[1];
+    if (2 + idLen > view.byteLength) return null;
+    return {
+      id: textDecoder.decode(view.subarray(2, 2 + idLen)),
+      chunk: view.subarray(2 + idLen),
+    };
+  }
+
+  function markSeen(mid) {
+    if (!mid) return false;
+    if (state.seenIds.has(mid)) return true;
+    state.seenIds.add(mid);
+    state.seenQueue.push(mid);
+    if (state.seenQueue.length > 600) {
+      var old = state.seenQueue.shift();
+      if (old) state.seenIds.delete(old);
+    }
+    return false;
+  }
 
   /* ===================== DEVICE NAME ===================== */
   function detectDefaultDeviceName() {
@@ -139,7 +269,7 @@
     try {
       localStorage.setItem(DEVICE_NAME_KEY, cleaned);
     } catch (e) {}
-    broadcastPresence();
+    announceHello(null);
     showToast('Device name set to "' + cleaned + '"');
   }
 
@@ -149,9 +279,7 @@
       var raw = localStorage.getItem(SESSION_STORAGE_KEY);
       if (!raw) return null;
       var parsed = JSON.parse(raw);
-      if (parsed && parsed.roomId && Number(parsed.expiresAt) > Date.now()) {
-        return parsed;
-      }
+      if (parsed && parsed.roomId && Number(parsed.expiresAt) > Date.now()) return parsed;
     } catch (e) {}
     return null;
   }
@@ -178,12 +306,28 @@
   }
 
   function updateSessionTimerUi() {
+    var openBrokers = state.brokers.filter(function (b) {
+      return b.ready;
+    }).length;
+    var remainingMs = Math.max(0, state.sessionExpiresAt - Date.now());
+    var mins = Math.max(1, Math.ceil(remainingMs / 60000));
+
+    el.settingsConnectionText.textContent =
+      'Room ' +
+      state.roomId +
+      ' · ' +
+      openBrokers +
+      '/' +
+      MQTT_BROKERS.length +
+      ' relays · ' +
+      state.peers.size +
+      ' connected' +
+      (state.peers.size > 0 ? ' · 1h hold (' + mins + 'm left)' : '');
+
     if (state.peers.size === 0 || state.sessionExpiresAt <= Date.now()) {
       el.sessionTimerBadge.hidden = true;
       return;
     }
-    var remainingMs = Math.max(0, state.sessionExpiresAt - Date.now());
-    var mins = Math.max(1, Math.ceil(remainingMs / 60000));
     el.sessionTimerBadge.textContent = '1h hold · ' + mins + 'm';
     el.sessionTimerBadge.hidden = false;
   }
@@ -367,16 +511,18 @@
   function updateOutputFolderUi() {
     if (state.outputDirHandle) {
       el.outputFolderLabel.textContent = 'Folder: ' + state.outputDirHandle.name;
-      el.resetFolderBtn.hidden = false;
+      el.settingsFolderText.textContent = 'Custom PC Folder: ' + state.outputDirHandle.name;
+      el.settingsResetFolderBtn.hidden = false;
     } else {
       el.outputFolderLabel.textContent = 'Auto Downloads';
-      el.resetFolderBtn.hidden = true;
+      el.settingsFolderText.textContent = 'Automatic PC Downloads Folder';
+      el.settingsResetFolderBtn.hidden = true;
     }
   }
 
   async function chooseOutputFolder() {
     if (typeof window.showDirectoryPicker !== 'function') {
-      showToast('Auto-saving directly to your PC Downloads folder (folder picker requires Chrome/Edge)');
+      showToast('Auto-saving directly to PC Downloads folder (folder picker requires Chrome/Edge)');
       return;
     }
     try {
@@ -384,11 +530,9 @@
       state.outputDirHandle = handle;
       await dbSaveSetting('outputDirHandle', handle);
       updateOutputFolderUi();
-      showToast('Received files will auto-save into "' + handle.name + '"');
+      showToast('Incoming files will auto-save into "' + handle.name + '"');
     } catch (err) {
-      if (err && err.name !== 'AbortError') {
-        showToast('Using automatic Downloads folder');
-      }
+      if (err && err.name !== 'AbortError') showToast('Using automatic Downloads folder');
     }
   }
 
@@ -415,9 +559,7 @@
     if (state.outputDirHandle) {
       try {
         var perm = await state.outputDirHandle.queryPermission({ mode: 'readwrite' });
-        if (perm !== 'granted') {
-          perm = await state.outputDirHandle.requestPermission({ mode: 'readwrite' });
-        }
+        if (perm !== 'granted') perm = await state.outputDirHandle.requestPermission({ mode: 'readwrite' });
         if (perm === 'granted') {
           var safeName = String(fileName || 'file').replace(/[\\/:*?"<>|]/g, '_');
           var finalName = safeName;
@@ -442,8 +584,6 @@
         console.warn('Direct folder write fell back to Downloads:', err);
       }
     }
-
-    // Automatic download straight into PC default Downloads folder
     triggerAutoBrowserDownload(blobUrl, fileName);
     return 'Auto Downloads';
   }
@@ -599,7 +739,7 @@
     clearTimeout(state.toastTimer);
     state.toastTimer = setTimeout(function () {
       el.toast.hidden = true;
-    }, 2800);
+    }, 3000);
   }
 
   function drawQrOnSingleCanvas(canvas, payload) {
@@ -632,17 +772,6 @@
       }
       return;
     }
-
-    import('https://esm.sh/qrcode@1.5.4')
-      .then(function (mod) {
-        var QRCode = mod.default || mod;
-        return QRCode.toCanvas(canvas, payload, {
-          width: canvas.width,
-          margin: 1,
-          color: { dark: '#090D16', light: '#FFFFFF' },
-        });
-      })
-      .catch(function () {});
   }
 
   function drawAllQrCanvases(payload) {
@@ -675,28 +804,494 @@
   }
 
   function pushUpdateToPeer(peer, silent) {
-    if (!peer || !state.actions || peer.transport !== 'webrtc') return;
+    if (!peer || peer.transport === 'local') return;
     var payload = {
       versionCode: state.latestRelease.versionCode,
       versionName: state.latestRelease.versionName,
       apkUrl: state.latestRelease.apkUrl || getApkDownloadUrl(),
     };
-    state.actions.appUpdateAction
-      .send(payload, { target: peer.id })
-      .then(function () {
-        peer.updatePushed = true;
-        if (!silent) showToast('Update v' + payload.versionName + ' pushed to ' + peer.name);
-        renderSidebarAndHeader();
-      })
-      .catch(function () {});
+    var rtc = state.rtcSessions.get(peer.id);
+    if (rtc && rtc.dc && rtc.dc.readyState === 'open') {
+      try {
+        rtc.dc.send(JSON.stringify(Object.assign({ t: 'app-update' }, payload)));
+      } catch (e) {}
+    }
+    publishSignal({ type: 'app-update', target: peer.id, payload: payload });
+    peer.updatePushed = true;
+    if (!silent) showToast('Update v' + payload.versionName + ' pushed to ' + peer.name);
+    renderSidebarAndHeader();
   }
 
   function checkAllConnectedPeersForUpdates() {
     state.peers.forEach(function (peer) {
-      if (isPeerOutdated(peer) && !peer.updatePushed) {
-        pushUpdateToPeer(peer, false);
-      }
+      if (isPeerOutdated(peer) && !peer.updatePushed) pushUpdateToPeer(peer, false);
     });
+  }
+
+  /* ===================== MQTT + WEBRTC P2P + RELAY ENGINE ===================== */
+  function publishSignal(body) {
+    if (!state.topic) return;
+    var packet = JSON.stringify(
+      Object.assign({}, body, {
+        from: localClientId,
+        mid: localClientId.slice(-5) + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
+      })
+    );
+    var encoded = buildMqttPublish(state.topic, packet);
+    for (var i = 0; i < state.brokers.length; i++) {
+      var b = state.brokers[i];
+      if (b.ready && b.ws && b.ws.readyState === 1) {
+        try {
+          b.ws.send(encoded);
+        } catch (e) {}
+      }
+    }
+  }
+
+  function announceHello(targetId) {
+    publishSignal({
+      type: targetId ? 'hello-ack' : 'hello',
+      target: targetId || null,
+      name: state.deviceName,
+      platform: navigator.platform || 'PC Browser',
+    });
+    if (state.bc) {
+      try {
+        state.bc.postMessage({
+          type: targetId ? 'hello-ack' : 'hello',
+          from: localClientId,
+          target: targetId || null,
+          name: state.deviceName,
+          platform: navigator.platform || 'PC Browser',
+        });
+      } catch (e) {}
+    }
+  }
+
+  function closeRtcSession(peerId) {
+    var s = state.rtcSessions.get(peerId);
+    if (!s) return;
+    state.rtcSessions.delete(peerId);
+    try {
+      if (s.dc) s.dc.close();
+    } catch (e) {}
+    try {
+      s.pc.close();
+    } catch (e) {}
+  }
+
+  function wireDataChannel(peerId, session, dc) {
+    dc.binaryType = 'arraybuffer';
+    session.dc = dc;
+
+    dc.onopen = function () {
+      var peer = state.peers.get(peerId);
+      if (peer) {
+        peer.transport = 'p2p';
+        peer.lastSeen = Date.now();
+        renderSidebarAndHeader();
+      }
+    };
+
+    dc.onclose = function () {
+      var peer = state.peers.get(peerId);
+      if (peer && peer.transport === 'p2p') {
+        peer.transport = 'relay';
+        renderSidebarAndHeader();
+      }
+    };
+
+    dc.onmessage = function (ev) {
+      var peer = state.peers.get(peerId);
+      if (peer) peer.lastSeen = Date.now();
+      if (typeof ev.data === 'string') {
+        try {
+          var m = JSON.parse(ev.data);
+          if (m.t === 'file-meta' && m.meta) {
+            registerIncomingFileMeta(m.meta, peerId, peer ? peer.name : 'Connected Device');
+          } else if (m.t === 'file-done' && m.id) {
+            registerIncomingFileDone(String(m.id));
+          }
+        } catch (e) {}
+      } else if (ev.data instanceof ArrayBuffer) {
+        var unpacked = unpackBinaryChunk(ev.data);
+        if (unpacked) registerIncomingFileChunk(unpacked.id, unpacked.chunk);
+      }
+    };
+  }
+
+  function createRtcSession(peerId) {
+    closeRtcSession(peerId);
+    var pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    var session = { pc: pc, dc: null, pendingIce: [], remoteSet: false };
+    state.rtcSessions.set(peerId, session);
+
+    pc.onicecandidate = function (ev) {
+      if (ev.candidate && state.topic) {
+        publishSignal({
+          type: 'rtc-ice',
+          target: peerId,
+          candidate: ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate,
+        });
+      }
+    };
+
+    pc.onconnectionstatechange = function () {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        var peer = state.peers.get(peerId);
+        if (peer && peer.transport === 'p2p') {
+          peer.transport = 'relay';
+          renderSidebarAndHeader();
+        }
+      }
+    };
+    return session;
+  }
+
+  function initiateWebRtc(peerId) {
+    if (typeof RTCPeerConnection === 'undefined') return;
+    try {
+      var session = createRtcSession(peerId);
+      var dc = session.pc.createDataChannel('lanbridge', { ordered: true });
+      wireDataChannel(peerId, session, dc);
+      session.pc
+        .createOffer()
+        .then(function (offer) {
+          return session.pc.setLocalDescription(offer).then(function () {
+            publishSignal({ type: 'rtc-offer', target: peerId, sdp: { type: offer.type, sdp: offer.sdp } });
+          });
+        })
+        .catch(function () {});
+    } catch (e) {}
+  }
+
+  function handleRtcOffer(peerId, sdp) {
+    if (typeof RTCPeerConnection === 'undefined') return;
+    try {
+      var session = createRtcSession(peerId);
+      session.pc.ondatachannel = function (ev) {
+        wireDataChannel(peerId, session, ev.channel);
+      };
+      session.pc
+        .setRemoteDescription(new RTCSessionDescription(sdp))
+        .then(function () {
+          session.remoteSet = true;
+          while (session.pendingIce.length > 0) {
+            session.pc.addIceCandidate(new RTCIceCandidate(session.pendingIce.shift())).catch(function () {});
+          }
+          return session.pc.createAnswer();
+        })
+        .then(function (answer) {
+          return session.pc.setLocalDescription(answer).then(function () {
+            publishSignal({ type: 'rtc-answer', target: peerId, sdp: { type: answer.type, sdp: answer.sdp } });
+          });
+        })
+        .catch(function () {});
+    } catch (e) {}
+  }
+
+  function handleRtcAnswer(peerId, sdp) {
+    var session = state.rtcSessions.get(peerId);
+    if (!session || session.pc.signalingState !== 'have-local-offer') return;
+    session.pc
+      .setRemoteDescription(new RTCSessionDescription(sdp))
+      .then(function () {
+        session.remoteSet = true;
+        while (session.pendingIce.length > 0) {
+          session.pc.addIceCandidate(new RTCIceCandidate(session.pendingIce.shift())).catch(function () {});
+        }
+      })
+      .catch(function () {});
+  }
+
+  function handleRtcIce(peerId, candidate) {
+    var session = state.rtcSessions.get(peerId);
+    if (!session) return;
+    if (!session.remoteSet) {
+      session.pendingIce.push(candidate);
+      return;
+    }
+    session.pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(function () {});
+  }
+
+  function handleSignalPayload(raw) {
+    var msg;
+    try {
+      msg = JSON.parse(raw);
+    } catch (e) {
+      return;
+    }
+    if (!msg || !msg.from || msg.from === localClientId) return;
+    if (msg.target && msg.target !== localClientId) return;
+    if (msg.mid && markSeen(msg.mid)) return;
+
+    var peerId = String(msg.from);
+    var t = String(msg.type || '');
+
+    if (t === 'hello' || t === 'hello-ack') {
+      var prev = state.peers.get(peerId);
+      var isNew = !prev;
+      var rtc = state.rtcSessions.get(peerId);
+      var dcOpen = rtc && rtc.dc && rtc.dc.readyState === 'open';
+      var updated = {
+        id: peerId,
+        name: (msg.name && String(msg.name).trim()) || (prev ? prev.name : 'Device ' + peerId.slice(-5)),
+        platform: (msg.platform && String(msg.platform).trim()) || (prev ? prev.platform : 'Android App'),
+        transport: dcOpen ? 'p2p' : 'relay',
+        versionCode: msg.versionCode ? Number(msg.versionCode) : prev ? prev.versionCode : null,
+        versionName: msg.versionName ? String(msg.versionName) : prev ? prev.versionName : null,
+        updatePushed: Boolean(prev && prev.updatePushed),
+        lastSeen: Date.now(),
+      };
+      state.peers.set(peerId, updated);
+      persistOneHourSession(state.roomId, true);
+
+      if (t === 'hello') announceHello(peerId);
+      renderSidebarAndHeader();
+
+      if (isNew) {
+        var count = state.peers.size;
+        showToast(count + (count === 1 ? ' device detected' : ' devices detected') + ' · ' + updated.name);
+      }
+
+      if (isPeerOutdated(updated) && !updated.updatePushed) {
+        pushUpdateToPeer(updated, false);
+      }
+
+      if (localClientId < peerId) {
+        if (!rtc || rtc.pc.connectionState === 'failed' || rtc.pc.connectionState === 'closed') {
+          initiateWebRtc(peerId);
+        }
+      }
+    } else if (t === 'leave') {
+      state.peers.delete(peerId);
+      closeRtcSession(peerId);
+      renderSidebarAndHeader();
+    } else if (t === 'rtc-offer' && msg.sdp) {
+      handleRtcOffer(peerId, msg.sdp);
+    } else if (t === 'rtc-answer' && msg.sdp) {
+      handleRtcAnswer(peerId, msg.sdp);
+    } else if (t === 'rtc-ice' && msg.candidate) {
+      handleRtcIce(peerId, msg.candidate);
+    } else if (t === 'file-meta' && msg.meta) {
+      var p = state.peers.get(peerId);
+      if (p) p.lastSeen = Date.now();
+      registerIncomingFileMeta(msg.meta, peerId, p ? p.name : 'Connected Device');
+    } else if (t === 'file-chunk' && msg.id && msg.b64) {
+      var p2 = state.peers.get(peerId);
+      if (p2) p2.lastSeen = Date.now();
+      registerIncomingFileChunk(String(msg.id), base64ToBytes(String(msg.b64)));
+    } else if (t === 'file-done' && msg.id) {
+      registerIncomingFileDone(String(msg.id));
+    }
+  }
+
+  function parseMqttBuffer(broker, buf) {
+    var off = 0;
+    while (off < buf.length) {
+      if (off + 2 > buf.length) break;
+      var type = buf[off] >> 4;
+      var flags = buf[off] & 0x0f;
+      var mult = 1;
+      var len = 0;
+      var idx = off + 1;
+      var b = 0;
+      var incomplete = false;
+      do {
+        if (idx >= buf.length) {
+          incomplete = true;
+          break;
+        }
+        b = buf[idx++];
+        len += (b & 127) * mult;
+        mult *= 128;
+      } while ((b & 128) !== 0);
+      if (incomplete || idx + len > buf.length) break;
+
+      var end = idx + len;
+      if (type === 2) {
+        broker.ready = true;
+        renderSidebarAndHeader();
+        if (broker.ws && broker.ws.readyState === 1 && state.topic) {
+          broker.ws.send(buildMqttSubscribe(1, state.topic));
+          broker.pingTimer = setInterval(function () {
+            if (broker.ws && broker.ws.readyState === 1) {
+              broker.ws.send(new Uint8Array([0xc0, 0x00]));
+            }
+          }, 22000);
+          setTimeout(function () {
+            announceHello(null);
+          }, 120);
+        }
+      } else if (type === 3) {
+        var tLen = (buf[idx] << 8) | buf[idx + 1];
+        var pStart = idx + 2 + tLen;
+        var qos = (flags >> 1) & 3;
+        if (qos > 0) pStart += 2;
+        if (pStart <= end) {
+          handleSignalPayload(textDecoder.decode(buf.subarray(pStart, end)));
+        }
+      }
+      off = end;
+    }
+    return buf.subarray(off);
+  }
+
+  function openBroker(broker) {
+    if (!state.topic) return;
+    clearTimeout(broker.reconnectTimer);
+    clearInterval(broker.pingTimer);
+    try {
+      if (broker.ws) broker.ws.close();
+    } catch (e) {}
+    broker.ready = false;
+    broker.buffer = new Uint8Array(0);
+
+    try {
+      var ws = new WebSocket(broker.url, ['mqtt']);
+      ws.binaryType = 'arraybuffer';
+      broker.ws = ws;
+      ws.onopen = function () {
+        if (broker.ws !== ws) return;
+        var cid = 'lbw-' + localClientId.slice(-8) + '-' + Math.random().toString(36).slice(2, 6);
+        ws.send(buildMqttConnect(cid));
+      };
+      ws.onmessage = function (ev) {
+        if (broker.ws !== ws) return;
+        broker.buffer = concatBytes([broker.buffer, new Uint8Array(ev.data)]);
+        broker.buffer = parseMqttBuffer(broker, broker.buffer);
+      };
+      ws.onclose = function () {
+        if (broker.ws !== ws) return;
+        broker.ready = false;
+        clearInterval(broker.pingTimer);
+        renderSidebarAndHeader();
+        if (state.topic) {
+          broker.reconnectTimer = setTimeout(function () {
+            openBroker(broker);
+          }, 2500);
+        }
+      };
+      ws.onerror = function () {
+        try {
+          ws.close();
+        } catch (e) {}
+      };
+    } catch (e) {
+      if (state.topic) {
+        broker.reconnectTimer = setTimeout(function () {
+          openBroker(broker);
+        }, 3000);
+      }
+    }
+  }
+
+  function connectLocalBroadcastBridge(roomId) {
+    if (state.bc) {
+      try {
+        state.bc.postMessage({ type: 'leave', from: localClientId });
+        state.bc.close();
+      } catch (e) {}
+      state.bc = null;
+    }
+    if (typeof BroadcastChannel === 'undefined') return;
+    var bc = new BroadcastChannel('lanbridge-room-' + roomId);
+    state.bc = bc;
+    bc.onmessage = function (ev) {
+      var msg = ev.data;
+      if (!msg || msg.from === localClientId) return;
+      if (msg.target && msg.target !== localClientId) return;
+      if (msg.type === 'hello' || msg.type === 'hello-ack') {
+        var existed = state.peers.has(msg.from);
+        state.peers.set(msg.from, {
+          id: msg.from,
+          name: msg.name || 'Browser Tab',
+          platform: msg.platform || 'Browser',
+          transport: 'local',
+          versionCode: null,
+          versionName: null,
+          updatePushed: false,
+          lastSeen: Date.now(),
+        });
+        persistOneHourSession(roomId, true);
+        if (msg.type === 'hello') {
+          bc.postMessage({
+            type: 'hello-ack',
+            from: localClientId,
+            target: msg.from,
+            name: state.deviceName,
+            platform: navigator.platform || 'Browser',
+          });
+        }
+        renderSidebarAndHeader();
+        if (!existed) {
+          var count = state.peers.size;
+          showToast(count + (count === 1 ? ' device detected' : ' devices detected') + ' · ' + (msg.name || 'Browser Tab'));
+        }
+      } else if (msg.type === 'leave') {
+        state.peers.delete(msg.from);
+        renderSidebarAndHeader();
+      } else if (msg.type === 'file-meta') {
+        var peer = state.peers.get(msg.from);
+        registerIncomingFileMeta(msg.meta, msg.from, peer ? peer.name : 'Browser Tab');
+      } else if (msg.type === 'file-chunk') {
+        registerIncomingFileChunk(msg.id, msg.chunk);
+      } else if (msg.type === 'file-done') {
+        registerIncomingFileDone(msg.id);
+      }
+    };
+    bc.postMessage({
+      type: 'hello',
+      from: localClientId,
+      name: state.deviceName,
+      platform: navigator.platform || 'Browser',
+    });
+  }
+
+  function connectRoomBridge(roomId) {
+    clearInterval(state.keepAliveTimer);
+    clearInterval(state.pruneTimer);
+    if (state.topic) publishSignal({ type: 'leave' });
+    state.rtcSessions.forEach(function (_, id) {
+      closeRtcSession(id);
+    });
+    for (var i = 0; i < state.brokers.length; i++) {
+      clearTimeout(state.brokers[i].reconnectTimer);
+      clearInterval(state.brokers[i].pingTimer);
+      try {
+        if (state.brokers[i].ws) state.brokers[i].ws.close();
+      } catch (e) {}
+    }
+    state.peers.clear();
+    state.topic = 'lanbridge/v2/' + roomId;
+    state.brokers = MQTT_BROKERS.map(function (url) {
+      return { url: url, ws: null, ready: false, buffer: new Uint8Array(0), reconnectTimer: null, pingTimer: null };
+    });
+
+    connectLocalBroadcastBridge(roomId);
+    for (var j = 0; j < state.brokers.length; j++) openBroker(state.brokers[j]);
+
+    state.keepAliveTimer = setInterval(function () {
+      if (state.topic) announceHello(null);
+    }, 12000);
+
+    state.pruneTimer = setInterval(function () {
+      var now = Date.now();
+      var changed = false;
+      state.peers.forEach(function (p, id) {
+        if (p.transport === 'local') return;
+        var rtc = state.rtcSessions.get(id);
+        var dcOpen = rtc && rtc.dc && rtc.dc.readyState === 'open';
+        if (!dcOpen && now - p.lastSeen > 45000) {
+          state.peers.delete(id);
+          closeRtcSession(id);
+          changed = true;
+        }
+      });
+      if (changed) renderSidebarAndHeader();
+    }, 10000);
+
+    renderSidebarAndHeader();
   }
 
   /* ===================== UI RENDERING ===================== */
@@ -706,20 +1301,34 @@
       state.selectedTargetId = null;
     }
 
-    el.peerCountMeta.textContent = count + ' online';
+    var openBrokers = state.brokers.filter(function (b) {
+      return b.ready;
+    }).length;
+
+    el.peerCountMeta.textContent = count + (count === 1 ? ' detected' : ' detected');
     el.allCountLabel.textContent = count + ' online';
 
     if (count > 0) {
-      el.statusText.textContent = count + (count === 1 ? ' device connected' : ' devices connected');
+      var firstPeer = Array.from(state.peers.values())[0];
+      var detectedMsg =
+        count === 1
+          ? '1 device detected · ' + firstPeer.name + (firstPeer.transport === 'p2p' ? ' (P2P Direct)' : ' (Connected)')
+          : count + ' devices detected · Ready to transfer';
+      el.statusText.textContent = count + (count === 1 ? ' device detected' : ' devices detected');
       el.statusText.className = 'wa-status wa-status--connected';
       el.emptyDevicesHint.hidden = true;
+      // IMMEDIATELY hide right-side big QR when any device is detected!
       el.bigQrHero.hidden = true;
+      el.detectedBanner.hidden = false;
+      el.detectedBannerText.textContent = detectedMsg;
       requestScreenWakeLock();
     } else {
-      el.statusText.textContent = 'Room ' + state.roomId + ' · Waiting';
+      el.statusText.textContent =
+        openBrokers > 0 ? 'Room ' + state.roomId + ' · Ready for scan' : 'Connecting signaling...';
       el.statusText.className = 'wa-status';
       el.emptyDevicesHint.hidden = false;
       el.bigQrHero.hidden = false;
+      el.detectedBanner.hidden = true;
       releaseScreenWakeLock();
     }
 
@@ -748,7 +1357,6 @@
         state.selectedTargetId = peer.id;
         el.appShell.classList.add('wa-shell--chat-open');
         renderSidebarAndHeader();
-        renderHistoryList();
       });
 
       var avatar = document.createElement('span');
@@ -765,7 +1373,7 @@
       nameEl.textContent = peer.name;
       var timeEl = document.createElement('span');
       timeEl.className = 'wa-chat-row__time';
-      timeEl.textContent = 'Online';
+      timeEl.textContent = peer.transport === 'p2p' ? 'P2P' : peer.transport === 'local' ? 'Local' : 'Online';
       top.appendChild(nameEl);
       top.appendChild(timeEl);
 
@@ -779,12 +1387,10 @@
           state.latestRelease.versionName +
           (peer.updatePushed ? ' pushed' : ' ready');
       } else {
+        var modeLabel =
+          peer.transport === 'p2p' ? 'P2P Direct' : peer.transport === 'local' ? 'Local Tab' : 'Connected (Relay)';
         subEl.className = 'wa-chat-row__sub';
-        subEl.textContent =
-          peer.platform +
-          (peer.versionName ? ' · v' + peer.versionName : '') +
-          ' · ' +
-          (peer.transport === 'local' ? 'Local Tab' : 'WebRTC');
+        subEl.textContent = peer.platform + (peer.versionName ? ' · v' + peer.versionName : '') + ' · ' + modeLabel;
       }
 
       body.appendChild(top);
@@ -795,7 +1401,6 @@
       el.devicesList.appendChild(li);
     });
 
-    // Right chat header
     if (state.selectedTargetId) {
       var peer = state.peers.get(state.selectedTargetId);
       el.activeAvatar.className = 'wa-avatar wa-avatar--device wa-avatar--online';
@@ -804,7 +1409,9 @@
       el.activeChatSub.textContent =
         peer.platform +
         (peer.versionName ? ' · v' + peer.versionName : '') +
-        ' · Connected (1h persistent hold)';
+        ' · ' +
+        (peer.transport === 'p2p' ? 'P2P Direct' : 'Connected') +
+        ' · 1h hold';
       el.pushUpdateBtn.hidden = !isPeerOutdated(peer);
       el.composerPrompt.textContent = 'Drop any file or click to send to ' + peer.name + '...';
     } else {
@@ -813,8 +1420,8 @@
       el.activeChatTitle.textContent = 'All Connected Devices';
       el.activeChatSub.textContent =
         count > 0
-          ? count + (count === 1 ? ' device online' : ' devices online') + ' · 1h keep-alive active'
-          : 'Scan the big QR code below with your Android phone or open link on another PC';
+          ? count + (count === 1 ? ' device detected' : ' devices detected') + ' · 1h keep-alive active'
+          : 'Scan the big QR code below with your Android phone';
       el.pushUpdateBtn.hidden = true;
       el.composerPrompt.textContent =
         count > 0
@@ -885,18 +1492,16 @@
     }).length;
     el.dbCountLabel.textContent =
       'Local DB · ' + completedCount + (completedCount === 1 ? ' record' : ' records');
+    el.settingsDbText.textContent = completedCount + (completedCount === 1 ? ' saved record' : ' saved records');
 
     var downloadableCount = state.history.filter(function (i) {
       return i.direction === 'received' && i.blobUrl;
     }).length;
     el.downloadAllBtn.hidden = downloadableCount < 2;
-    el.clearHistoryBtn.hidden = state.history.length === 0;
 
-    // Show empty state only when connected (hero hidden) and no files to display
     el.emptyStreamState.hidden = filtered.length > 0 || state.peers.size === 0;
     el.historyList.innerHTML = '';
 
-    // Chronological WhatsApp Web order: oldest at top, newest at bottom
     var chronological = filtered.slice().reverse();
     chronological.forEach(function (item) {
       var li = document.createElement('li');
@@ -988,7 +1593,7 @@
     }
   }
 
-  /* ===================== INCOMING FILE PIPELINE ===================== */
+  /* ===================== INCOMING & OUTGOING FILE TRANSFERS ===================== */
   function registerIncomingFileMeta(meta, peerId, peerName) {
     if (!meta || !meta.id) return;
     persistOneHourSession(state.roomId, true);
@@ -1063,211 +1668,6 @@
     renderHistoryList();
   }
 
-  /* ===================== DUAL-TRANSPORT BRIDGE (WEBRTC + BROADCASTCHANNEL) ===================== */
-  function broadcastPresence(targetId) {
-    if (state.actions && state.actions.helloAction) {
-      var opts = targetId ? { target: targetId } : undefined;
-      state.actions.helloAction
-        .send(
-          {
-            name: state.deviceName,
-            platform: navigator.platform || 'Browser',
-          },
-          opts
-        )
-        .catch(function () {});
-    }
-    if (state.bc) {
-      try {
-        state.bc.postMessage({
-          type: 'hello',
-          from: localClientId,
-          target: targetId || null,
-          name: state.deviceName,
-          platform: navigator.platform || 'Browser',
-        });
-      } catch (e) {}
-    }
-  }
-
-  function connectLocalBroadcastBridge(roomId) {
-    if (state.bc) {
-      try {
-        state.bc.postMessage({ type: 'leave', from: localClientId });
-        state.bc.close();
-      } catch (e) {}
-      state.bc = null;
-    }
-    if (typeof BroadcastChannel === 'undefined') return;
-
-    var bc = new BroadcastChannel('lanbridge-room-' + roomId);
-    state.bc = bc;
-
-    bc.onmessage = function (ev) {
-      var msg = ev.data;
-      if (!msg || msg.from === localClientId) return;
-      if (msg.target && msg.target !== localClientId) return;
-
-      if (msg.type === 'hello' || msg.type === 'hello-ack') {
-        var existed = state.peers.has(msg.from);
-        state.peers.set(msg.from, {
-          id: msg.from,
-          name: msg.name || 'Browser Tab',
-          platform: msg.platform || 'Browser',
-          transport: 'local',
-          versionCode: null,
-          versionName: null,
-          updatePushed: false,
-        });
-        persistOneHourSession(roomId, true);
-        if (msg.type === 'hello') {
-          bc.postMessage({
-            type: 'hello-ack',
-            from: localClientId,
-            target: msg.from,
-            name: state.deviceName,
-            platform: navigator.platform || 'Browser',
-          });
-        }
-        renderSidebarAndHeader();
-        if (!existed) showToast((msg.name || 'Browser Tab') + ' connected');
-      } else if (msg.type === 'leave') {
-        state.peers.delete(msg.from);
-        renderSidebarAndHeader();
-      } else if (msg.type === 'file-meta') {
-        var peer = state.peers.get(msg.from);
-        registerIncomingFileMeta(msg.meta, msg.from, peer ? peer.name : 'Browser Tab');
-      } else if (msg.type === 'file-chunk') {
-        registerIncomingFileChunk(msg.id, msg.chunk);
-      } else if (msg.type === 'file-done') {
-        registerIncomingFileDone(msg.id);
-      }
-    };
-
-    bc.postMessage({
-      type: 'hello',
-      from: localClientId,
-      name: state.deviceName,
-      platform: navigator.platform || 'Browser',
-    });
-  }
-
-  function connectWebRtcLazily(roomId) {
-    clearInterval(state.keepAliveTimer);
-    if (state.room) {
-      try {
-        state.room.leave();
-      } catch (e) {}
-      state.room = null;
-      state.actions = null;
-    }
-    state.peers.clear();
-    renderSidebarAndHeader();
-    connectLocalBroadcastBridge(roomId);
-
-    import('https://esm.sh/trystero@0.27.0')
-      .then(function (mod) {
-        var room = mod.joinRoom(
-          {
-            appId: TRYSTERO_APP_ID,
-            relayConfig: { redundancy: 6 },
-            rtcConfig: {
-              iceServers: [
-                { urls: 'stun:stun.l.google.com:19302' },
-                { urls: 'stun:stun1.l.google.com:19302' },
-                { urls: 'stun:stun2.l.google.com:19302' },
-              ],
-            },
-          },
-          roomId
-        );
-        state.room = room;
-
-        var helloAction = room.makeAction('peer-hello');
-        var fileMetaAction = room.makeAction('file-meta');
-        var fileChunkAction = room.makeAction('file-chunk');
-        var fileDoneAction = room.makeAction('file-done');
-        var appUpdateAction = room.makeAction('app-update');
-
-        state.actions = {
-          helloAction: helloAction,
-          fileMetaAction: fileMetaAction,
-          fileChunkAction: fileChunkAction,
-          fileDoneAction: fileDoneAction,
-          appUpdateAction: appUpdateAction,
-        };
-
-        room.onPeerJoin(
-          function (ctx) {
-            state.peers.set(ctx.peerId, {
-              id: ctx.peerId,
-              name: 'Device ' + ctx.peerId.slice(0, 5),
-              platform: 'WebRTC',
-              transport: 'webrtc',
-              versionCode: null,
-              versionName: null,
-              updatePushed: false,
-            });
-            persistOneHourSession(roomId, true);
-            broadcastPresence(ctx.peerId);
-            renderSidebarAndHeader();
-            showToast('Device connected (1-hour keep-alive active)');
-          },
-          { replay: true }
-        );
-
-        room.onPeerLeave(function (ctx) {
-          state.peers.delete(ctx.peerId);
-          renderSidebarAndHeader();
-        });
-
-        helloAction.onMessage(function (data, ctx) {
-          var prev = state.peers.get(ctx.peerId) || { id: ctx.peerId, updatePushed: false };
-          var updated = {
-            id: ctx.peerId,
-            name: (data && data.name) || prev.name || 'Device ' + ctx.peerId.slice(0, 5),
-            platform: (data && data.platform) || prev.platform || 'Browser',
-            transport: 'webrtc',
-            versionCode: data && data.versionCode ? Number(data.versionCode) : prev.versionCode || null,
-            versionName: data && data.versionName ? String(data.versionName) : prev.versionName || null,
-            updatePushed: Boolean(prev.updatePushed),
-          };
-          state.peers.set(ctx.peerId, updated);
-          renderSidebarAndHeader();
-
-          // Check installed Android app version and push update immediately after scanning
-          if (isPeerOutdated(updated) && !updated.updatePushed) {
-            pushUpdateToPeer(updated, false);
-          }
-        });
-
-        fileMetaAction.onMessage(function (meta, ctx) {
-          var peer = state.peers.get(ctx.peerId);
-          registerIncomingFileMeta(meta, ctx.peerId, peer ? peer.name : 'Connected Device');
-        });
-
-        fileChunkAction.onMessage(function (chunkData, ctx) {
-          var id = ctx && ctx.metadata && ctx.metadata.id;
-          if (id) registerIncomingFileChunk(id, chunkData);
-        });
-
-        fileDoneAction.onMessage(function (payload) {
-          if (payload && payload.id) registerIncomingFileDone(payload.id);
-        });
-
-        // 15-second keep-alive heartbeat maintains NAT/WebRTC mappings for 1+ hour
-        state.keepAliveTimer = setInterval(function () {
-          if (state.peers.size > 0) {
-            broadcastPresence(null);
-          }
-        }, 15000);
-      })
-      .catch(function (err) {
-        console.warn('WebRTC signaling deferred:', err);
-      });
-  }
-
-  /* ===================== OUTBOUND MULTI-FILE QUEUE ===================== */
   function enqueueFiles(fileList) {
     var files = Array.from(fileList || []);
     files.forEach(function (file) {
@@ -1282,23 +1682,23 @@
     renderQueueList();
   }
 
+  function waitForDcDrain(dc) {
+    if (dc.bufferedAmount < 512 * 1024) return Promise.resolve();
+    return new Promise(function (resolve) {
+      function check() {
+        if (dc.readyState !== 'open' || dc.bufferedAmount < 256 * 1024) resolve();
+        else setTimeout(check, 12);
+      }
+      check();
+    });
+  }
+
   async function sendQueuedFiles() {
     if (state.peers.size === 0) return;
     persistOneHourSession(state.roomId, true);
 
     var selectedPeer = state.selectedTargetId ? state.peers.get(state.selectedTargetId) : null;
-    var sendToLocal = selectedPeer
-      ? selectedPeer.transport === 'local'
-      : Array.from(state.peers.values()).some(function (p) {
-          return p.transport === 'local';
-        });
-    var sendToWebRtc = selectedPeer
-      ? selectedPeer.transport === 'webrtc'
-      : Array.from(state.peers.values()).some(function (p) {
-          return p.transport === 'webrtc';
-        });
-
-    var targetOption = selectedPeer && selectedPeer.transport === 'webrtc' ? { target: selectedPeer.id } : undefined;
+    var targets = selectedPeer ? [selectedPeer] : Array.from(state.peers.values());
     var targetName = selectedPeer ? selectedPeer.name : 'All Connected (' + state.peers.size + ')';
     var targetPeerId = selectedPeer ? selectedPeer.id : null;
 
@@ -1319,36 +1719,59 @@
         senderName: state.deviceName,
       };
 
-      if (sendToWebRtc && state.actions) {
-        await state.actions.fileMetaAction.send(metaPayload, targetOption);
-      }
-      if (sendToLocal && state.bc) {
-        state.bc.postMessage({
-          type: 'file-meta',
-          from: localClientId,
-          target: selectedPeer && selectedPeer.transport === 'local' ? selectedPeer.id : null,
-          meta: metaPayload,
-        });
-      }
+      var p2pTargets = [];
+      var localTargets = [];
+      var relayTargets = [];
 
+      targets.forEach(function (p) {
+        if (p.transport === 'local') localTargets.push(p);
+        else {
+          var rtc = state.rtcSessions.get(p.id);
+          if (rtc && rtc.dc && rtc.dc.readyState === 'open') p2pTargets.push(p);
+          else relayTargets.push(p);
+        }
+      });
+
+      p2pTargets.forEach(function (p) {
+        var dc = state.rtcSessions.get(p.id).dc;
+        if (dc && dc.readyState === 'open') dc.send(JSON.stringify({ t: 'file-meta', meta: metaPayload }));
+      });
+      localTargets.forEach(function (p) {
+        state.bc && state.bc.postMessage({ type: 'file-meta', from: localClientId, target: p.id, meta: metaPayload });
+      });
+      relayTargets.forEach(function (p) {
+        publishSignal({ type: 'file-meta', target: p.id, meta: metaPayload });
+      });
+
+      var chunkSize = relayTargets.length > 0 ? 24 * 1024 : 64 * 1024;
       var startedAt = performance.now();
       var offset = 0;
       while (offset < item.file.size) {
-        var buf = await item.file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
+        var buf = await item.file.slice(offset, offset + chunkSize).arrayBuffer();
         var chunk = new Uint8Array(buf);
 
-        if (sendToWebRtc && state.actions) {
-          var chunkOpts = { metadata: { id: item.id, offset: offset } };
-          if (selectedPeer && selectedPeer.transport === 'webrtc') chunkOpts.target = selectedPeer.id;
-          await state.actions.fileChunkAction.send(chunk, chunkOpts);
+        if (p2pTargets.length > 0) {
+          var packed = packBinaryChunk(item.id, chunk);
+          for (var j = 0; j < p2pTargets.length; j++) {
+            var dc = state.rtcSessions.get(p2pTargets[j].id).dc;
+            if (dc && dc.readyState === 'open') {
+              await waitForDcDrain(dc);
+              dc.send(packed);
+            }
+          }
         }
-        if (sendToLocal && state.bc) {
-          state.bc.postMessage({
-            type: 'file-chunk',
-            from: localClientId,
-            target: selectedPeer && selectedPeer.transport === 'local' ? selectedPeer.id : null,
-            id: item.id,
-            chunk: chunk,
+        if (localTargets.length > 0 && state.bc) {
+          localTargets.forEach(function (p) {
+            state.bc.postMessage({ type: 'file-chunk', from: localClientId, target: p.id, id: item.id, chunk: chunk });
+          });
+        }
+        if (relayTargets.length > 0) {
+          var b64 = bytesToBase64(chunk);
+          relayTargets.forEach(function (p) {
+            publishSignal({ type: 'file-chunk', target: p.id, id: item.id, b64: b64 });
+          });
+          await new Promise(function (r) {
+            setTimeout(r, 18);
           });
         }
 
@@ -1360,17 +1783,19 @@
         renderQueueList();
       }
 
-      if (sendToWebRtc && state.actions) {
-        await state.actions.fileDoneAction.send({ id: item.id }, targetOption);
+      for (var k = 0; k < p2pTargets.length; k++) {
+        var dcDone = state.rtcSessions.get(p2pTargets[k].id).dc;
+        if (dcDone && dcDone.readyState === 'open') {
+          await waitForDcDrain(dcDone);
+          dcDone.send(JSON.stringify({ t: 'file-done', id: item.id }));
+        }
       }
-      if (sendToLocal && state.bc) {
-        state.bc.postMessage({
-          type: 'file-done',
-          from: localClientId,
-          target: selectedPeer && selectedPeer.transport === 'local' ? selectedPeer.id : null,
-          id: item.id,
-        });
-      }
+      localTargets.forEach(function (p) {
+        state.bc && state.bc.postMessage({ type: 'file-done', from: localClientId, target: p.id, id: item.id });
+      });
+      relayTargets.forEach(function (p) {
+        publishSignal({ type: 'file-done', target: p.id, id: item.id });
+      });
 
       item.status = 'completed';
       item.progress = 100;
@@ -1402,7 +1827,7 @@
     showToast('Files sent to ' + targetName);
   }
 
-  /* ===================== ROOM LIFECYCLE ===================== */
+  /* ===================== ROOM & SETTINGS LIFECYCLE ===================== */
   function setRoom(roomId, resetSessionClock) {
     state.roomId = roomId;
     el.roomCode.textContent = roomId;
@@ -1417,7 +1842,7 @@
 
     drawAllQrCanvases(buildQrScanUrl(roomId));
     handleAndroidHandoff(roomId);
-    connectWebRtcLazily(roomId);
+    connectRoomBridge(roomId);
   }
 
   function copyPairingLink() {
@@ -1429,21 +1854,35 @@
     }
   }
 
+  function setSettingsOpen(open) {
+    el.settingsBackdrop.hidden = !open;
+  }
+
   async function init() {
     el.deviceNameInput.value = state.deviceName;
     el.apkLink.href = getApkDownloadUrl();
     el.apkVersionLabel.textContent = 'v' + state.latestRelease.versionName;
 
-    // Open IndexedDB, migrate legacy history if any, load persisted history + PC output folder handle
     await openLocalDb();
     await migrateLegacyLocalStorageHistory();
     state.history = await dbGetAllTransfers();
     var savedFolderHandle = await dbLoadSetting('outputDirHandle');
-    if (savedFolderHandle) {
-      state.outputDirHandle = savedFolderHandle;
-    }
+    if (savedFolderHandle) state.outputDirHandle = savedFolderHandle;
     updateOutputFolderUi();
     fetchLatestReleaseInfo();
+
+    el.openSettingsBtn.addEventListener('click', function () {
+      setSettingsOpen(true);
+    });
+    el.headerSettingsBtn.addEventListener('click', function () {
+      setSettingsOpen(true);
+    });
+    el.closeSettingsBtn.addEventListener('click', function () {
+      setSettingsOpen(false);
+    });
+    el.settingsBackdrop.addEventListener('click', function (e) {
+      if (e.target === el.settingsBackdrop) setSettingsOpen(false);
+    });
 
     el.deviceNameForm.addEventListener('submit', function (e) {
       e.preventDefault();
@@ -1459,17 +1898,29 @@
       setRoom(generateRoomCode(8), true);
       showToast('New QR room generated');
     });
-
     el.heroNewQrBtn.addEventListener('click', function () {
       setRoom(generateRoomCode(8), true);
       showToast('New QR room generated');
+    });
+    el.settingsNewRoomBtn.addEventListener('click', function () {
+      setRoom(generateRoomCode(8), true);
+      setSettingsOpen(false);
+      showToast('New QR room generated');
+    });
+    el.settingsReconnectBtn.addEventListener('click', function () {
+      for (var i = 0; i < state.brokers.length; i++) {
+        if (!state.brokers[i].ready) openBroker(state.brokers[i]);
+      }
+      announceHello(null);
+      showToast('Reconnecting signaling & P2P...');
     });
 
     el.copyLinkBtn.addEventListener('click', copyPairingLink);
     el.heroCopyBtn.addEventListener('click', copyPairingLink);
 
     el.chooseFolderBtn.addEventListener('click', chooseOutputFolder);
-    el.resetFolderBtn.addEventListener('click', resetToAutoDownloads);
+    el.settingsChooseFolderBtn.addEventListener('click', chooseOutputFolder);
+    el.settingsResetFolderBtn.addEventListener('click', resetToAutoDownloads);
 
     el.deviceSearchInput.addEventListener('input', function () {
       state.searchQuery = el.deviceSearchInput.value || '';
@@ -1511,26 +1962,22 @@
     });
 
     var dragDepth = 0;
-    function setDropOverlayVisible(visible) {
-      el.dropOverlay.hidden = !visible;
-    }
-
     el.dropPane.addEventListener('dragenter', function (e) {
       e.preventDefault();
       dragDepth++;
-      setDropOverlayVisible(true);
+      el.dropOverlay.hidden = false;
     });
     el.dropPane.addEventListener('dragover', function (e) {
       e.preventDefault();
     });
     el.dropPane.addEventListener('dragleave', function () {
       dragDepth = Math.max(0, dragDepth - 1);
-      if (dragDepth === 0) setDropOverlayVisible(false);
+      if (dragDepth === 0) el.dropOverlay.hidden = true;
     });
     el.dropPane.addEventListener('drop', function (e) {
       e.preventDefault();
       dragDepth = 0;
-      setDropOverlayVisible(false);
+      el.dropOverlay.hidden = true;
       enqueueFiles(e.dataTransfer && e.dataTransfer.files);
     });
 
@@ -1565,27 +2012,26 @@
         state.historyTab = btn.getAttribute('data-history-tab') || 'all';
         document.querySelectorAll('[data-history-tab]').forEach(function (b) {
           b.className =
-            b.getAttribute('data-history-tab') === state.historyTab
-              ? 'tab-btn tab-btn--active'
-              : 'tab-btn';
+            b.getAttribute('data-history-tab') === state.historyTab ? 'tab-btn tab-btn--active' : 'tab-btn';
         });
         renderHistoryList();
       });
     });
 
-    // Keep connection alive across sleep/wake & network switches
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'visible') {
-        broadcastPresence(null);
+        announceHello(null);
         requestScreenWakeLock();
       }
     });
     window.addEventListener('online', function () {
-      if (state.roomId) {
-        connectWebRtcLazily(state.roomId);
+      for (var i = 0; i < state.brokers.length; i++) {
+        if (!state.brokers[i].ready) openBroker(state.brokers[i]);
       }
+      announceHello(null);
     });
     window.addEventListener('beforeunload', function () {
+      publishSignal({ type: 'leave' });
       if (state.bc) {
         try {
           state.bc.postMessage({ type: 'leave', from: localClientId });
@@ -1598,11 +2044,7 @@
     var fromUrl = sanitizeRoomCode(new URLSearchParams(window.location.search).get('room'));
     var savedSession = loadValidSavedSession();
     var initialRoom =
-      fromUrl.length >= 4
-        ? fromUrl
-        : savedSession
-        ? savedSession.roomId
-        : generateRoomCode(8);
+      fromUrl.length >= 4 ? fromUrl : savedSession ? savedSession.roomId : generateRoomCode(8);
 
     setRoom(initialRoom, false);
     renderHistoryList();

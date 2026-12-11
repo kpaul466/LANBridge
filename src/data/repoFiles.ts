@@ -63,21 +63,21 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'docs/index.html',
     category: 'GitHub Pages Web',
     language: 'html',
-    summary: 'WhatsApp Web split portal with big 280px hero + 210px sidebar QR, editable device name, PC folder picker, and Any File picker.',
+    summary: 'WhatsApp Web split portal with auto-hiding big QR, instant device detection banner, PC Settings menu drawer, and Any File picker.',
     content: docsIndexHtml,
   },
   {
     path: 'docs/style.css',
     category: 'GitHub Pages Web',
     language: 'css',
-    summary: 'Full-viewport WhatsApp Web split layout in Cyber-Minimalist Glass & Slate aesthetic.',
+    summary: 'Full-viewport WhatsApp Web split layout and Settings drawer in Cyber-Minimalist Glass & Slate aesthetic.',
     content: docsStyleCss,
   },
   {
     path: 'docs/app.js',
     category: 'GitHub Pages Web',
     language: 'javascript',
-    summary: 'Big QR renderer, IndexedDB local DB (with sending device name), PC output folder/Auto Downloads, 1h persistent session, and update push.',
+    summary: 'Dual-broker MQTT-WSS + native WebRTC P2P + relay fallback, instant "1 device detected" auto-hide QR, IndexedDB, PC folder picker, and Settings drawer.',
     content: docsAppJs,
   },
   {
@@ -140,7 +140,7 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'android/app/src/main/java/com/lanbridge/share/MainActivity.kt',
     category: 'Android Kotlin & Compose',
     language: 'kotlin',
-    summary: 'Editable device name, 1-hour session restore, Share Sheet, WebRTC bridge, auto-update banner, custom receive folder, and SQLite history UI.',
+    summary: 'Material 3 Scaffold with top Header (Scan QR + Menu/Settings), 4-tab Bottom Navigation Bar, Share Sheet, 1h session restore, and SQLite history.',
     content: mainActivityKt,
   },
   {
@@ -168,7 +168,7 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'android/app/src/main/java/com/lanbridge/share/WebBridgeEngine.kt',
     category: 'Android Kotlin & Compose',
     language: 'kotlin',
-    summary: 'Embedded Trystero WebRTC bridge with live device rename broadcast, 15s keep-alive heartbeat, and post-scan update push.',
+    summary: 'Zero-dependency inline MQTT-over-WSS + native WebRTC P2P DataChannel + relay fallback engine with instant detection and live device rename.',
     content: webBridgeEngineKt,
   },
   {

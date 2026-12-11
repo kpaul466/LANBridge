@@ -1,31 +1,38 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import QRCode from 'qrcode';
-import { joinRoom } from 'trystero';
 import {
   ArrowLeft,
   ArrowUpCircle,
   Check,
   CheckCheck,
+  CheckCircle2,
   Copy,
+  Database,
   Download,
   FolderOpen,
   Image,
+  Menu,
   Paperclip,
   QrCode,
   RefreshCw,
   Search,
   Send,
-  Settings2,
+  Settings,
+  Smartphone,
+  Wifi,
   X,
 } from 'lucide-react';
+import {
+  BridgePeer,
+  IncomingFileMeta,
+  LanBridgeTransport,
+} from '../utils/lanBridgeTransport';
 
-const TRYSTERO_APP_ID = 'lanbridge-share-webrtc-v1';
 const ANDROID_PACKAGE_ID = 'com.lanbridge.share';
 const LEGACY_HISTORY_KEY = 'lanbridge_file_history_v1';
 const DEVICE_NAME_KEY = 'lanbridge_device_name_v1';
 const SESSION_STORAGE_KEY = 'lanbridge_active_session_v1';
 const ONE_HOUR_MS = 60 * 60 * 1000;
-const CHUNK_SIZE = 64 * 1024;
 const DEFAULT_VERSION = { versionCode: 2, versionName: '1.1.0' };
 const DB_NAME = 'LANBridgeLocalDB';
 const DB_VERSION = 1;
@@ -43,17 +50,6 @@ interface DirectoryHandleLike {
       close: () => Promise<void>;
     }>;
   }>;
-}
-
-interface PeerInfo {
-  id: string;
-  name: string;
-  platform: string;
-  transport: 'webrtc' | 'local';
-  versionCode?: number | null;
-  versionName?: string | null;
-  updatePushed?: boolean;
-  joinedAt: number;
 }
 
 interface OutgoingItem {
@@ -175,6 +171,12 @@ function formatTime(ts: number): string {
   } catch {
     return '';
   }
+}
+
+function transportLabel(transport: BridgePeer['transport']): string {
+  if (transport === 'p2p') return 'P2P Direct';
+  if (transport === 'local') return 'Local Tab';
+  return 'Connected (Relay)';
 }
 
 function triggerAutoBrowserDownload(blobUrl: string, fileName: string): void {
@@ -318,10 +320,12 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   const [deviceName, setDeviceName] = useState<string>(() => loadDeviceName());
   const [deviceNameDraft, setDeviceNameDraft] = useState<string>(() => loadDeviceName());
   const [outputDirHandle, setOutputDirHandle] = useState<DirectoryHandleLike | null>(null);
-  const [peers, setPeers] = useState<PeerInfo[]>([]);
+  const [peers, setPeers] = useState<BridgePeer[]>([]);
+  const [brokerCount, setBrokerCount] = useState<number>(0);
   const [selectedTargetId, setSelectedTargetId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [showQrPanel, setShowQrPanel] = useState(true);
+  const [showSettingsDrawer, setShowSettingsDrawer] = useState(false);
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
   const [outgoing, setOutgoing] = useState<OutgoingItem[]>([]);
   const [history, setHistory] = useState<HistoryItem[]>([]);
@@ -329,7 +333,6 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   const [liveSpeedMbps, setLiveSpeedMbps] = useState<number>(0);
   const [isDragging, setIsDragging] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
-  const [showRepoEditor, setShowRepoEditor] = useState(false);
   const [userDraft, setUserDraft] = useState(githubUser);
   const [repoDraft, setRepoDraft] = useState(githubRepo);
   const [latestRelease, setLatestRelease] = useState({
@@ -338,7 +341,6 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     apkUrl: apkDownloadUrl,
   });
 
-  const localClientIdRef = useRef<string>(`web-${Math.random().toString(36).slice(2, 10)}`);
   const dbRef = useRef<IDBDatabase | null>(null);
   const outputDirHandleRef = useRef<DirectoryHandleLike | null>(null);
   const deviceNameRef = useRef<string>(deviceName);
@@ -348,29 +350,12 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef<number>(0);
-  const bcRef = useRef<BroadcastChannel | null>(null);
+  const transportRef = useRef<LanBridgeTransport | null>(null);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const latestReleaseRef = useRef(latestRelease);
   const incomingBuffersRef = useRef<
     Map<string, { chunks: Uint8Array[]; name: string; size: number; mime: string; received: number; startedAt: number }>
   >(new Map());
-  const peersRef = useRef<Map<string, PeerInfo>>(new Map());
-  const actionsRef = useRef<{
-    hello: { send: (data: { name: string; platform: string }, options?: { target?: string }) => Promise<void> };
-    fileMeta: {
-      send: (
-        data: { id: string; name: string; size: number; mime: string; senderName?: string },
-        options?: { target?: string }
-      ) => Promise<void>;
-    };
-    fileChunk: {
-      send: (data: Uint8Array, options?: { target?: string; metadata?: { id: string; offset: number } }) => Promise<void>;
-    };
-    fileDone: { send: (data: { id: string }, options?: { target?: string }) => Promise<void> };
-    appUpdate: {
-      send: (data: { versionCode: number; versionName: string; apkUrl: string }, options?: { target?: string }) => Promise<void>;
-    };
-  } | null>(null);
 
   latestReleaseRef.current = latestRelease;
   deviceNameRef.current = deviceName;
@@ -380,6 +365,11 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   const isAndroidBrowser = /Android/i.test(navigator.userAgent);
   const isPairScanLanding = new URLSearchParams(window.location.search).get('pair') === '1';
 
+  useEffect(() => {
+    setUserDraft(githubUser);
+    setRepoDraft(githubRepo);
+  }, [githubUser, githubRepo]);
+
   // Open IndexedDB on mount, migrate any legacy localStorage history, load persisted records & PC folder handle
   useEffect(() => {
     let active = true;
@@ -388,7 +378,6 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
       if (!active) return;
       dbRef.current = db;
 
-      // Migrate legacy localStorage records if present
       try {
         const legacyRaw = localStorage.getItem(LEGACY_HISTORY_KEY);
         if (legacyRaw && db) {
@@ -427,6 +416,16 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     const id = window.setInterval(() => setNowTick(Date.now()), 30000);
     return () => window.clearInterval(id);
   }, []);
+
+  // Close Settings drawer with Escape key
+  useEffect(() => {
+    if (!showSettingsDrawer) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowSettingsDrawer(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showSettingsDrawer]);
 
   // Manage Screen Wake Lock while devices are connected
   useEffect(() => {
@@ -555,29 +554,6 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     }
   }, [peers, selectedTargetId]);
 
-  const broadcastPresence = useCallback((targetId?: string) => {
-    const name = deviceNameRef.current;
-    const platform = navigator.platform || 'Browser';
-    if (actionsRef.current) {
-      actionsRef.current.hello
-        .send({ name, platform }, targetId ? { target: targetId } : undefined)
-        .catch(() => {});
-    }
-    if (bcRef.current) {
-      try {
-        bcRef.current.postMessage({
-          type: 'hello',
-          from: localClientIdRef.current,
-          target: targetId || null,
-          name,
-          platform,
-        });
-      } catch {
-        // ignore
-      }
-    }
-  }, []);
-
   const handleSaveDeviceName = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = deviceNameDraft.trim().slice(0, 32) || detectDefaultDeviceName();
@@ -589,7 +565,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     } catch {
       // ignore
     }
-    broadcastPresence();
+    transportRef.current?.updateLocalName(cleaned);
     onNotify(`Device name set to "${cleaned}"`);
   };
 
@@ -663,35 +639,25 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   );
 
   const pushUpdateToPeer = useCallback(
-    (peer: PeerInfo) => {
-      if (!actionsRef.current || peer.transport !== 'webrtc') return;
+    (peer: BridgePeer) => {
+      if (!transportRef.current || peer.transport === 'local') return;
       const rel = latestReleaseRef.current;
-      actionsRef.current.appUpdate
-        .send(
-          {
-            versionCode: rel.versionCode,
-            versionName: rel.versionName,
-            apkUrl: rel.apkUrl,
-          },
-          { target: peer.id }
-        )
-        .then(() => {
-          const existing = peersRef.current.get(peer.id);
-          if (existing) {
-            peersRef.current.set(peer.id, { ...existing, updatePushed: true });
-            setPeers(Array.from(peersRef.current.values()));
-          }
-          onNotify(`Update v${rel.versionName} pushed to ${peer.name}`);
-        })
-        .catch(() => {});
+      transportRef.current.sendUpdatePush(peer.id, {
+        versionCode: rel.versionCode,
+        versionName: rel.versionName,
+        apkUrl: rel.apkUrl,
+      });
+      transportRef.current.markPeerUpdatePushed(peer.id);
+      onNotify(`Update v${rel.versionName} pushed to ${peer.name}`);
     },
     [onNotify]
   );
 
+  // Check if newly fetched GitHub release should push update to already-connected outdated Android peers
   useEffect(() => {
-    peersRef.current.forEach((peer) => {
+    peers.forEach((peer) => {
       if (
-        peer.transport === 'webrtc' &&
+        peer.transport !== 'local' &&
         peer.versionCode &&
         peer.versionCode < latestRelease.versionCode &&
         !peer.updatePushed
@@ -699,26 +665,19 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         pushUpdateToPeer(peer);
       }
     });
-  }, [latestRelease, pushUpdateToPeer]);
+  }, [latestRelease, peers, pushUpdateToPeer]);
 
-  // Core room connection (Trystero WebRTC + BroadcastChannel + 15s keep-alive for 1h+ persistence)
+  // Core room connection: Dual-Broker MQTT-over-WSS + Native WebRTC P2P + Relay Fallback + BroadcastChannel
   useEffect(() => {
-    peersRef.current.clear();
     setPeers([]);
+    setBrokerCount(0);
     setSessionExpiresAt(saveOneHourSession(roomId, false));
 
     const nextUrl = new URL(window.location.href);
     nextUrl.searchParams.set('room', roomId);
     window.history.replaceState({}, '', nextUrl.toString());
 
-    const syncPeers = () => setPeers(Array.from(peersRef.current.values()));
-    const myId = localClientIdRef.current;
-
-    const handleIncomingMeta = (
-      meta: { id: string; name: string; size: number; mime: string; senderName?: string },
-      peerId: string,
-      peerName: string
-    ) => {
+    const handleIncomingMeta = (meta: IncomingFileMeta, peerId: string, peerName: string) => {
       if (!meta?.id) return;
       setSessionExpiresAt(saveOneHourSession(roomId, true));
       const resolvedSender = meta.senderName?.trim() || peerName || 'Connected Device';
@@ -749,12 +708,11 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
       ]);
     };
 
-    const handleIncomingChunk = (transferId: string, chunkData: Uint8Array | ArrayBuffer) => {
+    const handleIncomingChunk = (transferId: string, chunkData: Uint8Array) => {
       const bucket = incomingBuffersRef.current.get(transferId);
       if (!bucket) return;
-      const bytes = chunkData instanceof Uint8Array ? chunkData : new Uint8Array(chunkData);
-      bucket.chunks.push(bytes);
-      bucket.received += bytes.byteLength;
+      bucket.chunks.push(chunkData);
+      bucket.received += chunkData.byteLength;
       const elapsedSec = Math.max((performance.now() - bucket.startedAt) / 1000, 0.05);
       const speedMbps = bucket.received / (1024 * 1024) / elapsedSec;
       const progress = bucket.size > 0 ? Math.min(100, Math.round((bucket.received / bucket.size) * 100)) : 100;
@@ -789,214 +747,63 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
       );
     };
 
-    // 1. Local same-origin BroadcastChannel bridge
-    let bc: BroadcastChannel | null = null;
-    if (typeof BroadcastChannel !== 'undefined') {
-      bc = new BroadcastChannel(`lanbridge-room-${roomId}`);
-      bcRef.current = bc;
-      bc.onmessage = (ev) => {
-        const msg = ev.data;
-        if (!msg || msg.from === myId) return;
-        if (msg.target && msg.target !== myId) return;
-
-        if (msg.type === 'hello' || msg.type === 'hello-ack') {
-          const existed = peersRef.current.has(msg.from);
-          peersRef.current.set(msg.from, {
-            id: msg.from,
-            name: msg.name || 'Browser Tab',
-            platform: msg.platform || 'Browser',
-            transport: 'local',
-            joinedAt: Date.now(),
-          });
-          setSessionExpiresAt(saveOneHourSession(roomId, true));
-          if (msg.type === 'hello') {
-            bc?.postMessage({
-              type: 'hello-ack',
-              from: myId,
-              target: msg.from,
-              name: deviceNameRef.current,
-              platform: navigator.platform || 'Browser',
-            });
+    const transport = new LanBridgeTransport(
+      roomId,
+      deviceNameRef.current,
+      navigator.platform || 'Browser',
+      {
+        onBrokerStatusChange: (count) => setBrokerCount(count),
+        onPeersChange: (nextPeers, newlyDetected) => {
+          setPeers(nextPeers);
+          if (nextPeers.length > 0) {
+            setSessionExpiresAt(saveOneHourSession(roomId, true));
           }
-          syncPeers();
-          if (!existed) onNotify(`${msg.name || 'Browser Tab'} connected`);
-        } else if (msg.type === 'leave') {
-          peersRef.current.delete(msg.from);
-          syncPeers();
-        } else if (msg.type === 'file-meta') {
-          const peerName = peersRef.current.get(msg.from)?.name || 'Browser Tab';
-          handleIncomingMeta(msg.meta, msg.from, peerName);
-        } else if (msg.type === 'file-chunk') {
-          handleIncomingChunk(msg.id, msg.chunk);
-        } else if (msg.type === 'file-done') {
-          handleIncomingDone(msg.id);
-        }
-      };
+          if (newlyDetected) {
+            const label =
+              nextPeers.length === 1
+                ? `1 device detected · ${newlyDetected.name}`
+                : `${nextPeers.length} devices detected · ${newlyDetected.name}`;
+            onNotify(label);
 
-      bc.postMessage({
-        type: 'hello',
-        from: myId,
-        name: deviceNameRef.current,
-        platform: navigator.platform || 'Browser',
-      });
-    }
-
-    // 2. Serverless WebRTC Trystero room
-    let room: ReturnType<typeof joinRoom> | null = null;
-    let keepAliveInterval: number | null = null;
-    try {
-      room = joinRoom(
-        {
-          appId: TRYSTERO_APP_ID,
-          relayConfig: { redundancy: 6 },
-          rtcConfig: {
-            iceServers: [
-              { urls: 'stun:stun.l.google.com:19302' },
-              { urls: 'stun:stun1.l.google.com:19302' },
-              { urls: 'stun:stun2.l.google.com:19302' },
-            ],
-          },
+            if (
+              newlyDetected.transport !== 'local' &&
+              newlyDetected.versionCode &&
+              newlyDetected.versionCode < latestReleaseRef.current.versionCode &&
+              !newlyDetected.updatePushed
+            ) {
+              pushUpdateToPeer(newlyDetected);
+            }
+          }
         },
-        roomId
-      );
-
-      const helloAction = room.makeAction<{
-        name: string;
-        platform: string;
-        versionCode?: number;
-        versionName?: string;
-      }>('peer-hello');
-      const fileMetaAction = room.makeAction<{
-        id: string;
-        name: string;
-        size: number;
-        mime: string;
-        senderName?: string;
-      }>('file-meta');
-      const fileChunkAction = room.makeAction<Uint8Array>('file-chunk');
-      const fileDoneAction = room.makeAction<{ id: string }>('file-done');
-      const appUpdateAction = room.makeAction<{ versionCode: number; versionName: string; apkUrl: string }>('app-update');
-
-      actionsRef.current = {
-        hello: helloAction,
-        fileMeta: fileMetaAction,
-        fileChunk: fileChunkAction,
-        fileDone: fileDoneAction,
-        appUpdate: appUpdateAction,
-      };
-
-      room.onPeerJoin(
-        ({ peerId }) => {
-          peersRef.current.set(peerId, {
-            id: peerId,
-            name: `Device ${peerId.slice(0, 5)}`,
-            platform: 'WebRTC',
-            transport: 'webrtc',
-            joinedAt: Date.now(),
-          });
-          setSessionExpiresAt(saveOneHourSession(roomId, true));
-          syncPeers();
-          helloAction
-            .send({ name: deviceNameRef.current, platform: navigator.platform || 'Browser' }, { target: peerId })
-            .catch(() => {});
-          onNotify('Device connected (1-hour keep-alive active)');
+        onIncomingFileMeta: handleIncomingMeta,
+        onIncomingFileChunk: handleIncomingChunk,
+        onIncomingFileDone: (transferId) => {
+          void handleIncomingDone(transferId);
         },
-        { replay: true }
-      );
+      }
+    );
 
-      room.onPeerLeave(({ peerId }) => {
-        peersRef.current.delete(peerId);
-        syncPeers();
-      });
-
-      helloAction.onMessage((data, { peerId }) => {
-        const prev = peersRef.current.get(peerId) || {
-          id: peerId,
-          name: `Device ${peerId.slice(0, 5)}`,
-          platform: 'WebRTC',
-          transport: 'webrtc' as const,
-          joinedAt: Date.now(),
-        };
-        const updated: PeerInfo = {
-          ...prev,
-          name: data?.name || prev.name,
-          platform: data?.platform || prev.platform || 'Browser',
-          transport: 'webrtc',
-          versionCode: data?.versionCode ? Number(data.versionCode) : prev.versionCode ?? null,
-          versionName: data?.versionName ? String(data.versionName) : prev.versionName ?? null,
-        };
-        peersRef.current.set(peerId, updated);
-        syncPeers();
-
-        if (
-          updated.versionCode &&
-          updated.versionCode < latestReleaseRef.current.versionCode &&
-          !updated.updatePushed
-        ) {
-          pushUpdateToPeer(updated);
-        }
-      });
-
-      fileMetaAction.onMessage((meta, { peerId }) => {
-        const peerName = peersRef.current.get(peerId)?.name || `Device ${peerId.slice(0, 5)}`;
-        handleIncomingMeta(meta, peerId, peerName);
-      });
-
-      fileChunkAction.onMessage((chunkData, { metadata }) => {
-        const transferId = (metadata as { id?: string } | undefined)?.id;
-        if (transferId) handleIncomingChunk(transferId, chunkData);
-      });
-
-      fileDoneAction.onMessage((payload) => {
-        if (payload?.id) handleIncomingDone(payload.id);
-      });
-
-      // 15-second keep-alive heartbeat maintains NAT/WebRTC mappings for 1+ hour
-      keepAliveInterval = window.setInterval(() => {
-        if (peersRef.current.size > 0) {
-          helloAction
-            .send({ name: deviceNameRef.current, platform: navigator.platform || 'Browser' })
-            .catch(() => {});
-        }
-      }, 15000);
-    } catch (err) {
-      console.warn('WebRTC signaling unavailable:', err);
-    }
+    transportRef.current = transport;
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        broadcastPresence();
+        transport.reconnectNow();
       }
     };
-    const handleUnload = () => {
-      try {
-        bc?.postMessage({ type: 'leave', from: myId });
-      } catch {
-        // ignore
-      }
-    };
+    const handleOnline = () => transport.reconnectNow();
+
     document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('beforeunload', handleUnload);
+    window.addEventListener('online', handleOnline);
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('beforeunload', handleUnload);
-      if (keepAliveInterval !== null) window.clearInterval(keepAliveInterval);
-      actionsRef.current = null;
-      if (bc) {
-        try {
-          bc.postMessage({ type: 'leave', from: myId });
-          bc.close();
-        } catch {
-          // ignore
-        }
-        bcRef.current = null;
-      }
-      if (room) {
-        room.leave().catch(() => {});
+      window.removeEventListener('online', handleOnline);
+      transport.destroy();
+      if (transportRef.current === transport) {
+        transportRef.current = null;
       }
     };
-  }, [roomId, onNotify, pushUpdateToPeer, saveBlobToPcDestination, broadcastPresence]);
+  }, [roomId, onNotify, pushUpdateToPeer, saveBlobToPcDestination]);
 
   const handleEnqueueFiles = useCallback((fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -1011,21 +818,11 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   }, []);
 
   const handleSendQueue = async () => {
-    if (peers.length === 0) return;
+    if (peers.length === 0 || !transportRef.current) return;
     setSessionExpiresAt(saveOneHourSession(roomId, true));
     const selectedPeer = selectedTargetId ? peers.find((p) => p.id === selectedTargetId) || null : null;
-    const sendToLocal = selectedPeer
-      ? selectedPeer.transport === 'local'
-      : peers.some((p) => p.transport === 'local');
-    const sendToWebRtc = selectedPeer
-      ? selectedPeer.transport === 'webrtc'
-      : peers.some((p) => p.transport === 'webrtc');
-
-    const targetOption =
-      selectedPeer && selectedPeer.transport === 'webrtc' ? { target: selectedPeer.id } : undefined;
     const targetLabel = selectedPeer ? selectedPeer.name : `All Connected (${peers.length})`;
     const targetPeerId = selectedPeer ? selectedPeer.id : null;
-    const myId = localClientIdRef.current;
 
     const queuedItems = outgoing.filter((i) => i.status === 'queued');
 
@@ -1034,72 +831,17 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         prev.map((row) => (row.id === item.id ? { ...row, status: 'sending', progress: 0 } : row))
       );
 
-      const metaPayload = {
-        id: item.id,
-        name: item.file.name,
-        size: item.file.size,
-        mime: item.file.type || 'application/octet-stream',
-        senderName: deviceNameRef.current,
-      };
-
-      if (sendToWebRtc && actionsRef.current) {
-        await actionsRef.current.fileMeta.send(metaPayload, targetOption);
-      }
-      if (sendToLocal && bcRef.current) {
-        bcRef.current.postMessage({
-          type: 'file-meta',
-          from: myId,
-          target: selectedPeer && selectedPeer.transport === 'local' ? selectedPeer.id : null,
-          meta: metaPayload,
-        });
-      }
-
-      const startedAt = performance.now();
-      let offset = 0;
-      let latestSpeed = 0;
-
-      while (offset < item.file.size) {
-        const buffer = await item.file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
-        const chunk = new Uint8Array(buffer);
-
-        if (sendToWebRtc && actionsRef.current) {
-          await actionsRef.current.fileChunk.send(chunk, {
-            ...(selectedPeer && selectedPeer.transport === 'webrtc' ? { target: selectedPeer.id } : {}),
-            metadata: { id: item.id, offset },
-          });
+      const { finalSpeedMbps } = await transportRef.current.sendFile(
+        item.file,
+        item.id,
+        targetPeerId,
+        (progress, speedMbps) => {
+          setLiveSpeedMbps(speedMbps);
+          setOutgoing((prev) =>
+            prev.map((row) => (row.id === item.id ? { ...row, progress, speedMbps } : row))
+          );
         }
-        if (sendToLocal && bcRef.current) {
-          bcRef.current.postMessage({
-            type: 'file-chunk',
-            from: myId,
-            target: selectedPeer && selectedPeer.transport === 'local' ? selectedPeer.id : null,
-            id: item.id,
-            chunk,
-          });
-        }
-
-        offset += chunk.byteLength;
-        const elapsedSec = Math.max((performance.now() - startedAt) / 1000, 0.05);
-        latestSpeed = offset / (1024 * 1024) / elapsedSec;
-        const progress = Math.min(100, Math.round((offset / item.file.size) * 100));
-
-        setLiveSpeedMbps(latestSpeed);
-        setOutgoing((prev) =>
-          prev.map((row) => (row.id === item.id ? { ...row, progress, speedMbps: latestSpeed } : row))
-        );
-      }
-
-      if (sendToWebRtc && actionsRef.current) {
-        await actionsRef.current.fileDone.send({ id: item.id }, targetOption);
-      }
-      if (sendToLocal && bcRef.current) {
-        bcRef.current.postMessage({
-          type: 'file-done',
-          from: myId,
-          target: selectedPeer && selectedPeer.transport === 'local' ? selectedPeer.id : null,
-          id: item.id,
-        });
-      }
+      );
 
       const sentRecord: HistoryItem = {
         id: item.id,
@@ -1109,7 +851,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         peerId: targetPeerId,
         peerName: targetLabel,
         savedTo: 'Sent',
-        speedMbps: latestSpeed,
+        speedMbps: finalSpeedMbps,
         progress: 100,
         status: 'completed',
         timestamp: Date.now(),
@@ -1141,12 +883,16 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     onNotify(`New QR room ${fresh}`);
   };
 
+  const handleReconnectNow = () => {
+    transportRef.current?.reconnectNow();
+    onNotify('Reconnecting signaling & peers...');
+  };
+
   const handleSaveRepoConfig = (e: React.FormEvent) => {
     e.preventDefault();
     const u = userDraft.trim() || 'lanbridge-dev';
     const r = repoDraft.trim() || 'lanbridge-share';
     onUpdateRepoConfig(u, r);
-    setShowRepoEditor(false);
     onNotify(`Updated APK target to ${u}/${r}`);
   };
 
@@ -1191,9 +937,19 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   const downloadableCount = history.filter((i) => i.direction === 'received' && i.blobUrl).length;
   const remainingMinutes = Math.max(1, Math.ceil(Math.max(0, sessionExpiresAt - nowTick) / 60000));
 
+  const detectedHeading =
+    peers.length === 1
+      ? `1 device detected · ${peers[0].name}`
+      : `${peers.length} devices detected`;
+
+  const detectedSummary =
+    peers.length === 1
+      ? `${peers[0].platform} · ${transportLabel(peers[0].transport)} · 1h keep-alive active (${remainingMinutes}m left)`
+      : `${peers.map((p) => p.name).join(', ')} · 1h keep-alive active (${remainingMinutes}m left)`;
+
   return (
-    <div className="grid h-[calc(100dvh-116px)] min-h-[620px] grid-cols-1 overflow-hidden rounded-[20px] border border-white/[0.08] bg-[#090D16] shadow-2xl shadow-black/40 lg:grid-cols-[380px_minmax(0,1fr)]">
-      {/* LEFT SIDEBAR: Device Name + Big Left QR + Connected Devices */}
+    <div className="relative grid h-[calc(100dvh-116px)] min-h-[620px] grid-cols-1 overflow-hidden rounded-[20px] border border-white/[0.08] bg-[#090D16] shadow-2xl shadow-black/40 lg:grid-cols-[380px_minmax(0,1fr)]">
+      {/* LEFT SIDEBAR: Header with Menu + Device Name + Sidebar QR + Connected Devices */}
       <aside
         aria-label="QR Pairing and Connected Devices"
         className={`${
@@ -1201,17 +957,30 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         } h-full min-h-0 flex-col border-r border-white/[0.08] bg-[#0C1220]`}
       >
         {/* Sidebar Header */}
-        <div className="flex h-[58px] shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] bg-[#111827] px-4">
-          <div className="min-w-0">
-            <div className="text-sm font-bold tracking-tight text-slate-50">LANBridge</div>
-            <div
-              role="status"
-              aria-live="polite"
-              className={`truncate font-mono text-[11px] ${peers.length > 0 ? 'text-emerald-400' : 'text-amber-400'}`}
+        <div className="flex h-[58px] shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] bg-[#111827] px-3.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setShowSettingsDrawer(true)}
+              title="Open Menu & Settings"
+              aria-label="Open Menu and Settings"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-slate-200 transition-colors hover:border-sky-400/40 hover:bg-white/[0.1] hover:text-sky-300"
             >
-              {peers.length > 0
-                ? `${peers.length} ${peers.length === 1 ? 'device' : 'devices'} connected · 1h hold (${remainingMinutes}m)`
-                : `Room ${roomId} · Waiting`}
+              <Menu className="h-4 w-4" />
+            </button>
+            <div className="min-w-0">
+              <div className="text-sm font-bold tracking-tight text-slate-50">LANBridge</div>
+              <div
+                role="status"
+                aria-live="polite"
+                className={`truncate font-mono text-[11px] ${peers.length > 0 ? 'text-emerald-400' : 'text-amber-400'}`}
+              >
+                {peers.length > 0
+                  ? `${peers.length} ${peers.length === 1 ? 'device' : 'devices'} detected · ${remainingMinutes}m`
+                  : brokerCount > 0
+                    ? `Room ${roomId} · Ready (${brokerCount}/2)`
+                    : `Room ${roomId} · Connecting...`}
+              </div>
             </div>
           </div>
 
@@ -1250,7 +1019,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
           </div>
         </div>
 
-        {/* Manual Device Name Editor */}
+        {/* Manual Device Name Quick Bar */}
         <form
           onSubmit={handleSaveDeviceName}
           className="shrink-0 border-b border-white/[0.08] bg-[#111827]/60 px-3.5 py-2.5"
@@ -1285,7 +1054,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
           <div className="mx-3 mt-2.5 shrink-0 rounded-xl border border-sky-400/35 bg-[#090D16]/85 p-3">
             <p className="text-[11px] leading-relaxed text-slate-300">
               {isPlaceholderRepo
-                ? 'Set your GitHub repo below so Android can launch or download your published APK.'
+                ? 'Set your GitHub repo in Settings so Android can launch or download your published APK.'
                 : 'Open LANBridge app to connect & check updates, or download the latest APK.'}
             </p>
             {!isPlaceholderRepo && (
@@ -1308,7 +1077,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
           </div>
         )}
 
-        {/* Large Left Sidebar QR Panel (204x204) */}
+        {/* Left Sidebar QR Panel (204x204 — stays accessible even after right hero hides) */}
         {showQrPanel && (
           <div className="shrink-0 border-b border-white/[0.08] bg-[#111827]/40 px-4 py-3.5">
             <div className="flex flex-col items-center gap-2.5">
@@ -1330,48 +1099,16 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    setUserDraft(githubUser);
-                    setRepoDraft(githubRepo);
-                    setShowRepoEditor((v) => !v);
-                  }}
+                  onClick={() => setShowSettingsDrawer(true)}
                   className="inline-flex max-w-[165px] items-center gap-1 truncate font-mono text-[10px] text-slate-400 transition-colors hover:text-sky-400"
                 >
-                  <Settings2 className="h-3 w-3 shrink-0" />
+                  <Settings className="h-3 w-3 shrink-0" />
                   <span className="truncate">
                     {githubUser}/{githubRepo}
                   </span>
                 </button>
               </div>
             </div>
-
-            {showRepoEditor && (
-              <form
-                onSubmit={handleSaveRepoConfig}
-                className="mt-2.5 grid grid-cols-2 gap-2 rounded-xl border border-sky-400/25 bg-[#090D16] p-2.5"
-              >
-                <input
-                  type="text"
-                  value={userDraft}
-                  onChange={(e) => setUserDraft(e.target.value)}
-                  placeholder="GitHub user"
-                  className="h-8 rounded-lg border border-white/10 bg-[#111827] px-2 font-mono text-[11px] text-slate-100 outline-none focus:border-sky-400"
-                />
-                <input
-                  type="text"
-                  value={repoDraft}
-                  onChange={(e) => setRepoDraft(e.target.value)}
-                  placeholder="Repository"
-                  className="h-8 rounded-lg border border-white/10 bg-[#111827] px-2 font-mono text-[11px] text-slate-100 outline-none focus:border-sky-400"
-                />
-                <button
-                  type="submit"
-                  className="col-span-2 h-7 rounded-lg bg-sky-400 text-[11px] font-semibold text-slate-950 hover:bg-sky-300"
-                >
-                  Save GitHub Target
-                </button>
-              </form>
-            )}
           </div>
         )}
 
@@ -1456,7 +1193,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                           {peer.name}
                         </span>
                         <span className="shrink-0 font-mono text-[10px] text-emerald-400">
-                          Online
+                          {peer.transport === 'p2p' ? 'P2P' : peer.transport === 'local' ? 'Local' : 'Relay'}
                         </span>
                       </div>
                       {outdated ? (
@@ -1467,8 +1204,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                       ) : (
                         <p className="truncate text-[11px] text-slate-400">
                           {peer.platform}
-                          {peer.versionName ? ` · v${peer.versionName}` : ''} ·{' '}
-                          {peer.transport === 'local' ? 'Local Tab' : 'WebRTC'}
+                          {peer.versionName ? ` · v${peer.versionName}` : ''} · {transportLabel(peer.transport)}
                         </p>
                       )}
                     </div>
@@ -1489,7 +1225,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         </div>
       </aside>
 
-      {/* RIGHT MAIN PANE: Big QR Hero (when idle) + File Stream + Composer */}
+      {/* RIGHT MAIN PANE: Header + Instant Detection Banner + Big QR Hero (auto-hides on connect) + File Stream + Composer */}
       <section
         aria-label="File Transfer Workspace"
         onDragEnter={(e) => {
@@ -1550,9 +1286,9 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
               </h2>
               <p className="truncate text-[11px] text-slate-400">
                 {activePeer
-                  ? `${activePeer.platform}${activePeer.versionName ? ` · v${activePeer.versionName}` : ''} · 1h keep-alive active`
+                  ? `${activePeer.platform}${activePeer.versionName ? ` · v${activePeer.versionName}` : ''} · ${transportLabel(activePeer.transport)}`
                   : peers.length > 0
-                    ? `${peers.length} ${peers.length === 1 ? 'device' : 'devices'} online · Bidirectional multi-file bridge`
+                    ? `${peers.length} ${peers.length === 1 ? 'device' : 'devices'} detected · Bidirectional multi-file bridge`
                     : 'Scan the big QR code below to pair your Android phone or another PC'}
               </p>
             </div>
@@ -1560,7 +1296,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
 
           <div className="flex shrink-0 items-center gap-2">
             {/* PC Output Folder Selector */}
-            <div className="flex items-center gap-1">
+            <div className="hidden items-center gap-1 sm:flex">
               <button
                 type="button"
                 onClick={handleChooseOutputFolder}
@@ -1610,15 +1346,16 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
               </button>
             )}
 
-            {history.length > 0 && (
-              <button
-                type="button"
-                onClick={handleClearDb}
-                className="h-8 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] font-medium text-slate-300 hover:bg-white/[0.08]"
-              >
-                Clear DB
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setShowSettingsDrawer(true)}
+              title="Open Settings"
+              aria-label="Open Settings"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] font-semibold text-slate-200 transition-colors hover:border-sky-400/40 hover:bg-white/[0.1] hover:text-sky-300"
+            >
+              <Settings className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Settings</span>
+            </button>
           </div>
         </header>
 
@@ -1645,9 +1382,40 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
           </span>
         </div>
 
-        {/* Scrollable Workspace: Big QR Spotlight Hero (when idle) + File History Stream */}
+        {/* Scrollable Workspace: Instant Detection Banner / Big QR Hero (auto-hides on connect) + File History Stream */}
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
-          {/* Big QR Hero Spotlight when no device is paired yet */}
+          {/* Instant Emerald "1 device detected" Banner (shown immediately when >= 1 device pairs) */}
+          {peers.length > 0 && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3"
+            >
+              <div className="flex min-w-0 items-center gap-3">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-400">
+                  <CheckCircle2 className="h-5 w-5" />
+                </span>
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-bold text-emerald-300">
+                    {detectedHeading}
+                  </div>
+                  <div className="truncate text-[11px] text-emerald-200/80">
+                    {detectedSummary}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-emerald-500 px-3 text-xs font-bold text-slate-950 transition-colors hover:bg-emerald-400"
+              >
+                <Paperclip className="h-3.5 w-3.5" />
+                Send Files Now
+              </button>
+            </div>
+          )}
+
+          {/* Big QR Hero Spotlight — ONLY shown when 0 devices are connected; hides immediately on detection */}
           {peers.length === 0 && (
             <div className="mx-auto mb-6 max-w-2xl rounded-[24px] border border-white/[0.08] bg-[#111827]/85 p-6 shadow-2xl shadow-black/40 backdrop-blur-xl">
               <div className="flex flex-col items-center gap-6 md:flex-row">
@@ -1668,7 +1436,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                     Instant Local &amp; QR File Bridge
                   </h3>
                   <p className="text-xs leading-relaxed text-slate-400">
-                    Point your Android phone at this QR code to connect directly. If the app isn’t installed yet, the latest APK downloads automatically. Paired sessions stay active for at least 1 hour.
+                    Point your Android phone at this QR code to pair instantly. As soon as your phone scans, this QR hides automatically and your device appears ready for bidirectional file transfer.
                   </p>
                   <div className="flex flex-wrap items-center justify-center gap-3 border-t border-white/[0.08] pt-3 md:justify-between">
                     <div>
@@ -1705,7 +1473,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
 
           {/* Empty state when connected with no files */}
           {peers.length > 0 && filteredHistory.length === 0 && (
-            <div className="mx-auto my-12 max-w-md rounded-2xl border border-white/[0.08] bg-[#111827]/60 px-6 py-8 text-center">
+            <div className="mx-auto my-8 max-w-md rounded-2xl border border-white/[0.08] bg-[#111827]/60 px-6 py-8 text-center">
               <p className="text-sm font-bold text-slate-100">Ready to transfer any file</p>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
                 Click <strong className="text-slate-200">Any File</strong> below or drop files anywhere here. Incoming files auto-save to{' '}
@@ -1853,7 +1621,6 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
 
         {/* Bottom Composer Bar: Unrestricted Any File Picker + Media Picker + Send */}
         <footer className="flex shrink-0 items-center gap-2 border-t border-white/[0.08] bg-[#111827] px-4 py-3">
-          {/* Unrestricted file picker for ANY file type */}
           <input
             ref={fileInputRef}
             type="file"
@@ -1919,6 +1686,210 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
           </button>
         </footer>
       </section>
+
+      {/* PC MENU & SETTINGS SLIDE-OVER DRAWER */}
+      {showSettingsDrawer && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="LANBridge Settings"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowSettingsDrawer(false);
+          }}
+        >
+          <div className="flex h-full w-full max-w-[390px] flex-col border-l border-white/[0.1] bg-[#0C1220] shadow-2xl">
+            <div className="flex h-[58px] shrink-0 items-center justify-between border-b border-white/[0.08] bg-[#111827] px-4">
+              <div className="flex items-center gap-2">
+                <Settings className="h-4 w-4 text-sky-400" />
+                <h3 className="text-sm font-bold text-slate-50">LANBridge Settings</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSettingsDrawer(false)}
+                aria-label="Close settings"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-slate-300 hover:bg-white/[0.1] hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+              {/* 1. Device Identity */}
+              <form
+                onSubmit={handleSaveDeviceName}
+                className="rounded-2xl border border-white/[0.08] bg-[#111827]/75 p-4"
+              >
+                <div className="text-xs font-bold text-slate-100">This Device Name</div>
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Shown to paired Android phones and logged in local transfer history.
+                </p>
+                <div className="mt-3 flex items-center gap-2">
+                  <input
+                    type="text"
+                    maxLength={32}
+                    value={deviceNameDraft}
+                    onChange={(e) => setDeviceNameDraft(e.target.value)}
+                    placeholder="Set your device name..."
+                    className="h-9 min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-[#090D16] px-3 text-xs font-semibold text-slate-100 outline-none focus:border-sky-400/60"
+                  />
+                  <button
+                    type="submit"
+                    className="h-9 shrink-0 rounded-lg bg-sky-400 px-3 text-xs font-bold text-slate-950 hover:bg-sky-300"
+                  >
+                    Save
+                  </button>
+                </div>
+              </form>
+
+              {/* 2. PC Output Folder */}
+              <div className="rounded-2xl border border-white/[0.08] bg-[#111827]/75 p-4">
+                <div className="flex items-center gap-2 text-xs font-bold text-slate-100">
+                  <FolderOpen className="h-4 w-4 text-emerald-400" />
+                  <span>PC Output Folder</span>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Current destination:{' '}
+                  <span className="font-semibold text-emerald-300">
+                    {outputDirHandle ? `Folder: ${outputDirHandle.name}` : 'Auto Downloads'}
+                  </span>
+                </p>
+                <div className="mt-3 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={handleChooseOutputFolder}
+                    className="h-9 flex-1 rounded-lg border border-emerald-500/35 bg-emerald-500/15 px-3 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25"
+                  >
+                    Choose Folder
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetOutputFolder}
+                    className="h-9 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-slate-300 hover:bg-white/[0.08]"
+                  >
+                    Auto Downloads
+                  </button>
+                </div>
+              </div>
+
+              {/* 3. Connection & 1-Hour Session */}
+              <div className="rounded-2xl border border-white/[0.08] bg-[#111827]/75 p-4">
+                <div className="flex items-center gap-2 text-xs font-bold text-slate-100">
+                  <Wifi className="h-4 w-4 text-sky-400" />
+                  <span>Connection &amp; 1-Hour Keep-Alive</span>
+                </div>
+                <div className="mt-2.5 space-y-1.5 font-mono text-[11px] text-slate-300">
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Room Code</span>
+                    <span className="font-bold text-sky-400">{roomId}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Signaling Relays</span>
+                    <span className={brokerCount > 0 ? 'text-emerald-400' : 'text-amber-400'}>
+                      {brokerCount}/2 connected
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Paired Devices</span>
+                    <span className="text-emerald-400">{peers.length} online</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Session Hold</span>
+                    <span>{remainingMinutes} min remaining</span>
+                  </div>
+                </div>
+                <div className="mt-3 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={handleReconnectNow}
+                    className="h-9 flex-1 rounded-lg bg-gradient-to-r from-[#6366F1] to-[#06B6D4] px-3 text-xs font-bold text-white hover:opacity-95"
+                  >
+                    Reconnect Now
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRegenerateRoom}
+                    className="h-9 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-slate-200 hover:border-sky-400/40"
+                  >
+                    New QR
+                  </button>
+                </div>
+              </div>
+
+              {/* 4. GitHub APK Target */}
+              <form
+                onSubmit={handleSaveRepoConfig}
+                className="rounded-2xl border border-white/[0.08] bg-[#111827]/75 p-4"
+              >
+                <div className="flex items-center gap-2 text-xs font-bold text-slate-100">
+                  <Smartphone className="h-4 w-4 text-sky-400" />
+                  <span>Android APK Release Target</span>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Used for QR fallback APK downloads and post-scan version updates.
+                </p>
+                <div className="mt-3 grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={userDraft}
+                    onChange={(e) => setUserDraft(e.target.value)}
+                    placeholder="GitHub user"
+                    className="h-8 rounded-lg border border-white/10 bg-[#090D16] px-2.5 font-mono text-[11px] text-slate-100 outline-none focus:border-sky-400"
+                  />
+                  <input
+                    type="text"
+                    value={repoDraft}
+                    onChange={(e) => setRepoDraft(e.target.value)}
+                    placeholder="Repository"
+                    className="h-8 rounded-lg border border-white/10 bg-[#090D16] px-2.5 font-mono text-[11px] text-slate-100 outline-none focus:border-sky-400"
+                  />
+                </div>
+                <div className="mt-2.5 flex gap-2">
+                  <button
+                    type="submit"
+                    className="h-8 flex-1 rounded-lg bg-sky-400 px-3 text-[11px] font-bold text-slate-950 hover:bg-sky-300"
+                  >
+                    Save Target
+                  </button>
+                  <a
+                    href={latestRelease.apkUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 text-[11px] font-semibold text-slate-200 hover:border-sky-400/40"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    APK v{latestRelease.versionName}
+                  </a>
+                </div>
+              </form>
+
+              {/* 5. Local History Database */}
+              <div className="rounded-2xl border border-white/[0.08] bg-[#111827]/75 p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-slate-100">
+                    <Database className="h-4 w-4 text-indigo-400" />
+                    <span>Local History Database</span>
+                  </div>
+                  <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                    {completedDbCount} saved
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-400">
+                  IndexedDB stores every sent and received file along with the sending device name.
+                </p>
+                <button
+                  type="button"
+                  disabled={history.length === 0}
+                  onClick={handleClearDb}
+                  className="mt-3 h-9 w-full rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 text-xs font-semibold text-rose-300 transition-colors hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Clear Local History DB
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

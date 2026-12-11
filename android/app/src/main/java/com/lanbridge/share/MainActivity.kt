@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -49,23 +50,32 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.PermMedia
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -106,6 +116,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.Locale
+
+private enum class AppNavTab(val label: String, val icon: ImageVector) {
+    DEVICES("Devices", Icons.Rounded.Devices),
+    SEND("Send", Icons.Rounded.Send),
+    HISTORY("History", Icons.Rounded.History),
+    SETTINGS("Settings", Icons.Rounded.Settings)
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -167,6 +184,9 @@ class MainActivity : ComponentActivity() {
                     onPairingScanned = { payload ->
                         activatePairedSession(payload)
                     },
+                    onReconnectPairedRoom = {
+                        webBridgeEngine.reconnectActiveRoom()
+                    },
                     onDisconnectPairedRoom = {
                         clearSavedSession()
                         _pairedRoomCode.value = null
@@ -188,6 +208,13 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!pairedRoomCode.value.isNullOrBlank()) {
+            webBridgeEngine.reconnectActiveRoom()
+        }
     }
 
     override fun onDestroy() {
@@ -226,7 +253,7 @@ class MainActivity : ComponentActivity() {
             .putLong("paired_room_expires_at", expiresAt)
             .apply()
         _pairedRoomCode.value = room
-        webBridgeEngine.connectToRoom(room)
+        webBridgeEngine.connectToRoom(room, forceReconnect = true)
         LanBridgeSessionService.startSession(this, room)
         updateManager.checkAndPushUpdate(
             githubRepo = payload.githubRepo,
@@ -240,7 +267,6 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
 
-        // 1. Handle lanbridge://pair?room=<ROOM_ID>&gh=<USER/REPO>&latestCode=<N>&latestName=<VER> deep link
         val dataUri: Uri? = intent.data
         if (dataUri != null && dataUri.scheme == "lanbridge" && dataUri.host == "pair") {
             val room = dataUri.getQueryParameter("room")
@@ -263,7 +289,6 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // 2. Handle Android system Share Sheet intents (ACTION_SEND / ACTION_SEND_MULTIPLE)
         val shared = extractSharedUris(intent)
         if (shared.isNotEmpty()) {
             _stagedShareUris.update { existing -> (existing + shared).distinct() }
@@ -305,6 +330,7 @@ private fun LanBridgeRootScreen(
     stagedUrisFlow: kotlinx.coroutines.flow.StateFlow<List<Uri>>,
     onUpdateDeviceName: (String) -> Unit,
     onPairingScanned: (ScannedPairingPayload) -> Unit,
+    onReconnectPairedRoom: () -> Unit,
     onDisconnectPairedRoom: () -> Unit,
     onAddStagedUris: (List<Uri>) -> Unit,
     onRemoveStagedUri: (Uri) -> Unit,
@@ -325,6 +351,7 @@ private fun LanBridgeRootScreen(
     val pairedRoom by pairedRoomFlow.collectAsState()
     val stagedUris by stagedUrisFlow.collectAsState()
 
+    var activeTab by remember { mutableStateOf(AppNavTab.DEVICES) }
     var showQrScanner by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var deviceNameDraft by remember(deviceName) { mutableStateOf(deviceName) }
@@ -359,7 +386,6 @@ private fun LanBridgeRootScreen(
         }
     }
 
-    // Multi-file picker (stages files or sends immediately if invoked from a device row)
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
@@ -369,14 +395,16 @@ private fun LanBridgeRootScreen(
             when {
                 lanTarget != null -> transferManager.sendFiles(lanTarget, uris)
                 webTarget != null -> webBridgeEngine.sendFilesToWebPeer(webTarget.peerId, uris)
-                else -> onAddStagedUris(uris)
+                else -> {
+                    onAddStagedUris(uris)
+                    activeTab = AppNavTab.SEND
+                }
             }
         }
         directSendTarget = null
         directWebPeerTarget = null
     }
 
-    // Manual Receive Folder Picker via Storage Access Framework
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
@@ -394,6 +422,7 @@ private fun LanBridgeRootScreen(
             onPairingScanned = { payload ->
                 onPairingScanned(payload)
                 showQrScanner = false
+                activeTab = AppNavTab.DEVICES
             },
             onClose = { showQrScanner = false }
         )
@@ -405,152 +434,85 @@ private fun LanBridgeRootScreen(
         if (historyTabIndex == 0) it.direction == TransferDirection.RECEIVED
         else it.direction == TransferDirection.SENT
     }
+    val totalConnected = devices.size + webPeers.size
 
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = ObsidianCanvas
-    ) {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding(),
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            // Header Row
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(AccentGradientBrush),
-                            contentAlignment = Alignment.Center
-                        ) {
+    Scaffold(
+        containerColor = ObsidianCanvas,
+        topBar = {
+            AppHeaderBar(
+                deviceName = deviceName,
+                subtitle = if (totalConnected > 0) {
+                    "$totalConnected connected · ${localIp ?: "LAN"}:$listeningPort"
+                } else {
+                    "${localIp ?: "Waiting for Wi-Fi"}:$listeningPort"
+                },
+                isConnected = totalConnected > 0,
+                onScanQrClick = {
+                    val hasCamera = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasCamera) {
+                        showQrScanner = true
+                    } else {
+                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    }
+                },
+                onSettingsMenuClick = { activeTab = AppNavTab.SETTINGS }
+            )
+        },
+        bottomBar = {
+            NavigationBar(
+                modifier = Modifier
+                    .border(1.dp, HairlineBorder)
+                    .navigationBarsPadding(),
+                containerColor = FrostedSlate,
+                tonalElevation = 0.dp
+            ) {
+                AppNavTab.entries.forEach { tab ->
+                    val selected = activeTab == tab
+                    NavigationBarItem(
+                        selected = selected,
+                        onClick = { activeTab = tab },
+                        icon = {
                             Icon(
-                                imageVector = Icons.Rounded.Wifi,
-                                contentDescription = null,
-                                tint = Color.White,
+                                imageVector = tab.icon,
+                                contentDescription = tab.label,
                                 modifier = Modifier.size(22.dp)
                             )
-                        }
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column {
+                        },
+                        label = {
                             Text(
-                                text = "LANBridge",
-                                style = MaterialTheme.typography.titleLarge,
-                                color = TextPrimary
+                                text = when {
+                                    tab == AppNavTab.SEND && stagedUris.isNotEmpty() -> "Send (${stagedUris.size})"
+                                    tab == AppNavTab.DEVICES && totalConnected > 0 -> "Devices ($totalConnected)"
+                                    else -> tab.label
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1
                             )
-                            Text(
-                                text = "${localIp ?: "Waiting for Wi-Fi"} : $listeningPort",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = ElectricCyan
-                            )
-                        }
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        IconButton(
-                            onClick = { discoveryEngine.refresh() },
-                            modifier = Modifier
-                                .size(44.dp)
-                                .background(FrostedSlate, RoundedCornerShape(12.dp))
-                                .border(1.dp, HairlineBorder, RoundedCornerShape(12.dp))
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "Rescan LAN",
-                                tint = TextPrimary
-                            )
-                        }
-                        IconButton(
-                            onClick = {
-                                val hasCamera = ContextCompat.checkSelfPermission(
-                                    context,
-                                    Manifest.permission.CAMERA
-                                ) == PackageManager.PERMISSION_GRANTED
-                                if (hasCamera) {
-                                    showQrScanner = true
-                                } else {
-                                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                                }
-                            },
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(AccentGradientBrush)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.QrCodeScanner,
-                                contentDescription = "Scan QR Code",
-                                tint = Color.White
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Editable Device Name Card (Manual Device Naming)
-            item {
-                GlassCard {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "This Device Name",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = TextSecondary
-                            )
-                            Text(
-                                text = deviceName,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                deviceNameDraft = deviceName
-                                showRenameDialog = true
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Edit,
-                                contentDescription = null,
-                                tint = ElectricCyan,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(text = "Rename", color = ElectricCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                }
-            }
-
-            // Permissions Onboarding Card
-            if (missingPermissions.isNotEmpty()) {
-                item {
-                    PermissionOnboardingCard(
-                        missingCount = missingPermissions.size,
-                        onGrantClick = {
-                            permissionLauncher.launch(missingPermissions.toTypedArray())
-                        }
+                        },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = ElectricCyan,
+                            selectedTextColor = ElectricCyan,
+                            unselectedIconColor = TextSecondary,
+                            unselectedTextColor = TextSecondary,
+                            indicatorColor = ElectricCyan.copy(alpha = 0.14f)
+                        )
                     )
                 }
             }
-
-            // App Update Push Banner (auto-checked after scanning QR or pushed from Web Portal)
+        }
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // App Update Push Banner (visible across all tabs when an update is available)
             if (updateState.status != UpdateStateStatus.IDLE && updateState.status != UpdateStateStatus.UP_TO_DATE) {
                 item {
                     AppUpdateBannerCard(
@@ -562,210 +524,430 @@ private fun LanBridgeRootScreen(
                 }
             }
 
-            // Paired Web/QR Session Banner & Connected Web Peers
-            if (!pairedRoom.isNullOrBlank()) {
-                item {
-                    PairedRoomCard(
-                        roomCode = pairedRoom!!,
-                        connectionStatus = webStatus,
-                        webPeers = webPeers,
-                        stagedCount = stagedUris.size,
-                        onSendToWebPeer = { peer ->
-                            if (stagedUris.isNotEmpty()) {
-                                webBridgeEngine.sendFilesToWebPeer(peer.peerId, stagedUris)
-                                onClearStagedUris()
-                            } else {
-                                directSendTarget = null
-                                directWebPeerTarget = peer
-                                filePickerLauncher.launch(arrayOf("*/*"))
-                            }
-                        },
-                        onClear = onDisconnectPairedRoom
-                    )
-                }
-            }
-
-            // Manual Receive Folder Configuration Card
-            item {
-                ReceiveFolderCard(
-                    folderLabel = receiveFolderLabel,
-                    isCustomFolder = receiveFolderUri != null,
-                    onChooseFolder = { folderPickerLauncher.launch(receiveFolderUri) },
-                    onResetDefault = { transferManager.setReceiveFolder(null) }
-                )
-            }
-
-            // In-App File Selection Options Card (Select Photos/Videos, Documents, or Any Files)
-            item {
-                SelectFilesCard(
-                    stagedUris = stagedUris,
-                    totalConnectedCount = devices.size + webPeers.size,
-                    resolveDisplayName = { uri -> queryDisplayName(context, uri) },
-                    onPickMedia = {
-                        directSendTarget = null
-                        directWebPeerTarget = null
-                        filePickerLauncher.launch(arrayOf("image/*", "video/*"))
-                    },
-                    onPickDocuments = {
-                        directSendTarget = null
-                        directWebPeerTarget = null
-                        filePickerLauncher.launch(arrayOf("application/pdf", "text/*", "application/*"))
-                    },
-                    onPickAnyFiles = {
-                        directSendTarget = null
-                        directWebPeerTarget = null
-                        filePickerLauncher.launch(arrayOf("*/*"))
-                    },
-                    onRemoveUri = onRemoveStagedUri,
-                    onClearAll = onClearStagedUris,
-                    onSendToAllDevices = {
-                        if (stagedUris.isNotEmpty()) {
-                            if (devices.isNotEmpty()) {
-                                transferManager.sendFilesToMultipleDevices(devices, stagedUris)
-                            }
-                            if (webPeers.isNotEmpty()) {
-                                webBridgeEngine.sendFilesToWebPeer(null, stagedUris)
-                            }
-                            if (devices.isNotEmpty() || webPeers.isNotEmpty()) {
-                                onClearStagedUris()
-                            }
-                        }
-                    }
-                )
-            }
-
-            // Live Active Transfer Progress Card
+            // Live Active Transfer Progress Card (always visible while transferring)
             if (activeTransfer != null) {
                 item {
                     ActiveTransferCard(record = activeTransfer)
                 }
             }
 
-            // Nearby LAN Devices Discovery Section
-            item {
-                GlassCard {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
+            when (activeTab) {
+                AppNavTab.DEVICES -> {
+                    if (missingPermissions.isNotEmpty()) {
+                        item {
+                            PermissionOnboardingCard(
+                                missingCount = missingPermissions.size,
+                                onGrantClick = {
+                                    permissionLauncher.launch(missingPermissions.toTypedArray())
+                                }
+                            )
+                        }
+                    }
+
+                    // Paired Web / QR Session Card
+                    if (!pairedRoom.isNullOrBlank()) {
+                        item {
+                            PairedRoomCard(
+                                roomCode = pairedRoom!!,
+                                connectionStatus = webStatus,
+                                webPeers = webPeers,
+                                stagedCount = stagedUris.size,
+                                onReconnect = onReconnectPairedRoom,
+                                onSendToWebPeer = { peer ->
+                                    if (stagedUris.isNotEmpty()) {
+                                        webBridgeEngine.sendFilesToWebPeer(peer.peerId, stagedUris)
+                                        onClearStagedUris()
+                                    } else {
+                                        directSendTarget = null
+                                        directWebPeerTarget = peer
+                                        filePickerLauncher.launch(arrayOf("*/*"))
+                                    }
+                                },
+                                onClear = onDisconnectPairedRoom
+                            )
+                        }
+                    } else {
+                        item {
+                            GlassCard(borderColor = CyanBorderGlow) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Pair with PC Browser",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = TextPrimary
+                                        )
+                                        Text(
+                                            text = "Scan the QR code on your PC screen for instant P2P transfer & 1-hour persistent hold.",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = TextSecondary
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Button(
+                                        onClick = {
+                                            val hasCamera = ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.CAMERA
+                                            ) == PackageManager.PERMISSION_GRANTED
+                                            if (hasCamera) showQrScanner = true
+                                            else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = ElectricCyan,
+                                            contentColor = Color(0xFF06131F)
+                                        )
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.QrCodeScanner,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Scan QR", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Nearby LAN Devices Discovery Section
+                    item {
+                        GlassCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Nearby Wi-Fi Devices",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = TextPrimary
+                                    )
+                                    Text(
+                                        text = if (isScanning) "Broadcasting _lanbridge._tcp. on local LAN" else "Discovery idle",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = TextSecondary
+                                    )
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = "${devices.size} found",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (devices.isNotEmpty()) EmeraldSuccess else AmberScanning
+                                    )
+                                    IconButton(
+                                        onClick = { discoveryEngine.refresh() },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = "Rescan LAN",
+                                            tint = ElectricCyan,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(14.dp))
+
+                            if (devices.isEmpty()) {
+                                RadarScanningPlaceholder(deviceName = deviceName)
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    devices.forEach { device ->
+                                        DiscoveredDeviceRow(
+                                            device = device,
+                                            stagedCount = stagedUris.size,
+                                            onSendClick = {
+                                                if (stagedUris.isNotEmpty()) {
+                                                    transferManager.sendFiles(device, stagedUris)
+                                                    onClearStagedUris()
+                                                } else {
+                                                    directSendTarget = device
+                                                    directWebPeerTarget = null
+                                                    filePickerLauncher.launch(arrayOf("*/*"))
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                AppNavTab.SEND -> {
+                    item {
+                        SelectFilesCard(
+                            stagedUris = stagedUris,
+                            totalConnectedCount = totalConnected,
+                            resolveDisplayName = { uri -> queryDisplayName(context, uri) },
+                            onPickMedia = {
+                                directSendTarget = null
+                                directWebPeerTarget = null
+                                filePickerLauncher.launch(arrayOf("image/*", "video/*"))
+                            },
+                            onPickDocuments = {
+                                directSendTarget = null
+                                directWebPeerTarget = null
+                                filePickerLauncher.launch(arrayOf("application/pdf", "text/*", "application/*"))
+                            },
+                            onPickAnyFiles = {
+                                directSendTarget = null
+                                directWebPeerTarget = null
+                                filePickerLauncher.launch(arrayOf("*/*"))
+                            },
+                            onRemoveUri = onRemoveStagedUri,
+                            onClearAll = onClearStagedUris,
+                            onSendToAllDevices = {
+                                if (stagedUris.isNotEmpty()) {
+                                    if (devices.isNotEmpty()) {
+                                        transferManager.sendFilesToMultipleDevices(devices, stagedUris)
+                                    }
+                                    if (webPeers.isNotEmpty()) {
+                                        webBridgeEngine.sendFilesToWebPeer(null, stagedUris)
+                                    }
+                                    if (devices.isNotEmpty() || webPeers.isNotEmpty()) {
+                                        onClearStagedUris()
+                                    }
+                                }
+                            }
+                        )
+                    }
+
+                    if (webPeers.isNotEmpty()) {
+                        item {
+                            GlassCard {
+                                Text(
+                                    text = "Connected Browsers (${webPeers.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TextPrimary
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    webPeers.forEach { peer ->
+                                        WebPeerRow(
+                                            peer = peer,
+                                            stagedCount = stagedUris.size,
+                                            onSendClick = {
+                                                if (stagedUris.isNotEmpty()) {
+                                                    webBridgeEngine.sendFilesToWebPeer(peer.peerId, stagedUris)
+                                                    onClearStagedUris()
+                                                } else {
+                                                    directSendTarget = null
+                                                    directWebPeerTarget = peer
+                                                    filePickerLauncher.launch(arrayOf("*/*"))
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                AppNavTab.HISTORY -> {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "Local DB History",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TextPrimary
+                                )
+                                if (transfers.any { it.status != TransferStatus.IN_PROGRESS }) {
+                                    IconButton(
+                                        onClick = { transferManager.clearCompletedHistory() },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = "Clear history",
+                                            tint = TextMuted,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(FrostedSlate)
+                                    .border(1.dp, HairlineBorder, RoundedCornerShape(12.dp))
+                                    .padding(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                HistoryTabButton(
+                                    label = "Received",
+                                    selected = historyTabIndex == 0,
+                                    onClick = { historyTabIndex = 0 }
+                                )
+                                HistoryTabButton(
+                                    label = "Sent",
+                                    selected = historyTabIndex == 1,
+                                    onClick = { historyTabIndex = 1 }
+                                )
+                            }
+                        }
+                    }
+
+                    if (filteredHistory.isEmpty()) {
+                        item {
+                            GlassCard {
+                                Text(
+                                    text = if (historyTabIndex == 0) {
+                                        "Incoming files save directly to $receiveFolderLabel and are recorded in local SQLite with the sender’s device name."
+                                    } else {
+                                        "Sent files will appear here along with recipient name and transfer speed."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextMuted
+                                )
+                            }
+                        }
+                    } else {
+                        items(filteredHistory, key = { it.id }) { record ->
+                            TransferHistoryRow(record = record)
+                        }
+                    }
+                }
+
+                AppNavTab.SETTINGS -> {
+                    // Manual Device Name Setting
+                    item {
+                        GlassCard {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "This Device Name",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = TextPrimary
+                                    )
+                                    Text(
+                                        text = deviceName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = ElectricCyan,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        deviceNameDraft = deviceName
+                                        showRenameDialog = true
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Edit,
+                                        contentDescription = null,
+                                        tint = ElectricCyan,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Rename", color = ElectricCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+
+                    // Manual Receive Folder Setting
+                    item {
+                        ReceiveFolderCard(
+                            folderLabel = receiveFolderLabel,
+                            isCustomFolder = receiveFolderUri != null,
+                            onChooseFolder = { folderPickerLauncher.launch(receiveFolderUri) },
+                            onResetDefault = { transferManager.setReceiveFolder(null) }
+                        )
+                    }
+
+                    // Connection & 1-Hour Session Status Card
+                    item {
+                        GlassCard {
                             Text(
-                                text = "Nearby LAN Devices",
+                                text = "Connection & Session",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = TextPrimary
                             )
+                            Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = if (isScanning) "Broadcasting _lanbridge._tcp. on local Wi-Fi" else "Discovery idle",
+                                text = if (!pairedRoom.isNullOrBlank()) {
+                                    "Active Room: $pairedRoom · $webStatus (1-hour keep-alive service active)"
+                                } else {
+                                    "No QR session active. Scan a PC QR code to establish a 1-hour persistent P2P link."
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextSecondary
+                            )
+                            if (!pairedRoom.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = onReconnectPairedRoom,
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text("Reconnect Now", color = ElectricCyan, fontSize = 12.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onDisconnectPairedRoom,
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text("Disconnect", color = RoseError, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Permissions Card
+                    if (missingPermissions.isNotEmpty()) {
+                        item {
+                            PermissionOnboardingCard(
+                                missingCount = missingPermissions.size,
+                                onGrantClick = {
+                                    permissionLauncher.launch(missingPermissions.toTypedArray())
+                                }
+                            )
+                        }
+                    }
+
+                    // App Version & Local DB Info Card
+                    item {
+                        GlassCard {
+                            Text(
+                                text = "LANBridge App",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Version v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) · Local SQLite DB: ${transfers.size} records · Notifications enabled on send & receive.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = TextSecondary
                             )
                         }
-                        Text(
-                            text = "${devices.size} found",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (devices.isNotEmpty()) EmeraldSuccess else AmberScanning
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    if (devices.isEmpty()) {
-                        RadarScanningPlaceholder(
-                            deviceName = discoveryEngine.friendlyDeviceName
-                        )
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            devices.forEach { device ->
-                                DiscoveredDeviceRow(
-                                    device = device,
-                                    stagedCount = stagedUris.size,
-                                    onSendClick = {
-                                        if (stagedUris.isNotEmpty()) {
-                                            transferManager.sendFiles(device, stagedUris)
-                                            onClearStagedUris()
-                                        } else {
-                                            directSendTarget = device
-                                            filePickerLauncher.launch(arrayOf("*/*"))
-                                        }
-                                    }
-                                )
-                            }
-                        }
                     }
                 }
             }
 
-            // Saved Transfer History Tabs (Received / Sent)
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Saved History",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = TextPrimary
-                        )
-                        if (transfers.any { it.status != TransferStatus.IN_PROGRESS }) {
-                            IconButton(
-                                onClick = { transferManager.clearCompletedHistory() },
-                                modifier = Modifier.size(32.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
-                                    contentDescription = "Clear history",
-                                    tint = TextMuted,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                    }
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(FrostedSlate)
-                            .border(1.dp, HairlineBorder, RoundedCornerShape(12.dp))
-                            .padding(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        HistoryTabButton(
-                            label = "Received",
-                            selected = historyTabIndex == 0,
-                            onClick = { historyTabIndex = 0 }
-                        )
-                        HistoryTabButton(
-                            label = "Sent",
-                            selected = historyTabIndex == 1,
-                            onClick = { historyTabIndex = 1 }
-                        )
-                    }
-                }
-            }
-
-            if (filteredHistory.isEmpty()) {
-                item {
-                    GlassCard {
-                        Text(
-                            text = if (historyTabIndex == 0) {
-                                "Incoming files save directly to $receiveFolderLabel."
-                            } else {
-                                "Select files above or share from any Android app to send over local Wi-Fi."
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = TextMuted
-                        )
-                    }
-                }
-            } else {
-                items(filteredHistory, key = { it.id }) { record ->
-                    TransferHistoryRow(record = record)
-                }
-            }
-
-            item { Spacer(modifier = Modifier.height(24.dp)) }
+            item { Spacer(modifier = Modifier.height(12.dp)) }
         }
 
         if (showRenameDialog) {
@@ -806,6 +988,100 @@ private fun LanBridgeRootScreen(
 }
 
 @Composable
+private fun AppHeaderBar(
+    deviceName: String,
+    subtitle: String,
+    isConnected: Boolean,
+    onScanQrClick: () -> Unit,
+    onSettingsMenuClick: () -> Unit
+) {
+    Surface(
+        color = FrostedSlate,
+        tonalElevation = 0.dp
+    ) {
+        Column(modifier = Modifier.statusBarsPadding()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(AccentGradientBrush),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Wifi,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(11.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "LANBridge",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "$deviceName · $subtitle",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isConnected) EmeraldSuccess else ElectricCyan,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    IconButton(
+                        onClick = onScanQrClick,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(AccentGradientBrush)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QrCodeScanner,
+                            contentDescription = "Scan QR Code",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onSettingsMenuClick,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .background(ObsidianCanvas, RoundedCornerShape(11.dp))
+                            .border(1.dp, HairlineBorder, RoundedCornerShape(11.dp))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Menu,
+                            contentDescription = "Settings Menu",
+                            tint = TextPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = HairlineBorder)
+        }
+    }
+}
+
+@Composable
 private fun GlassCard(
     borderColor: Color = HairlineBorder,
     content: @Composable () -> Unit
@@ -817,7 +1093,7 @@ private fun GlassCard(
         shape = RoundedCornerShape(20.dp),
         color = FrostedSlate
     ) {
-        Column(modifier = Modifier.padding(20.dp)) {
+        Column(modifier = Modifier.padding(18.dp)) {
             content()
         }
     }
@@ -907,7 +1183,7 @@ private fun SelectFilesCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "Select Files to Send",
                     style = MaterialTheme.typography.titleMedium,
@@ -1003,7 +1279,7 @@ private fun SelectFilesCard(
             ) {
                 Text(
                     text = if (totalConnectedCount == 0) {
-                        "Scan QR or open LANBridge on another device (${stagedUris.size} queued)"
+                        "Pair with PC or LAN device first (${stagedUris.size} queued)"
                     } else {
                         "Send ${stagedUris.size} ${if (stagedUris.size == 1) "File" else "Files"} to All ($totalConnectedCount)"
                     },
@@ -1070,7 +1346,7 @@ private fun PermissionOnboardingCard(
         }
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "Grant Camera, Nearby Wi-Fi Devices, and Notification access so LANBridge can scan pairing QR codes and discover peers automatically.",
+            text = "Grant Camera, Nearby Wi-Fi Devices, and Notification access so LANBridge can scan QR codes, discover peers, and notify when transfers finish.",
             style = MaterialTheme.typography.bodyMedium,
             color = TextSecondary
         )
@@ -1101,7 +1377,7 @@ private fun AppUpdateBannerCard(
         else -> AmberScanning
     }
 
-    GlassCard(borderColor = accent.copy(alpha = 0.45f)) {
+    GlassCard(borderColor = accent.copy(alpha = 0.55f)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1110,18 +1386,21 @@ private fun AppUpdateBannerCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = when (state.status) {
-                        UpdateStateStatus.CHECKING -> "Checking App Version"
-                        UpdateStateStatus.DOWNLOADING -> "Downloading Update v${state.latestVersionName}"
-                        UpdateStateStatus.READY_TO_INSTALL -> "Update v${state.latestVersionName} Ready"
-                        UpdateStateStatus.ERROR -> "Update Notice"
-                        else -> "Update v${state.latestVersionName} Available"
+                        UpdateStateStatus.CHECKING -> "Checking for App Updates..."
+                        UpdateStateStatus.AVAILABLE -> "Update Available · v${state.latestVersionName}"
+                        UpdateStateStatus.DOWNLOADING -> "Downloading Update v${state.latestVersionName} (${state.progressPercent}%)"
+                        UpdateStateStatus.READY_TO_INSTALL -> "Update Ready · v${state.latestVersionName}"
+                        UpdateStateStatus.ERROR -> "Update Check Failed"
+                        else -> "Up to date"
                     },
                     style = MaterialTheme.typography.titleMedium,
-                    color = TextPrimary
+                    color = accent
                 )
-                Spacer(modifier = Modifier.height(3.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = state.message ?: "Installed v${state.installedVersionName} (Build ${state.installedVersionCode})",
+                    text = state.message.ifBlank {
+                        "Installed v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) -> Latest v${state.latestVersionName}"
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )
@@ -1130,53 +1409,46 @@ private fun AppUpdateBannerCard(
                 IconButton(onClick = onDismiss) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
-                        contentDescription = "Dismiss update notice",
-                        tint = TextSecondary
+                        contentDescription = "Dismiss update",
+                        tint = TextSecondary,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
         }
 
         if (state.status == UpdateStateStatus.DOWNLOADING) {
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
             LinearProgressIndicator(
-                progress = { state.downloadProgress / 100f },
+                progress = { state.progressPercent / 100f },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(6.dp)
-                    .clip(CircleShape),
-                color = ElectricCyan,
-                trackColor = HairlineBorder
+                    .clip(RoundedCornerShape(999.dp)),
+                color = AmberScanning,
+                trackColor = ObsidianCanvas
             )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "${state.downloadProgress}% downloaded",
-                style = MaterialTheme.typography.labelMedium,
-                color = ElectricCyan
-            )
-        } else if (state.status == UpdateStateStatus.UPDATE_AVAILABLE || state.status == UpdateStateStatus.ERROR) {
+        }
+
+        if (state.status == UpdateStateStatus.AVAILABLE || state.status == UpdateStateStatus.READY_TO_INSTALL) {
             Spacer(modifier = Modifier.height(12.dp))
             Button(
-                onClick = onDownloadNow,
+                onClick = if (state.status == UpdateStateStatus.READY_TO_INSTALL) onInstallNow else onDownloadNow,
+                modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = ElectricCyan,
+                    containerColor = if (state.status == UpdateStateStatus.READY_TO_INSTALL) EmeraldSuccess else AmberScanning,
                     contentColor = Color(0xFF06131F)
                 )
             ) {
-                Text(text = "Download & Install v${state.latestVersionName}", fontWeight = FontWeight.SemiBold)
-            }
-        } else if (state.status == UpdateStateStatus.READY_TO_INSTALL) {
-            Spacer(modifier = Modifier.height(12.dp))
-            Button(
-                onClick = onInstallNow,
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = EmeraldSuccess,
-                    contentColor = Color(0xFF041A12)
+                Text(
+                    text = if (state.status == UpdateStateStatus.READY_TO_INSTALL) {
+                        "Install Update v${state.latestVersionName}"
+                    } else {
+                        "Download & Install v${state.latestVersionName}"
+                    },
+                    fontWeight = FontWeight.Bold
                 )
-            ) {
-                Text(text = "Install Update Now", fontWeight = FontWeight.SemiBold)
             }
         }
     }
@@ -1188,10 +1460,11 @@ private fun PairedRoomCard(
     connectionStatus: String,
     webPeers: List<WebPeerDevice>,
     stagedCount: Int,
+    onReconnect: () -> Unit,
     onSendToWebPeer: (WebPeerDevice) -> Unit,
     onClear: () -> Unit
 ) {
-    GlassCard(borderColor = if (webPeers.isNotEmpty()) EmeraldSuccess.copy(alpha = 0.45f) else CyanBorderGlow) {
+    GlassCard(borderColor = if (webPeers.isNotEmpty()) EmeraldSuccess.copy(alpha = 0.55f) else CyanBorderGlow) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1199,26 +1472,36 @@ private fun PairedRoomCard(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = connectionStatus,
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = "Paired QR Session · 1h Hold",
+                    style = MaterialTheme.typography.labelMedium,
                     color = if (webPeers.isNotEmpty()) EmeraldSuccess else ElectricCyan
                 )
-                Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "ROOM $roomCode · v${BuildConfig.VERSION_NAME}",
+                    text = roomCode,
                     fontFamily = FontFamily.Monospace,
+                    fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 18.sp,
-                    letterSpacing = 1.5.sp,
+                    letterSpacing = 2.sp,
                     color = TextPrimary
                 )
-            }
-            IconButton(onClick = onClear) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "Disconnect paired room",
-                    tint = TextSecondary
+                Text(
+                    text = connectionStatus,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary
                 )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onReconnect) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Reconnect",
+                        tint = ElectricCyan,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                TextButton(onClick = onClear) {
+                    Text(text = "Leave", color = TextSecondary)
+                }
             }
         }
 
@@ -1226,46 +1509,62 @@ private fun PairedRoomCard(
             Spacer(modifier = Modifier.height(12.dp))
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 webPeers.forEach { peer ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(ObsidianCanvas.copy(alpha = 0.72f))
-                            .border(1.dp, EmeraldSuccess.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
-                            .clickable { onSendToWebPeer(peer) }
-                            .padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = peer.name,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${peer.platform} · WebRTC Connected",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = EmeraldSuccess
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = { onSendToWebPeer(peer) },
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = if (stagedCount > 0) "Send ($stagedCount)" else "Send",
-                                color = ElectricCyan,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
+                    WebPeerRow(
+                        peer = peer,
+                        stagedCount = stagedCount,
+                        onSendClick = { onSendToWebPeer(peer) }
+                    )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun WebPeerRow(
+    peer: WebPeerDevice,
+    stagedCount: Int,
+    onSendClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(ObsidianCanvas.copy(alpha = 0.72f))
+            .border(1.dp, EmeraldSuccess.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = peer.name,
+                style = MaterialTheme.typography.titleMedium,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "${peer.platform} · ${peer.transport}",
+                style = MaterialTheme.typography.labelMedium,
+                color = EmeraldSuccess
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Button(
+            onClick = onSendClick,
+            shape = RoundedCornerShape(10.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = ElectricCyan,
+                contentColor = Color(0xFF06131F)
+            ),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+        ) {
+            Text(
+                text = if (stagedCount > 0) "Send ($stagedCount)" else "Send Files",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 12.sp
+            )
         }
     }
 }
@@ -1284,112 +1583,110 @@ private fun ActiveTransferCard(record: TransferRecord) {
                     style = MaterialTheme.typography.labelMedium,
                     color = ElectricCyan
                 )
-                Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = record.fileName,
                     style = MaterialTheme.typography.titleMedium,
+                    color = TextPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "${formatFileSize(record.fileSize)} · ${String.format(Locale.US, "%.2f", record.speedMbps)} MB/s",
-                    style = MaterialTheme.typography.labelMedium,
+                    text = "${formatBytes(record.fileSize)} · ${String.format(Locale.US, "%.2f", record.speedMbps)} MB/s",
+                    style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )
             }
-            Spacer(modifier = Modifier.width(16.dp))
-            Box(contentAlignment = Alignment.Center) {
+            Spacer(modifier = Modifier.width(12.dp))
+            Box(contentAlignment = Alignment.Center, modifier = Modifier.size(48.dp)) {
                 CircularProgressIndicator(
                     progress = { record.progressPercent / 100f },
-                    modifier = Modifier.size(54.dp),
                     color = ElectricCyan,
-                    trackColor = HairlineBorder,
-                    strokeWidth = 5.dp
+                    trackColor = ObsidianCanvas,
+                    strokeWidth = 4.dp
                 )
                 Text(
                     text = "${record.progressPercent}%",
-                    fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = TextPrimary
                 )
             }
         }
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(12.dp))
         LinearProgressIndicator(
             progress = { record.progressPercent / 100f },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(6.dp)
-                .clip(CircleShape),
+                .clip(RoundedCornerShape(999.dp)),
             color = ElectricCyan,
-            trackColor = HairlineBorder
+            trackColor = ObsidianCanvas
         )
     }
 }
 
 @Composable
 private fun RadarScanningPlaceholder(deviceName: String) {
-    val transition = rememberInfiniteTransition(label = "lan_radar")
-    val pulse1 by transition.animateFloat(
-        initialValue = 0.15f,
+    val transition = rememberInfiniteTransition(label = "radar")
+    val ring1 by transition.animateFloat(
+        initialValue = 0.25f,
         targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(2200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "pulse1"
+        animationSpec = infiniteRepeatable(tween(2200, easing = LinearEasing), RepeatMode.Restart),
+        label = "ring1"
     )
-    val pulse2 by transition.animateFloat(
-        initialValue = 0.15f,
+    val ring2 by transition.animateFloat(
+        initialValue = 0.6f,
         targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(2200, delayMillis = 1100, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "pulse2"
+        animationSpec = infiniteRepeatable(tween(2200, easing = LinearEasing), RepeatMode.Restart),
+        label = "ring2"
     )
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 12.dp),
+            .padding(vertical = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Box(
-            modifier = Modifier.size(116.dp),
-            contentAlignment = Alignment.Center
-        ) {
+        Box(modifier = Modifier.size(110.dp), contentAlignment = Alignment.Center) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val maxRadius = size.minDimension / 2f
+                val maxR = size.minDimension / 2f
                 drawCircle(
-                    color = ElectricCyan.copy(alpha = (1f - pulse1) * 0.55f),
-                    radius = maxRadius * pulse1,
-                    style = Stroke(width = 2.dp.toPx())
+                    color = ElectricCyan.copy(alpha = (1f - ring1) * 0.55f),
+                    radius = maxR * ring1,
+                    style = Stroke(width = 3f)
                 )
                 drawCircle(
-                    color = ElectricCyan.copy(alpha = (1f - pulse2) * 0.55f),
-                    radius = maxRadius * pulse2,
-                    style = Stroke(width = 2.dp.toPx())
+                    color = ElectricCyan.copy(alpha = (1f - ring2) * 0.45f),
+                    radius = maxR * ring2,
+                    style = Stroke(width = 3f)
                 )
-                drawCircle(
-                    color = ElectricCyan,
-                    radius = 8.dp.toPx()
+            }
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(ElectricCyan.copy(alpha = 0.16f))
+                    .border(1.dp, ElectricCyan, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Devices,
+                    contentDescription = null,
+                    tint = ElectricCyan,
+                    modifier = Modifier.size(22.dp)
                 )
             }
         }
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "Visible as $deviceName",
+            text = "Visible on Wi-Fi as $deviceName",
             style = MaterialTheme.typography.titleMedium,
             color = TextPrimary
         )
-        Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "Open LANBridge on another device connected to the same Wi-Fi network.",
+            text = "Open LANBridge on another phone on the same Wi-Fi to discover automatically.",
             style = MaterialTheme.typography.bodyMedium,
-            color = TextSecondary
+            color = TextMuted
         )
     }
 }
@@ -1405,9 +1702,8 @@ private fun DiscoveredDeviceRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(ObsidianCanvas.copy(alpha = 0.72f))
-            .border(1.dp, EmeraldSuccess.copy(alpha = 0.3f), RoundedCornerShape(16.dp))
-            .clickable { onSendClick() }
-            .padding(14.dp),
+            .border(1.dp, HairlineBorder, RoundedCornerShape(16.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1417,15 +1713,15 @@ private fun DiscoveredDeviceRow(
         ) {
             Box(
                 modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(ElectricCyan.copy(alpha = 0.14f)),
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(EmeraldSuccess.copy(alpha = 0.14f)),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Devices,
                     contentDescription = null,
-                    tint = ElectricCyan,
+                    tint = EmeraldSuccess,
                     modifier = Modifier.size(20.dp)
                 )
             }
@@ -1434,6 +1730,7 @@ private fun DiscoveredDeviceRow(
                 Text(
                     text = device.displayName,
                     style = MaterialTheme.typography.titleMedium,
+                    color = TextPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -1444,43 +1741,39 @@ private fun DiscoveredDeviceRow(
                 )
             }
         }
-        OutlinedButton(
+        Spacer(modifier = Modifier.width(8.dp))
+        Button(
             onClick = onSendClick,
             shape = RoundedCornerShape(10.dp),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+            colors = ButtonDefaults.buttonColors(
+                containerColor = ElectricCyan,
+                contentColor = Color(0xFF06131F)
+            ),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
         ) {
             Text(
-                text = if (stagedCount > 0) "Send ($stagedCount)" else "Send",
-                color = ElectricCyan,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold
+                text = if (stagedCount > 0) "Send ($stagedCount)" else "Send Files",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 12.sp
             )
         }
     }
 }
 
 @Composable
-private fun HistoryTabButton(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    val bg = if (selected) ElectricCyan else Color.Transparent
-    val fg = if (selected) Color(0xFF06131F) else TextSecondary
-
+private fun HistoryTabButton(label: String, selected: Boolean, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(9.dp))
-            .background(bg)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) ElectricCyan else Color.Transparent)
             .clickable { onClick() }
-            .padding(horizontal = 14.dp, vertical = 7.dp),
-        contentAlignment = Alignment.Center
+            .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
         Text(
             text = label,
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
-            color = fg
+            color = if (selected) Color(0xFF06131F) else TextSecondary
         )
     }
 }
@@ -1497,19 +1790,23 @@ private fun TransferHistoryRow(record: TransferRecord) {
                 modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val icon = when (record.status) {
+                    TransferStatus.COMPLETED -> Icons.Rounded.CheckCircle
+                    TransferStatus.FAILED -> Icons.Rounded.ErrorOutline
+                    TransferStatus.IN_PROGRESS -> {
+                        if (record.direction == TransferDirection.SENT) Icons.Rounded.Upload
+                        else Icons.Rounded.Download
+                    }
+                }
+                val tint = when (record.status) {
+                    TransferStatus.COMPLETED -> EmeraldSuccess
+                    TransferStatus.FAILED -> RoseError
+                    TransferStatus.IN_PROGRESS -> ElectricCyan
+                }
                 Icon(
-                    imageVector = when {
-                        record.status == TransferStatus.FAILED -> Icons.Rounded.ErrorOutline
-                        record.status == TransferStatus.COMPLETED -> Icons.Rounded.CheckCircle
-                        record.direction == TransferDirection.SENT -> Icons.Rounded.Upload
-                        else -> Icons.Rounded.Download
-                    },
+                    imageVector = icon,
                     contentDescription = null,
-                    tint = when (record.status) {
-                        TransferStatus.COMPLETED -> EmeraldSuccess
-                        TransferStatus.FAILED -> RoseError
-                        TransferStatus.IN_PROGRESS -> ElectricCyan
-                    },
+                    tint = tint,
                     modifier = Modifier.size(22.dp)
                 )
                 Spacer(modifier = Modifier.width(12.dp))
@@ -1517,72 +1814,57 @@ private fun TransferHistoryRow(record: TransferRecord) {
                     Text(
                         text = record.fileName,
                         style = MaterialTheme.typography.titleMedium,
+                        color = TextPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${formatFileSize(record.fileSize)} · ${String.format(Locale.US, "%.2f", record.speedMbps)} MB/s · ${record.peerName}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = TextSecondary
+                        text = if (record.direction == TransferDirection.RECEIVED) {
+                            "From: ${record.peerName} · ${formatBytes(record.fileSize)} · ${record.savedLocation}"
+                        } else {
+                            "To: ${record.peerName} · ${formatBytes(record.fileSize)} · ${String.format(Locale.US, "%.2f", record.speedMbps)} MB/s"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    if (!record.savedLocation.isNullOrBlank()) {
-                        Text(
-                            text = record.savedLocation,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = TextMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (!record.errorMessage.isNullOrBlank()) {
-                        Text(
-                            text = record.errorMessage,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = RoseError
-                        )
-                    }
                 }
             }
-            Text(
-                text = "${record.progressPercent}%",
-                style = MaterialTheme.typography.labelMedium,
-                color = if (record.status == TransferStatus.COMPLETED) EmeraldSuccess else ElectricCyan
-            )
         }
     }
 }
 
 private fun queryDisplayName(context: android.content.Context, uri: Uri): String {
-    var name = uri.lastPathSegment?.substringAfterLast('/') ?: "Selected file"
-    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-        ?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0) {
-                    cursor.getString(idx)?.takeIf { it.isNotBlank() }?.let { name = it }
-                }
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0) {
+                cursor.getString(idx)?.takeIf { it.isNotBlank() }?.let { return it }
             }
         }
-    return name
+    }
+    return uri.lastPathSegment?.substringAfterLast('/') ?: "Selected file"
 }
 
 private fun buildRequiredRuntimePermissions(): List<String> {
-    val permissions = mutableListOf(Manifest.permission.CAMERA)
+    val list = mutableListOf(Manifest.permission.CAMERA)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        permissions.add(Manifest.permission.NEARBY_WIFI_DEVICES)
-        permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        list.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        list.add(Manifest.permission.POST_NOTIFICATIONS)
+    } else {
+        list.add(Manifest.permission.ACCESS_FINE_LOCATION)
     }
     if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-        permissions.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        list.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
     }
-    return permissions
+    return list
 }
 
-private fun formatFileSize(bytes: Long): String {
+private fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
     val units = arrayOf("B", "KB", "MB", "GB", "TB")
-    val digitGroups = (Math.log10(bytes.toDouble()) / Math.log10(1024.0)).toInt()
-        .coerceIn(0, units.lastIndex)
+    val digitGroups = (Math.log10(bytes.toDouble()) / Math.log10(1024.0)).toInt().coerceIn(0, units.lastIndex)
     val value = bytes / Math.pow(1024.0, digitGroups.toDouble())
     return String.format(Locale.US, "%.1f %s", value, units[digitGroups])
 }

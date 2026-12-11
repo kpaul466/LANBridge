@@ -18,12 +18,12 @@ interface AndroidArchitectureViewProps {
 
 const MODULES = [
   {
-    title: 'WebRTC QR Bridge & Live Device Rename',
+    title: 'Dual-Broker MQTT + WebRTC P2P & Relay Engine',
     file: 'android/app/src/main/java/com/lanbridge/share/WebBridgeEngine.kt',
     icon: Radio,
     detail:
-      'Joins the Trystero WebRTC room right after scanning the QR code, sends 15-second keep-alive heartbeats, broadcasts manual device renames live, and streams files bidirectionally.',
-    specs: 'Trystero WebRTC · 15s Heartbeat · Live Rename',
+      'Zero-dependency inline MQTT-over-WSS signaling paired with native WebRTC P2P DataChannels and automatic WSS chunk relay fallback for instant (<300ms) browser detection and reliable transfers.',
+    specs: 'MQTT-WSS · Native WebRTC P2P · Relay Fallback',
   },
   {
     title: '1-Hour Persistent Foreground Session',
@@ -58,12 +58,12 @@ const MODULES = [
     specs: 'FileProvider · GitHub Releases API · Auto Push',
   },
   {
-    title: 'Share Sheet, Device Name & Receive Folder',
+    title: 'Header, Bottom Nav, Settings Menu & Share Sheet',
     file: 'android/app/src/main/java/com/lanbridge/share/MainActivity.kt',
     icon: Cpu,
     detail:
-      'Provides manual device naming, registers in Android’s Share menu (ACTION_SEND / ACTION_SEND_MULTIPLE), offers multi-file pickers, and restores active 1-hour sessions.',
-    specs: 'API 26–35 · System Share Sheet · Material 3',
+      'Material 3 Scaffold with top header bar (Scan QR + Menu/Settings), 4-tab bottom NavigationBar (Devices, Send, History, Settings), Share Sheet receiver, and 1-hour session restore.',
+    specs: 'API 26–35 · Header + Bottom Nav · Material 3',
   },
   {
     title: 'TCP Streaming & Manual SAF Folder',

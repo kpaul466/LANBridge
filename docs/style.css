@@ -41,7 +41,7 @@ body {
 /* Full-viewport WhatsApp Web 2-Pane Shell */
 .wa-shell {
   display: grid;
-  grid-template-columns: 380px minmax(0, 1fr);
+  grid-template-columns: 368px minmax(0, 1fr);
   height: 100vh;
   height: 100dvh;
   width: 100vw;
@@ -137,6 +137,7 @@ body {
   color: var(--text-muted);
   cursor: pointer;
   flex-shrink: 0;
+  font-size: 14px;
   transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
 }
 
@@ -147,29 +148,6 @@ body {
   background: rgba(56, 189, 248, 0.1);
 }
 
-.apk-pill-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 34px;
-  padding: 0 11px;
-  border-radius: 10px;
-  background: linear-gradient(135deg, var(--indigo), var(--teal));
-  color: #fff;
-  text-decoration: none;
-  font-size: 11px;
-  font-weight: 700;
-  white-space: nowrap;
-}
-
-/* Editable Device Name Bar */
-.wa-device-name-bar {
-  padding: 10px 14px;
-  background: rgba(17, 24, 39, 0.65);
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
-}
-
 .wa-field-label {
   display: block;
   font-size: 10px;
@@ -177,21 +155,21 @@ body {
   text-transform: uppercase;
   letter-spacing: 0.08em;
   color: var(--text-dim);
-  margin-bottom: 5px;
+  margin-bottom: 6px;
 }
 
 .wa-device-name-form {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .wa-name-input {
   flex: 1;
   min-width: 0;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 8px;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 9px;
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
@@ -214,6 +192,10 @@ body {
   flex-shrink: 0;
 }
 
+.wa-android-banner[hidden] {
+  display: none;
+}
+
 .wa-android-banner__title {
   font-size: 12px;
   font-weight: 700;
@@ -226,7 +208,7 @@ body {
   gap: 6px;
 }
 
-/* Sidebar QR Panel (Large 220x220) */
+/* Sidebar QR Panel */
 .wa-qr-panel {
   display: flex;
   flex-direction: column;
@@ -236,6 +218,10 @@ body {
   background: rgba(17, 24, 39, 0.55);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
+}
+
+.wa-qr-panel[hidden] {
+  display: none;
 }
 
 .wa-qr-frame-wrap {
@@ -347,7 +333,7 @@ body {
 
 .wa-peer-count {
   font-size: 11px;
-  color: var(--text-muted);
+  color: var(--emerald);
   white-space: nowrap;
 }
 
@@ -591,18 +577,42 @@ body {
   flex-shrink: 0;
 }
 
-.wa-folder-group {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
 .wa-speed {
   font-size: 12px;
   font-weight: 600;
   color: var(--cyan);
   padding: 0 4px;
   white-space: nowrap;
+}
+
+/* Device Detected Banner */
+.wa-detected-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 18px;
+  background: rgba(16, 185, 129, 0.12);
+  border-bottom: 1px solid rgba(16, 185, 129, 0.28);
+  flex-shrink: 0;
+}
+
+.wa-detected-banner[hidden] {
+  display: none;
+}
+
+.wa-detected-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--emerald);
+  box-shadow: 0 0 8px var(--emerald);
+  flex-shrink: 0;
+}
+
+.wa-detected-text {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--emerald);
 }
 
 /* Filter Bar */
@@ -742,7 +752,7 @@ body {
 
 .wa-empty-stream {
   margin: auto;
-  max-width: 420px;
+  max-width: 440px;
   text-align: center;
   padding: 24px;
   border-radius: 18px;
@@ -1004,6 +1014,86 @@ body {
 .wa-send-btn {
   height: 38px;
   padding: 0 16px;
+}
+
+/* ================= SETTINGS DRAWER ================= */
+.settings-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  justify-content: flex-end;
+  background: rgba(5, 8, 15, 0.72);
+  backdrop-filter: blur(6px);
+}
+
+.settings-backdrop[hidden] {
+  display: none;
+}
+
+.settings-drawer {
+  width: min(380px, 92vw);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--sidebar-bg);
+  border-left: 1px solid var(--border);
+  box-shadow: -20px 0 60px rgba(0, 0, 0, 0.55);
+}
+
+.settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 18px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-title {
+  font-size: 16px;
+  font-weight: 800;
+}
+
+.settings-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.settings-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-card {
+  padding: 14px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.settings-value {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 10px;
+}
+
+.settings-hint {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.settings-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 /* Buttons */

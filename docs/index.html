@@ -6,7 +6,7 @@
     <title>LANBridge — QR Local File Transfer</title>
     <meta
       name="description"
-      content="Zero-config QR-paired local network file transfer with big QR pairing, custom device names, IndexedDB history, PC output folder selection, and 1-hour persistent sessions."
+      content="Zero-config QR-paired P2P local network file transfer with instant device detection, custom device names, IndexedDB history, PC output folder selection, and 1-hour persistent sessions."
     />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -19,7 +19,7 @@
   </head>
   <body>
     <div id="appShell" class="wa-shell">
-      <!-- LEFT SIDEBAR: Device Name + QR Pairing + Connected Devices -->
+      <!-- LEFT SIDEBAR: QR Pairing + Connected Devices -->
       <aside class="wa-sidebar" aria-label="QR pairing and connected devices">
         <!-- Sidebar Top Header -->
         <header class="wa-sidebar-header">
@@ -27,7 +27,7 @@
             <span class="wa-brand-mark">LB</span>
             <div class="wa-brand-meta">
               <span class="wa-brand-name">LANBridge</span>
-              <span id="statusText" class="wa-status">Waiting for scan</span>
+              <span id="statusText" class="wa-status">Connecting signaling...</span>
             </div>
           </div>
 
@@ -48,34 +48,21 @@
                 <path d="M21 14h-1"></path>
               </svg>
             </button>
-            <a
-              id="apkLink"
-              class="apk-pill-btn"
-              href="https://github.com/lanbridge-dev/lanbridge-share/releases/latest/download/app-release.apk"
-              download
-              title="Download latest Android APK"
+            <button
+              id="openSettingsBtn"
+              type="button"
+              class="icon-btn"
+              title="Menu & Settings"
+              aria-label="Menu and Settings"
             >
-              <span>APK</span>
-              <span id="apkVersionLabel" class="mono">v1.1.0</span>
-            </a>
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="3" y1="6" x2="21" y2="6"></line>
+                <line x1="3" y1="12" x2="21" y2="12"></line>
+                <line x1="3" y1="18" x2="21" y2="18"></line>
+              </svg>
+            </button>
           </div>
         </header>
-
-        <!-- Manual Device Name Editor -->
-        <section class="wa-device-name-bar" aria-label="Your device name">
-          <label for="deviceNameInput" class="wa-field-label">This Device</label>
-          <form id="deviceNameForm" class="wa-device-name-form">
-            <input
-              id="deviceNameInput"
-              type="text"
-              maxlength="32"
-              class="wa-name-input"
-              placeholder="Set your device name..."
-              autocomplete="off"
-            />
-            <button type="submit" class="btn btn--ghost btn--sm">Save</button>
-          </form>
-        </section>
 
         <!-- Android Browser Direct Handoff Banner -->
         <section id="androidHandoff" class="wa-android-banner" hidden>
@@ -86,11 +73,11 @@
           </div>
         </section>
 
-        <!-- Sidebar QR Block (stays visible & large on the left when devices connect) -->
+        <!-- Sidebar QR Block (stays visible on the left even when big right QR hides) -->
         <section id="qrPanel" class="wa-qr-panel">
           <div class="wa-qr-frame-wrap">
             <div class="wa-qr-frame wa-qr-frame--sidebar">
-              <canvas id="qrCanvasSidebar" width="220" height="220" aria-label="Sidebar pairing QR code"></canvas>
+              <canvas id="qrCanvasSidebar" width="210" height="210" aria-label="Sidebar pairing QR code"></canvas>
             </div>
           </div>
 
@@ -101,7 +88,7 @@
               <span id="sessionTimerBadge" class="wa-session-timer mono" hidden>1h hold · 60m</span>
             </div>
             <div class="wa-qr-actions">
-              <button id="copyLinkBtn" type="button" class="btn btn--ghost btn--sm">Copy Link</button>
+              <button id="copyLinkBtn" type="button" class="btn btn--ghost btn--sm">Copy</button>
               <button id="regenerateBtn" type="button" class="btn btn--ghost btn--sm">New QR</button>
             </div>
           </div>
@@ -116,7 +103,7 @@
             placeholder="Filter connected devices..."
             aria-label="Filter connected devices"
           />
-          <span id="peerCountMeta" class="wa-peer-count mono">0 online</span>
+          <span id="peerCountMeta" class="wa-peer-count mono">0 detected</span>
         </div>
 
         <!-- Connected Devices List -->
@@ -135,21 +122,21 @@
           <ul id="devicesList" class="wa-devices-list"></ul>
 
           <div id="emptyDevicesHint" class="wa-empty-devices">
-            <p class="wa-empty-devices__title">No devices connected yet</p>
+            <p class="wa-empty-devices__title">Waiting for phone scan</p>
             <p class="wa-empty-devices__sub">
-              Scan the big QR code with LANBridge on Android or open the pairing link in another browser. Devices stay paired for at least 1 hour.
+              Scan the big QR code on the right with LANBridge Android App. Once detected, the right QR hides automatically and P2P opens.
             </p>
           </div>
         </div>
       </aside>
 
-      <!-- RIGHT PANE: Big QR Hero (when idle) + WhatsApp Web File Stream + Composer -->
+      <!-- RIGHT PANE: Big QR Hero (auto-hides on device detection) + WhatsApp Web File Stream + Composer -->
       <main id="dropPane" class="wa-chat-pane">
         <!-- Drag & Drop Overlay -->
         <div id="dropOverlay" class="wa-drop-overlay" hidden>
           <div class="wa-drop-overlay__card">
             <p class="wa-drop-overlay__title">Drop any files to stage</p>
-            <p class="wa-drop-overlay__sub">All file types supported · multi-file transfer</p>
+            <p class="wa-drop-overlay__sub">All file types supported · multi-file P2P transfer</p>
           </div>
         </div>
 
@@ -170,35 +157,24 @@
             <div class="wa-chat-header__info">
               <h1 id="activeChatTitle" class="wa-chat-title">All Connected Devices</h1>
               <p id="activeChatSub" class="wa-chat-sub">
-                Scan the QR code to pair your Android phone or another browser
+                Scan the big QR code below with your Android phone
               </p>
             </div>
           </div>
 
           <div class="wa-chat-header__right">
-            <!-- PC Output Folder Selector -->
-            <div class="wa-folder-group">
-              <button
-                id="chooseFolderBtn"
-                type="button"
-                class="btn btn--folder btn--sm"
-                title="Choose a PC folder where received files save automatically"
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
-                </svg>
-                <span id="outputFolderLabel">Auto Downloads</span>
-              </button>
-              <button
-                id="resetFolderBtn"
-                type="button"
-                class="btn btn--ghost btn--sm"
-                title="Switch back to automatic Downloads folder"
-                hidden
-              >
-                Auto
-              </button>
-            </div>
+            <!-- PC Output Folder Quick Button -->
+            <button
+              id="chooseFolderBtn"
+              type="button"
+              class="btn btn--folder btn--sm"
+              title="Choose a PC folder where incoming files save automatically"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+              </svg>
+              <span id="outputFolderLabel">Auto Downloads</span>
+            </button>
 
             <button id="pushUpdateBtn" type="button" class="btn btn--amber btn--sm" hidden>
               Push APK Update
@@ -207,11 +183,26 @@
             <button id="downloadAllBtn" type="button" class="btn btn--cyan btn--sm" hidden>
               Save All
             </button>
-            <button id="clearHistoryBtn" type="button" class="btn btn--ghost btn--sm" hidden>
-              Clear DB
+            <button
+              id="headerSettingsBtn"
+              type="button"
+              class="icon-btn"
+              title="Settings"
+              aria-label="Open Settings"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="3"></circle>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+              </svg>
             </button>
           </div>
         </header>
+
+        <!-- Live Device Detected Banner (appears immediately upon QR scan!) -->
+        <div id="detectedBanner" class="wa-detected-banner" hidden>
+          <span class="wa-detected-dot" aria-hidden="true"></span>
+          <span id="detectedBannerText" class="wa-detected-text">1 device detected</span>
+        </div>
 
         <!-- Local DB History Filter Bar -->
         <div class="wa-filter-bar">
@@ -223,9 +214,9 @@
           <span id="dbCountLabel" class="wa-db-meta mono">Local DB · 0 records</span>
         </div>
 
-        <!-- Scrollable Main Canvas: Big QR Hero (when idle) + File History Stream -->
+        <!-- Scrollable Main Canvas: Big QR Hero (auto-hides when >= 1 device detected!) + File History Stream -->
         <section id="chatStream" class="wa-stream" aria-live="polite">
-          <!-- Big QR Spotlight Hero when no device is connected yet -->
+          <!-- Big QR Spotlight Hero -->
           <div id="bigQrHero" class="wa-big-qr-hero">
             <div class="wa-big-qr-card">
               <div class="wa-qr-frame wa-qr-frame--hero">
@@ -235,7 +226,7 @@
                 <span class="wa-big-qr-kicker mono">SCAN WITH PHONE CAMERA OR LANBRIDGE APP</span>
                 <h2 class="wa-big-qr-title">Instant Local &amp; QR File Bridge</h2>
                 <p class="wa-big-qr-desc">
-                  Scan this QR code to connect your Android phone. If LANBridge is not installed yet, your phone downloads the latest APK automatically. Paired devices remain connected for at least 1 hour.
+                  Scan this QR code with your Android phone. As soon as your phone connects, this QR code hides automatically and P2P transfer begins. Devices remain connected for at least 1 hour.
                 </p>
                 <div class="wa-big-qr-room-row">
                   <div class="wa-big-qr-code-box">
@@ -251,11 +242,11 @@
             </div>
           </div>
 
-          <!-- Empty State (shown only when connected with 0 files) -->
+          <!-- Empty State (shown when >= 1 device connected & 0 files in current filter) -->
           <div id="emptyStreamState" class="wa-empty-stream" hidden>
-            <p class="wa-empty-stream__title">Ready to transfer any file</p>
+            <p class="wa-empty-stream__title">Device connected — ready to transfer any file</p>
             <p class="wa-empty-stream__sub">
-              Click <strong>Any File</strong> below or drop files anywhere here. Incoming files save automatically to your chosen PC folder or Downloads, and history is stored in your local IndexedDB with the sending device name.
+              Click <strong>Any File</strong> below or drop files anywhere here. Incoming files auto-save to your chosen PC folder or Downloads, and history is stored in local IndexedDB with the sending device name.
             </p>
           </div>
 
@@ -273,7 +264,6 @@
 
         <!-- Bottom Composer Bar (Unrestricted Any File Picker + Media Picker + Send) -->
         <footer class="wa-composer">
-          <!-- Unrestricted file picker for ANY file type -->
           <input id="fileInput" type="file" multiple hidden />
           <input id="mediaInput" type="file" accept="image/*,video/*" multiple hidden />
 
@@ -316,6 +306,92 @@
           </button>
         </footer>
       </main>
+    </div>
+
+    <!-- PC SETTINGS MENU DRAWER -->
+    <div id="settingsBackdrop" class="settings-backdrop" hidden>
+      <aside class="settings-drawer" role="dialog" aria-modal="true" aria-label="LANBridge Settings">
+        <div class="settings-header">
+          <div>
+            <h2 class="settings-title">Settings</h2>
+            <p class="settings-sub">Device identity, output folder &amp; connection</p>
+          </div>
+          <button id="closeSettingsBtn" type="button" class="icon-btn" aria-label="Close settings">✕</button>
+        </div>
+
+        <div class="settings-body">
+          <!-- Device Name -->
+          <section class="settings-card">
+            <label for="deviceNameInput" class="wa-field-label">This Device Name</label>
+            <form id="deviceNameForm" class="wa-device-name-form">
+              <input
+                id="deviceNameInput"
+                type="text"
+                maxlength="32"
+                class="wa-name-input"
+                placeholder="Set your PC name..."
+                autocomplete="off"
+              />
+              <button type="submit" class="btn btn--primary btn--sm">Save</button>
+            </form>
+            <p class="settings-hint">Shown to connected phones and saved in transfer history.</p>
+          </section>
+
+          <!-- PC Output Folder -->
+          <section class="settings-card">
+            <div class="wa-field-label">Received Files Folder (PC)</div>
+            <p id="settingsFolderText" class="settings-value">Automatic PC Downloads Folder</p>
+            <div class="settings-btn-row">
+              <button id="settingsChooseFolderBtn" type="button" class="btn btn--folder btn--sm">
+                Choose PC Folder
+              </button>
+              <button id="settingsResetFolderBtn" type="button" class="btn btn--ghost btn--sm" hidden>
+                Use Auto Downloads
+              </button>
+            </div>
+          </section>
+
+          <!-- Connection & 1-Hour Keep-Alive -->
+          <section class="settings-card">
+            <div class="wa-field-label">Connection &amp; 1-Hour Keep-Alive</div>
+            <p id="settingsConnectionText" class="settings-value mono">Connecting signaling...</p>
+            <div class="settings-btn-row">
+              <button id="settingsReconnectBtn" type="button" class="btn btn--cyan btn--sm">
+                Reconnect Now
+              </button>
+              <button id="settingsNewRoomBtn" type="button" class="btn btn--ghost btn--sm">
+                New QR Room
+              </button>
+            </div>
+          </section>
+
+          <!-- Local Database -->
+          <section class="settings-card">
+            <div class="wa-field-label">Local History Database (IndexedDB)</div>
+            <p id="settingsDbText" class="settings-value">0 saved records</p>
+            <div class="settings-btn-row">
+              <button id="clearHistoryBtn" type="button" class="btn btn--ghost btn--sm">
+                Clear History DB
+              </button>
+            </div>
+          </section>
+
+          <!-- Android APK Download -->
+          <section class="settings-card">
+            <div class="wa-field-label">Android App</div>
+            <div class="settings-btn-row">
+              <a
+                id="apkLink"
+                class="btn btn--primary btn--sm"
+                href="https://github.com/lanbridge-dev/lanbridge-share/releases/latest/download/app-release.apk"
+                download
+              >
+                Download APK <span id="apkVersionLabel" class="mono">v1.1.0</span>
+              </a>
+            </div>
+          </section>
+        </div>
+      </aside>
     </div>
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
