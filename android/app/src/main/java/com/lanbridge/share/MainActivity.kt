@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -41,9 +42,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.PermMedia
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
@@ -59,6 +65,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -71,6 +78,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -93,6 +101,7 @@ import com.lanbridge.share.ui.theme.TextPrimary
 import com.lanbridge.share.ui.theme.TextSecondary
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
@@ -103,6 +112,9 @@ class MainActivity : ComponentActivity() {
     private val _pairedRoomCode = MutableStateFlow<String?>(null)
     private val pairedRoomCode = _pairedRoomCode.asStateFlow()
 
+    private val _stagedShareUris = MutableStateFlow<List<Uri>>(emptyList())
+    private val stagedShareUris = _stagedShareUris.asStateFlow()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -110,9 +122,8 @@ class MainActivity : ComponentActivity() {
         discoveryEngine = LanDiscoveryEngine(this)
         transferManager = SocketTransferManager(this, discoveryEngine.friendlyDeviceName)
 
-        handleDeepLinkIntent(intent)
+        handleIncomingIntent(intent)
 
-        // Start embedded TCP file server and register mDNS service once bound
         transferManager.startServer { boundPort ->
             discoveryEngine.start(boundPort)
         }
@@ -123,7 +134,15 @@ class MainActivity : ComponentActivity() {
                     discoveryEngine = discoveryEngine,
                     transferManager = transferManager,
                     pairedRoomFlow = pairedRoomCode,
-                    onUpdatePairedRoom = { _pairedRoomCode.value = it }
+                    stagedUrisFlow = stagedShareUris,
+                    onUpdatePairedRoom = { _pairedRoomCode.value = it },
+                    onAddStagedUris = { added ->
+                        _stagedShareUris.update { existing -> (existing + added).distinct() }
+                    },
+                    onRemoveStagedUri = { uri ->
+                        _stagedShareUris.update { existing -> existing.filterNot { it == uri } }
+                    },
+                    onClearStagedUris = { _stagedShareUris.value = emptyList() }
                 )
             }
         }
@@ -132,7 +151,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleDeepLinkIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     override fun onDestroy() {
@@ -141,13 +160,46 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun handleDeepLinkIntent(intent: Intent?) {
-        val dataUri: Uri = intent?.data ?: return
-        if (dataUri.scheme == "lanbridge" && dataUri.host == "pair") {
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+
+        // 1. Handle lanbridge://pair?room=<ROOM_ID> deep link
+        val dataUri: Uri? = intent.data
+        if (dataUri != null && dataUri.scheme == "lanbridge" && dataUri.host == "pair") {
             val room = dataUri.getQueryParameter("room")
             if (!room.isNullOrBlank()) {
                 _pairedRoomCode.value = room.uppercase()
             }
+        }
+
+        // 2. Handle Android system Share Sheet intents (ACTION_SEND / ACTION_SEND_MULTIPLE)
+        val shared = extractSharedUris(intent)
+        if (shared.isNotEmpty()) {
+            _stagedShareUris.update { existing -> (existing + shared).distinct() }
+        }
+    }
+
+    private fun extractSharedUris(intent: Intent): List<Uri> {
+        return when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                listOfNotNull(uri)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                uris?.filterNotNull().orEmpty()
+            }
+            else -> emptyList()
         }
     }
 }
@@ -157,7 +209,11 @@ private fun LanBridgeRootScreen(
     discoveryEngine: LanDiscoveryEngine,
     transferManager: SocketTransferManager,
     pairedRoomFlow: kotlinx.coroutines.flow.StateFlow<String?>,
-    onUpdatePairedRoom: (String?) -> Unit
+    stagedUrisFlow: kotlinx.coroutines.flow.StateFlow<List<Uri>>,
+    onUpdatePairedRoom: (String?) -> Unit,
+    onAddStagedUris: (List<Uri>) -> Unit,
+    onRemoveStagedUri: (Uri) -> Unit,
+    onClearStagedUris: () -> Unit
 ) {
     val context = LocalContext.current
     val devices by discoveryEngine.devices.collectAsState()
@@ -165,10 +221,13 @@ private fun LanBridgeRootScreen(
     val localIp by discoveryEngine.localIpAddress.collectAsState()
     val listeningPort by transferManager.listeningPort.collectAsState()
     val transfers by transferManager.transfers.collectAsState()
+    val receiveFolderLabel by transferManager.receiveFolderLabel.collectAsState()
+    val receiveFolderUri by transferManager.receiveFolderUri.collectAsState()
     val pairedRoom by pairedRoomFlow.collectAsState()
+    val stagedUris by stagedUrisFlow.collectAsState()
 
     var showQrScanner by remember { mutableStateOf(false) }
-    var selectedDeviceForSend by remember { mutableStateOf<LanDevice?>(null) }
+    var directSendTarget by remember { mutableStateOf<LanDevice?>(null) }
     var historyTabIndex by remember { mutableIntStateOf(0) } // 0 = Received, 1 = Sent
 
     val requiredPermissions = remember { buildRequiredRuntimePermissions() }
@@ -198,14 +257,32 @@ private fun LanBridgeRootScreen(
         }
     }
 
+    // Multi-file picker (stages files or sends immediately if invoked from a device row)
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        val target = selectedDeviceForSend
-        if (target != null && uris.isNotEmpty()) {
-            transferManager.sendFiles(target, uris)
+        if (uris.isNotEmpty()) {
+            val target = directSendTarget
+            if (target != null) {
+                transferManager.sendFiles(target, uris)
+            } else {
+                onAddStagedUris(uris)
+            }
         }
-        selectedDeviceForSend = null
+        directSendTarget = null
+    }
+
+    // Manual Receive Folder Picker via Storage Access Framework
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            }
+            transferManager.setReceiveFolder(treeUri)
+        }
     }
 
     if (showQrScanner) {
@@ -234,7 +311,7 @@ private fun LanBridgeRootScreen(
                 .fillMaxSize()
                 .statusBarsPadding(),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             // Header Row
             item {
@@ -314,7 +391,7 @@ private fun LanBridgeRootScreen(
                 }
             }
 
-            // Permissions Onboarding Card (Material 3 Rationale)
+            // Permissions Onboarding Card
             if (missingPermissions.isNotEmpty()) {
                 item {
                     PermissionOnboardingCard(
@@ -336,14 +413,53 @@ private fun LanBridgeRootScreen(
                 }
             }
 
-            // Live Transfer Progress Card
+            // Manual Receive Folder Configuration Card
+            item {
+                ReceiveFolderCard(
+                    folderLabel = receiveFolderLabel,
+                    isCustomFolder = receiveFolderUri != null,
+                    onChooseFolder = { folderPickerLauncher.launch(receiveFolderUri) },
+                    onResetDefault = { transferManager.setReceiveFolder(null) }
+                )
+            }
+
+            // In-App File Selection Options Card (Select Photos/Videos, Documents, or Any Files)
+            item {
+                SelectFilesCard(
+                    stagedUris = stagedUris,
+                    devices = devices,
+                    resolveDisplayName = { uri -> queryDisplayName(context, uri) },
+                    onPickMedia = {
+                        directSendTarget = null
+                        filePickerLauncher.launch(arrayOf("image/*", "video/*"))
+                    },
+                    onPickDocuments = {
+                        directSendTarget = null
+                        filePickerLauncher.launch(arrayOf("application/pdf", "text/*", "application/*"))
+                    },
+                    onPickAnyFiles = {
+                        directSendTarget = null
+                        filePickerLauncher.launch(arrayOf("*/*"))
+                    },
+                    onRemoveUri = onRemoveStagedUri,
+                    onClearAll = onClearStagedUris,
+                    onSendToAllDevices = {
+                        if (stagedUris.isNotEmpty() && devices.isNotEmpty()) {
+                            transferManager.sendFilesToMultipleDevices(devices, stagedUris)
+                            onClearStagedUris()
+                        }
+                    }
+                )
+            }
+
+            // Live Active Transfer Progress Card
             if (activeTransfer != null) {
                 item {
                     ActiveTransferCard(record = activeTransfer)
                 }
             }
 
-            // Radar & Local LAN Device Discovery Section
+            // Nearby LAN Devices Discovery Section
             item {
                 GlassCard {
                     Row(
@@ -381,9 +497,15 @@ private fun LanBridgeRootScreen(
                             devices.forEach { device ->
                                 DiscoveredDeviceRow(
                                     device = device,
+                                    stagedCount = stagedUris.size,
                                     onSendClick = {
-                                        selectedDeviceForSend = device
-                                        filePickerLauncher.launch(arrayOf("*/*"))
+                                        if (stagedUris.isNotEmpty()) {
+                                            transferManager.sendFiles(device, stagedUris)
+                                            onClearStagedUris()
+                                        } else {
+                                            directSendTarget = device
+                                            filePickerLauncher.launch(arrayOf("*/*"))
+                                        }
                                     }
                                 )
                             }
@@ -392,38 +514,51 @@ private fun LanBridgeRootScreen(
                 }
             }
 
-            // Transfer History Tabs (Received / Sent)
+            // Saved Transfer History Tabs (Received / Sent)
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "Transfer History",
+                            text = "Saved History",
                             style = MaterialTheme.typography.titleMedium,
                             color = TextPrimary
                         )
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(FrostedSlate)
-                                .border(1.dp, HairlineBorder, RoundedCornerShape(12.dp))
-                                .padding(4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            HistoryTabButton(
-                                label = "Received",
-                                selected = historyTabIndex == 0,
-                                onClick = { historyTabIndex = 0 }
-                            )
-                            HistoryTabButton(
-                                label = "Sent",
-                                selected = historyTabIndex == 1,
-                                onClick = { historyTabIndex = 1 }
-                            )
+                        if (transfers.any { it.status != TransferStatus.IN_PROGRESS }) {
+                            IconButton(
+                                onClick = { transferManager.clearCompletedHistory() },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Clear history",
+                                    tint = TextMuted,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(FrostedSlate)
+                            .border(1.dp, HairlineBorder, RoundedCornerShape(12.dp))
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        HistoryTabButton(
+                            label = "Received",
+                            selected = historyTabIndex == 0,
+                            onClick = { historyTabIndex = 0 }
+                        )
+                        HistoryTabButton(
+                            label = "Sent",
+                            selected = historyTabIndex == 1,
+                            onClick = { historyTabIndex = 1 }
+                        )
                     }
                 }
             }
@@ -433,9 +568,9 @@ private fun LanBridgeRootScreen(
                     GlassCard {
                         Text(
                             text = if (historyTabIndex == 0) {
-                                "Incoming files save directly to Downloads/LANBridge with zero memory limits."
+                                "Incoming files save directly to $receiveFolderLabel."
                             } else {
-                                "Tap any discovered device above to pick files and stream at full Wi-Fi speed."
+                                "Select files above or share from any Android app to send over local Wi-Fi."
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextMuted
@@ -468,6 +603,231 @@ private fun GlassCard(
         Column(modifier = Modifier.padding(20.dp)) {
             content()
         }
+    }
+}
+
+@Composable
+private fun ReceiveFolderCard(
+    folderLabel: String,
+    isCustomFolder: Boolean,
+    onChooseFolder: () -> Unit,
+    onResetDefault: () -> Unit
+) {
+    GlassCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(ElectricCyan.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOpen,
+                        contentDescription = null,
+                        tint = ElectricCyan,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column {
+                    Text(
+                        text = "Received Files Folder",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = folderLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ElectricCyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (isCustomFolder) {
+                    TextButton(onClick = onResetDefault) {
+                        Text(text = "Reset", color = TextSecondary, fontSize = 12.sp)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onChooseFolder,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(text = "Choose", color = ElectricCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SelectFilesCard(
+    stagedUris: List<Uri>,
+    devices: List<LanDevice>,
+    resolveDisplayName: (Uri) -> String,
+    onPickMedia: () -> Unit,
+    onPickDocuments: () -> Unit,
+    onPickAnyFiles: () -> Unit,
+    onRemoveUri: (Uri) -> Unit,
+    onClearAll: () -> Unit,
+    onSendToAllDevices: () -> Unit
+) {
+    GlassCard(borderColor = if (stagedUris.isNotEmpty()) CyanBorderGlow else HairlineBorder) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    text = "Select Files to Send",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = TextPrimary
+                )
+                Text(
+                    text = "Pick multiple files or share to LANBridge from any app",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary
+                )
+            }
+            if (stagedUris.isNotEmpty()) {
+                TextButton(onClick = onClearAll) {
+                    Text(text = "Clear", color = TextSecondary, fontSize = 12.sp)
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            FileCategoryOption(
+                modifier = Modifier.weight(1f),
+                icon = Icons.Rounded.PermMedia,
+                label = "Photos & Video",
+                onClick = onPickMedia
+            )
+            FileCategoryOption(
+                modifier = Modifier.weight(1f),
+                icon = Icons.Rounded.Description,
+                label = "Documents",
+                onClick = onPickDocuments
+            )
+            FileCategoryOption(
+                modifier = Modifier.weight(1f),
+                icon = Icons.Rounded.InsertDriveFile,
+                label = "Any Files",
+                onClick = onPickAnyFiles
+            )
+        }
+
+        if (stagedUris.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(14.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                stagedUris.forEach { uri ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(ObsidianCanvas.copy(alpha = 0.72f))
+                            .border(1.dp, HairlineBorder, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = resolveDisplayName(uri),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { onRemoveUri(uri) },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Remove file",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Button(
+                onClick = onSendToAllDevices,
+                enabled = devices.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = ElectricCyan,
+                    contentColor = Color(0xFF06131F)
+                )
+            ) {
+                Text(
+                    text = if (devices.isEmpty()) {
+                        "Waiting for a nearby LAN device (${stagedUris.size} queued)"
+                    } else {
+                        "Send ${stagedUris.size} ${if (stagedUris.size == 1) "File" else "Files"} to All (${devices.size})"
+                    },
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FileCategoryOption(
+    modifier: Modifier = Modifier,
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(ObsidianCanvas.copy(alpha = 0.72f))
+            .border(1.dp, HairlineBorder, RoundedCornerShape(14.dp))
+            .clickable { onClick() }
+            .padding(vertical = 12.dp, horizontal = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = ElectricCyan,
+            modifier = Modifier.size(20.dp)
+        )
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
@@ -676,6 +1036,7 @@ private fun RadarScanningPlaceholder(deviceName: String) {
 @Composable
 private fun DiscoveredDeviceRow(
     device: LanDevice,
+    stagedCount: Int,
     onSendClick: () -> Unit
 ) {
     Row(
@@ -727,7 +1088,12 @@ private fun DiscoveredDeviceRow(
             shape = RoundedCornerShape(10.dp),
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
         ) {
-            Text(text = "Send", color = ElectricCyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = if (stagedCount > 0) "Send ($stagedCount)" else "Send",
+                color = ElectricCyan,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
         }
     }
 }
@@ -823,6 +1189,20 @@ private fun TransferHistoryRow(record: TransferRecord) {
             )
         }
     }
+}
+
+private fun queryDisplayName(context: android.content.Context, uri: Uri): String {
+    var name = uri.lastPathSegment?.substringAfterLast('/') ?: "Selected file"
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    cursor.getString(idx)?.takeIf { it.isNotBlank() }?.let { name = it }
+                }
+            }
+        }
+    return name
 }
 
 private fun buildRequiredRuntimePermissions(): List<String> {

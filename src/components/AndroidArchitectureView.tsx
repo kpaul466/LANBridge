@@ -15,12 +15,12 @@ interface AndroidArchitectureViewProps {
 
 const MODULES = [
   {
-    title: 'Deep Link & Permission Onboarding',
+    title: 'Share Sheet, File Picker & Onboarding',
     file: 'android/app/src/main/java/com/lanbridge/share/MainActivity.kt',
     icon: ShieldCheck,
     detail:
-      'Handles lanbridge://pair?room=<ROOM_ID> in both onCreate and onNewIntent. Requests CAMERA, NEARBY_WIFI_DEVICES (API 33+), and POST_NOTIFICATIONS with Material 3 rationale cards.',
-    specs: 'API 26–35 · Jetpack Compose · Material 3',
+      'Registers in Android’s system Share menu (ACTION_SEND & ACTION_SEND_MULTIPLE), provides in-app Photos/Video, Documents, and Any Files selectors, and handles lanbridge://pair deep links.',
+    specs: 'API 26–35 · System Share Sheet · Material 3',
   },
   {
     title: 'mDNS Wi-Fi Discovery Engine',
@@ -31,12 +31,12 @@ const MODULES = [
     specs: 'NsdManager · MulticastLock · StateFlow',
   },
   {
-    title: 'High-Speed TCP Socket Streaming',
+    title: 'TCP Streaming, Custom Folder & Saved History',
     file: 'android/app/src/main/java/com/lanbridge/share/SocketTransferManager.kt',
     icon: HardDriveDownload,
     detail:
-      'Runs an embedded ServerSocket on an ephemeral port using [4B HeaderLen][JSON Meta][64 KB Buffered Stream]. Streams directly to Downloads/LANBridge via MediaStore (API 29+) or legacy File API.',
-    specs: '64 KB Chunks · Zero OOM · MediaStore',
+      'Streams 64 KB chunks over an embedded ServerSocket directly into a user-configured SAF folder (or Downloads/LANBridge) and persists Sent/Received transfer history across restarts.',
+    specs: '64 KB Chunks · SAF Folder Picker · Saved History',
   },
   {
     title: 'In-App CameraX + ML Kit QR Scanner',

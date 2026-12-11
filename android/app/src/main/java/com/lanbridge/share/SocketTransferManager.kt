@@ -8,6 +8,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
+import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -67,9 +69,14 @@ class SocketTransferManager(
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val MAX_HEADER_BYTES = 64 * 1024
         private const val SUBDIR_NAME = "LANBridge"
+        private const val PREFS_NAME = "lanbridge_prefs"
+        private const val KEY_RECEIVE_FOLDER_URI = "receive_folder_uri"
+        private const val KEY_TRANSFER_HISTORY = "transfer_history_json"
+        private const val MAX_HISTORY_ITEMS = 120
     }
 
     private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var serverSocket: ServerSocket? = null
@@ -77,8 +84,29 @@ class SocketTransferManager(
     private val _listeningPort = MutableStateFlow(0)
     val listeningPort: StateFlow<Int> = _listeningPort.asStateFlow()
 
-    private val _transfers = MutableStateFlow<List<TransferRecord>>(emptyList())
+    private val _transfers = MutableStateFlow<List<TransferRecord>>(loadPersistedHistory())
     val transfers: StateFlow<List<TransferRecord>> = _transfers.asStateFlow()
+
+    private val _receiveFolderUri = MutableStateFlow<Uri?>(loadPersistedReceiveFolder())
+    val receiveFolderUri: StateFlow<Uri?> = _receiveFolderUri.asStateFlow()
+
+    private val _receiveFolderLabel = MutableStateFlow(formatFolderLabel(_receiveFolderUri.value))
+    val receiveFolderLabel: StateFlow<String> = _receiveFolderLabel.asStateFlow()
+
+    fun setReceiveFolder(treeUri: Uri?) {
+        _receiveFolderUri.value = treeUri
+        _receiveFolderLabel.value = formatFolderLabel(treeUri)
+        if (treeUri != null) {
+            prefs.edit().putString(KEY_RECEIVE_FOLDER_URI, treeUri.toString()).apply()
+        } else {
+            prefs.edit().remove(KEY_RECEIVE_FOLDER_URI).apply()
+        }
+    }
+
+    fun clearCompletedHistory() {
+        _transfers.update { list -> list.filter { it.status == TransferStatus.IN_PROGRESS } }
+        persistHistory(_transfers.value)
+    }
 
     fun startServer(onPortReady: (Int) -> Unit) {
         scope.launch {
@@ -116,6 +144,13 @@ class SocketTransferManager(
             for (uri in uris) {
                 sendSingleFile(targetDevice, uri)
             }
+        }
+    }
+
+    fun sendFilesToMultipleDevices(targets: List<LanDevice>, uris: List<Uri>) {
+        if (targets.isEmpty() || uris.isEmpty()) return
+        for (target in targets) {
+            sendFiles(target, uris)
         }
     }
 
@@ -307,6 +342,32 @@ class SocketTransferManager(
     )
 
     private fun openDownloadSink(fileName: String, mimeType: String): DownloadSink {
+        // 1. Honor manually configured SAF receive folder if set and writable
+        val customTreeUri = _receiveFolderUri.value
+        if (customTreeUri != null) {
+            try {
+                val treeDoc = DocumentFile.fromTreeUri(appContext, customTreeUri)
+                if (treeDoc != null && treeDoc.canWrite()) {
+                    val uniqueName = deduplicateDocumentName(treeDoc, fileName)
+                    val safeMime = mimeType.ifBlank { "application/octet-stream" }
+                    val createdDoc = treeDoc.createFile(safeMime, uniqueName)
+                        ?: throw IllegalStateException("Could not create file in custom folder")
+                    val stream = appContext.contentResolver.openOutputStream(createdDoc.uri)
+                        ?: throw IllegalStateException("Could not open stream in custom folder")
+
+                    return DownloadSink(
+                        outputStream = stream,
+                        displayPath = "${formatFolderLabel(customTreeUri)}/$uniqueName",
+                        onComplete = {},
+                        onAbort = { createdDoc.delete() }
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Custom receive folder unavailable, falling back to Downloads/LANBridge", e)
+            }
+        }
+
+        // 2. Default public Downloads/LANBridge directory
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = appContext.contentResolver
             val values = ContentValues().apply {
@@ -352,6 +413,20 @@ class SocketTransferManager(
         }
     }
 
+    private fun deduplicateDocumentName(directory: DocumentFile, fileName: String): String {
+        if (directory.findFile(fileName) == null) return fileName
+        val dotIndex = fileName.lastIndexOf('.')
+        val base = if (dotIndex > 0) fileName.substring(0, dotIndex) else fileName
+        val ext = if (dotIndex > 0) fileName.substring(dotIndex) else ""
+        var counter = 1
+        while (counter < 999) {
+            val candidate = "${base}_($counter)$ext"
+            if (directory.findFile(candidate) == null) return candidate
+            counter++
+        }
+        return "${base}_${System.currentTimeMillis()}$ext"
+    }
+
     private fun deduplicateFile(directory: File, fileName: String): File {
         var candidate = File(directory, fileName)
         if (!candidate.exists()) return candidate
@@ -364,6 +439,78 @@ class SocketTransferManager(
             counter++
         }
         return candidate
+    }
+
+    private fun loadPersistedReceiveFolder(): Uri? {
+        val raw = prefs.getString(KEY_RECEIVE_FOLDER_URI, null) ?: return null
+        return runCatching { Uri.parse(raw) }.getOrNull()
+    }
+
+    private fun formatFolderLabel(treeUri: Uri?): String {
+        if (treeUri == null) return "Downloads/$SUBDIR_NAME (Default)"
+        val decoded = Uri.decode(treeUri.lastPathSegment ?: treeUri.toString())
+        return decoded.substringAfterLast(':').ifBlank { decoded }
+    }
+
+    private fun loadPersistedHistory(): List<TransferRecord> {
+        val raw = prefs.getString(KEY_TRANSFER_HISTORY, null) ?: return emptyList()
+        return runCatching {
+            val array = JSONArray(raw)
+            val result = mutableListOf<TransferRecord>()
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                val direction = runCatching {
+                    TransferDirection.valueOf(obj.optString("direction", "RECEIVED"))
+                }.getOrDefault(TransferDirection.RECEIVED)
+                val status = runCatching {
+                    TransferStatus.valueOf(obj.optString("status", "COMPLETED"))
+                }.getOrDefault(TransferStatus.COMPLETED)
+
+                result.add(
+                    TransferRecord(
+                        id = obj.optString("id", UUID.randomUUID().toString()),
+                        fileName = obj.optString("fileName", "file"),
+                        fileSize = obj.optLong("fileSize", 0L),
+                        mimeType = obj.optString("mimeType", "application/octet-stream"),
+                        peerName = obj.optString("peerName", "Peer"),
+                        direction = direction,
+                        progressPercent = obj.optInt("progressPercent", 100),
+                        speedMbps = obj.optDouble("speedMbps", 0.0),
+                        status = status,
+                        savedLocation = obj.optString("savedLocation", "").ifBlank { null },
+                        errorMessage = obj.optString("errorMessage", "").ifBlank { null },
+                        timestampMillis = obj.optLong("timestampMillis", System.currentTimeMillis())
+                    )
+                )
+            }
+            result
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistHistory(records: List<TransferRecord>) {
+        val settled = records
+            .filter { it.status != TransferStatus.IN_PROGRESS }
+            .take(MAX_HISTORY_ITEMS)
+        val array = JSONArray()
+        for (item in settled) {
+            array.put(
+                JSONObject().apply {
+                    put("id", item.id)
+                    put("fileName", item.fileName)
+                    put("fileSize", item.fileSize)
+                    put("mimeType", item.mimeType)
+                    put("peerName", item.peerName)
+                    put("direction", item.direction.name)
+                    put("progressPercent", item.progressPercent)
+                    put("speedMbps", item.speedMbps)
+                    put("status", item.status.name)
+                    put("savedLocation", item.savedLocation ?: "")
+                    put("errorMessage", item.errorMessage ?: "")
+                    put("timestampMillis", item.timestampMillis)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_TRANSFER_HISTORY, array.toString()).apply()
     }
 
     private data class UriFileMeta(
@@ -423,7 +570,7 @@ class SocketTransferManager(
 
     private fun markCompleted(id: String, finalSpeedMbps: Double, savedLocation: String) {
         _transfers.update { list ->
-            list.map { item ->
+            val updated = list.map { item ->
                 if (item.id == id) {
                     item.copy(
                         progressPercent = 100,
@@ -435,12 +582,14 @@ class SocketTransferManager(
                     item
                 }
             }
+            persistHistory(updated)
+            updated
         }
     }
 
     private fun markFailed(id: String, error: String) {
         _transfers.update { list ->
-            list.map { item ->
+            val updated = list.map { item ->
                 if (item.id == id) {
                     item.copy(
                         status = TransferStatus.FAILED,
@@ -450,6 +599,8 @@ class SocketTransferManager(
                     item
                 }
             }
+            persistHistory(updated)
+            updated
         }
     }
 }

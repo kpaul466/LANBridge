@@ -64,6 +64,20 @@
                     android:scheme="lanbridge"
                     android:host="pair" />
             </intent-filter>
+
+            <!-- Appear in Android system Share sheet for single file sharing -->
+            <intent-filter android:label="Share via LANBridge">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+
+            <!-- Appear in Android system Share sheet for multiple file sharing -->
+            <intent-filter android:label="Share via LANBridge">
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
         </activity>
     </application>
 </manifest>

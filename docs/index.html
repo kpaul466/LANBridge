@@ -13,74 +13,131 @@
     rel="stylesheet"
   />
   <link rel="stylesheet" href="./style.css" />
-  <!-- Reliable QR library with zero ESM bundler dependency -->
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js" defer></script>
 </head>
 <body>
   <div class="ambient ambient--top" aria-hidden="true"></div>
   <div class="ambient ambient--bottom" aria-hidden="true"></div>
 
-  <main class="stage">
-    <section class="qr-card" aria-label="LANBridge QR Pairing">
-      <div class="brand-row">
-        <span class="brand-name">LANBridge</span>
-        <span class="status-text" id="statusText" role="status" aria-live="polite">Scan to pair</span>
-      </div>
-
-      <!-- Shown only when opened on Android via QR scan -->
-      <div id="androidHandoff" class="handoff" hidden>
-        <p class="handoff__note">Launch LANBridge or download the Android APK automatically.</p>
-        <div class="handoff__actions">
-          <a id="androidIntentBtn" class="btn btn--primary" href="#">Open App / Download APK</a>
-          <a id="androidDirectApkBtn" class="btn btn--ghost" href="#" download>Direct APK</a>
+  <!-- Centered single-card QR view when idle; switches to 2-column (QR+Devices left, Transfer+History right) when connected -->
+  <main id="stage" class="stage">
+    <aside class="left-rail">
+      <section class="card qr-card" aria-label="LANBridge QR Pairing">
+        <div class="brand-row">
+          <span class="brand-name">LANBridge</span>
+          <span class="status-text" id="statusText" role="status" aria-live="polite">Scan to pair</span>
         </div>
-      </div>
 
-      <!-- Primary QR Anchor -->
-      <div class="qr-box">
-        <div class="qr-frame" id="qrFrame">
-          <canvas id="qrCanvas" width="248" height="248" aria-label="LANBridge pairing QR code"></canvas>
-        </div>
-        <div class="room-row">
-          <code id="roomCode" class="room-code">--------</code>
-          <div class="room-actions">
-            <button id="copyLinkBtn" type="button" class="icon-btn" title="Copy pairing link" aria-label="Copy pairing link">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-              </svg>
-            </button>
-            <button id="regenerateBtn" type="button" class="icon-btn" title="New QR code" aria-label="Generate new QR code">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="23 4 23 10 17 10"></polyline>
-                <polyline points="1 20 1 14 7 14"></polyline>
-                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
-              </svg>
-            </button>
+        <div id="androidHandoff" class="handoff" hidden>
+          <p class="handoff__note">Launch LANBridge or download the Android APK automatically.</p>
+          <div class="handoff__actions">
+            <a id="androidIntentBtn" class="btn btn--primary" href="#">Open App / Download APK</a>
+            <a id="androidDirectApkBtn" class="btn btn--ghost" href="#" download>Direct APK</a>
           </div>
         </div>
-      </div>
 
-      <p class="caption">
-        Point your Android camera at the code to open LANBridge or download the APK.
-      </p>
-
-      <a id="apkLink" class="apk-link" href="#" download>
-        Download Android APK · <span id="apkRepoLabel">latest</span>
-      </a>
-
-      <!-- Revealed only once a WebRTC peer joins this QR room -->
-      <div id="transferDrawer" class="transfer-drawer" hidden>
-        <div class="divider"></div>
-        <div class="transfer-header">
-          <span id="peerLabel" class="peer-label">1 peer connected</span>
-          <span id="speedLabel" class="speed-label">0.00 MB/s</span>
+        <div class="qr-box">
+          <div class="qr-frame">
+            <canvas id="qrCanvas" width="248" height="248" aria-label="LANBridge pairing QR code"></canvas>
+          </div>
+          <div class="room-row">
+            <code id="roomCode" class="room-code">--------</code>
+            <div class="room-actions">
+              <button id="copyLinkBtn" type="button" class="icon-btn" title="Copy pairing link" aria-label="Copy pairing link">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+              </button>
+              <button id="regenerateBtn" type="button" class="icon-btn" title="New QR code" aria-label="Generate new QR code">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="23 4 23 10 17 10"></polyline>
+                  <polyline points="1 20 1 14 7 14"></polyline>
+                  <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+                </svg>
+              </button>
+            </div>
+          </div>
         </div>
+
+        <p class="caption">
+          Point your Android camera at the code to open LANBridge or download the APK.
+        </p>
+
+        <a id="apkLink" class="apk-link" href="#" download>
+          Download Android APK · <span id="apkRepoLabel">latest</span>
+        </a>
+      </section>
+
+      <!-- Connected Devices List (Left Side, shown when 1+ devices connect) -->
+      <section id="devicesCard" class="card devices-card" hidden aria-label="Connected Devices">
+        <div class="card-head">
+          <h2>Connected Devices</h2>
+          <span id="peerCountMeta" class="mono-meta">0 online</span>
+        </div>
+        <div class="target-row">
+          <button id="targetAllBtn" type="button" class="device-row device-row--active">
+            <span class="device-row__main">
+              <span class="device-row__name">All Connected Devices</span>
+              <span class="device-row__meta">Broadcast to every peer</span>
+            </span>
+            <span class="device-row__state">Target</span>
+          </button>
+        </div>
+        <ul id="devicesList" class="devices-list"></ul>
+      </section>
+    </aside>
+
+    <!-- Right Workspace: Multi-File Sharing & Saved File History (shown when connected) -->
+    <section id="transferWorkspace" class="right-workspace" hidden aria-label="File Transfer Workspace">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Send Multiple Files</h2>
+            <p class="card-sub" id="sendTargetSubtitle">Direct bidirectional transfer to all connected devices</p>
+          </div>
+          <span id="speedLabel" class="speed-readout">0.00 MB/s</span>
+        </div>
+
         <div id="dropZone" class="dropzone" role="button" tabindex="0">
           <input id="fileInput" type="file" multiple hidden />
-          <span>Drop files or click to send</span>
+          <p class="dropzone__title">Drop multiple files here or click to select</p>
+          <p class="dropzone__sub">Supports photos, videos, archives, and documents · 64 KB chunked streaming</p>
+          <button id="browseBtn" type="button" class="btn btn--cyan">Select Files</button>
         </div>
-        <ul id="transferList" class="transfer-list"></ul>
+
+        <div class="queue-bar">
+          <span id="queueMeta" class="mono-meta">0 files queued</span>
+          <div class="queue-bar__actions">
+            <button id="clearQueueBtn" type="button" class="btn btn--ghost btn--sm" hidden>Clear</button>
+            <button id="sendQueueBtn" type="button" class="btn btn--primary btn--sm" disabled>Send Files</button>
+          </div>
+        </div>
+
+        <ul id="queueList" class="item-list"></ul>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Saved File History</h2>
+            <p class="card-sub">Sent and received records saved locally in your browser</p>
+          </div>
+          <div class="history-controls">
+            <button id="downloadAllBtn" type="button" class="btn btn--cyan btn--sm" hidden>Download All</button>
+            <button id="clearHistoryBtn" type="button" class="btn btn--ghost btn--sm" hidden>Clear</button>
+          </div>
+        </div>
+
+        <div class="tab-strip" role="tablist" aria-label="History filter">
+          <button type="button" class="tab-btn tab-btn--active" data-history-tab="all">All</button>
+          <button type="button" class="tab-btn" data-history-tab="received">Received</button>
+          <button type="button" class="tab-btn" data-history-tab="sent">Sent</button>
+        </div>
+
+        <ul id="historyList" class="item-list">
+          <li class="empty-item">No transfers recorded yet.</li>
+        </ul>
       </div>
     </section>
   </main>
