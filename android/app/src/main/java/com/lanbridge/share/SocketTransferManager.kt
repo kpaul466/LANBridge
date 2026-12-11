@@ -61,7 +61,7 @@ data class TransferRecord(
 
 class SocketTransferManager(
     context: Context,
-    private val localDeviceName: String
+    initialDeviceName: String
 ) {
     companion object {
         private const val TAG = "SocketTransferManager"
@@ -71,20 +71,23 @@ class SocketTransferManager(
         private const val SUBDIR_NAME = "LANBridge"
         private const val PREFS_NAME = "lanbridge_prefs"
         private const val KEY_RECEIVE_FOLDER_URI = "receive_folder_uri"
-        private const val KEY_TRANSFER_HISTORY = "transfer_history_json"
-        private const val MAX_HISTORY_ITEMS = 120
     }
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val historyDb = TransferHistoryDbHelper(appContext)
+    private val notificationHelper = TransferNotificationHelper(appContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var localDeviceName: String = initialDeviceName
 
     private var serverSocket: ServerSocket? = null
 
     private val _listeningPort = MutableStateFlow(0)
     val listeningPort: StateFlow<Int> = _listeningPort.asStateFlow()
 
-    private val _transfers = MutableStateFlow<List<TransferRecord>>(loadPersistedHistory())
+    private val _transfers = MutableStateFlow<List<TransferRecord>>(historyDb.loadAllTransfers())
     val transfers: StateFlow<List<TransferRecord>> = _transfers.asStateFlow()
 
     private val _receiveFolderUri = MutableStateFlow<Uri?>(loadPersistedReceiveFolder())
@@ -92,6 +95,12 @@ class SocketTransferManager(
 
     private val _receiveFolderLabel = MutableStateFlow(formatFolderLabel(_receiveFolderUri.value))
     val receiveFolderLabel: StateFlow<String> = _receiveFolderLabel.asStateFlow()
+
+    fun updateLocalDeviceName(newName: String) {
+        if (newName.isNotBlank()) {
+            localDeviceName = newName.trim()
+        }
+    }
 
     fun setReceiveFolder(treeUri: Uri?) {
         _receiveFolderUri.value = treeUri
@@ -104,8 +113,8 @@ class SocketTransferManager(
     }
 
     fun clearCompletedHistory() {
+        historyDb.clearSettledTransfers()
         _transfers.update { list -> list.filter { it.status == TransferStatus.IN_PROGRESS } }
-        persistHistory(_transfers.value)
     }
 
     fun startServer(onPortReady: (Int) -> Unit) {
@@ -579,65 +588,8 @@ class SocketTransferManager(
         return decoded.substringAfterLast(':').ifBlank { decoded }
     }
 
-    private fun loadPersistedHistory(): List<TransferRecord> {
-        val raw = prefs.getString(KEY_TRANSFER_HISTORY, null) ?: return emptyList()
-        return runCatching {
-            val array = JSONArray(raw)
-            val result = mutableListOf<TransferRecord>()
-            for (i in 0 until array.length()) {
-                val obj = array.getJSONObject(i)
-                val direction = runCatching {
-                    TransferDirection.valueOf(obj.optString("direction", "RECEIVED"))
-                }.getOrDefault(TransferDirection.RECEIVED)
-                val status = runCatching {
-                    TransferStatus.valueOf(obj.optString("status", "COMPLETED"))
-                }.getOrDefault(TransferStatus.COMPLETED)
-
-                result.add(
-                    TransferRecord(
-                        id = obj.optString("id", UUID.randomUUID().toString()),
-                        fileName = obj.optString("fileName", "file"),
-                        fileSize = obj.optLong("fileSize", 0L),
-                        mimeType = obj.optString("mimeType", "application/octet-stream"),
-                        peerName = obj.optString("peerName", "Peer"),
-                        direction = direction,
-                        progressPercent = obj.optInt("progressPercent", 100),
-                        speedMbps = obj.optDouble("speedMbps", 0.0),
-                        status = status,
-                        savedLocation = obj.optString("savedLocation", "").ifBlank { null },
-                        errorMessage = obj.optString("errorMessage", "").ifBlank { null },
-                        timestampMillis = obj.optLong("timestampMillis", System.currentTimeMillis())
-                    )
-                )
-            }
-            result
-        }.getOrDefault(emptyList())
-    }
-
-    private fun persistHistory(records: List<TransferRecord>) {
-        val settled = records
-            .filter { it.status != TransferStatus.IN_PROGRESS }
-            .take(MAX_HISTORY_ITEMS)
-        val array = JSONArray()
-        for (item in settled) {
-            array.put(
-                JSONObject().apply {
-                    put("id", item.id)
-                    put("fileName", item.fileName)
-                    put("fileSize", item.fileSize)
-                    put("mimeType", item.mimeType)
-                    put("peerName", item.peerName)
-                    put("direction", item.direction.name)
-                    put("progressPercent", item.progressPercent)
-                    put("speedMbps", item.speedMbps)
-                    put("status", item.status.name)
-                    put("savedLocation", item.savedLocation ?: "")
-                    put("errorMessage", item.errorMessage ?: "")
-                    put("timestampMillis", item.timestampMillis)
-                }
-            )
-        }
-        prefs.edit().putString(KEY_TRANSFER_HISTORY, array.toString()).apply()
+    private fun persistRecord(record: TransferRecord) {
+        runCatching { historyDb.upsertTransfer(record) }
     }
 
     private data class UriFileMeta(
@@ -696,38 +648,45 @@ class SocketTransferManager(
     }
 
     private fun markCompleted(id: String, finalSpeedMbps: Double, savedLocation: String) {
+        var completedRecord: TransferRecord? = null
         _transfers.update { list ->
-            val updated = list.map { item ->
+            list.map { item ->
                 if (item.id == id) {
-                    item.copy(
+                    val done = item.copy(
                         progressPercent = 100,
                         speedMbps = finalSpeedMbps,
                         status = TransferStatus.COMPLETED,
                         savedLocation = savedLocation
                     )
+                    completedRecord = done
+                    done
                 } else {
                     item
                 }
             }
-            persistHistory(updated)
-            updated
+        }
+        completedRecord?.let { rec ->
+            persistRecord(rec)
+            notificationHelper.notifyTransferCompleted(rec)
         }
     }
 
     private fun markFailed(id: String, error: String) {
+        var failedRecord: TransferRecord? = null
         _transfers.update { list ->
-            val updated = list.map { item ->
+            list.map { item ->
                 if (item.id == id) {
-                    item.copy(
+                    val failed = item.copy(
                         status = TransferStatus.FAILED,
                         errorMessage = error
                     )
+                    failedRecord = failed
+                    failed
                 } else {
                     item
                 }
             }
-            persistHistory(updated)
-            updated
         }
+        failedRecord?.let { persistRecord(it) }
     }
 }

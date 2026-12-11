@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.InsertDriveFile
@@ -55,6 +56,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -63,6 +65,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -126,7 +129,7 @@ class MainActivity : ComponentActivity() {
         updateManager = AppUpdateManager(this)
         webBridgeEngine = WebBridgeEngine(
             context = this,
-            localDeviceName = discoveryEngine.friendlyDeviceName,
+            initialDeviceName = discoveryEngine.friendlyDeviceName,
             transferManager = transferManager,
             onUpdatePushReceived = { versionCode, versionName, apkUrl ->
                 updateManager.checkAndPushUpdate(
@@ -139,6 +142,7 @@ class MainActivity : ComponentActivity() {
             }
         )
 
+        restoreActiveOneHourSessionIfValid()
         handleIncomingIntent(intent)
 
         transferManager.startServer { boundPort ->
@@ -154,10 +158,17 @@ class MainActivity : ComponentActivity() {
                     updateManager = updateManager,
                     pairedRoomFlow = pairedRoomCode,
                     stagedUrisFlow = stagedShareUris,
+                    onUpdateDeviceName = { newName ->
+                        discoveryEngine.updateDeviceName(newName)
+                        val resolved = discoveryEngine.friendlyDeviceName
+                        transferManager.updateLocalDeviceName(resolved)
+                        webBridgeEngine.updateDeviceName(resolved)
+                    },
                     onPairingScanned = { payload ->
                         activatePairedSession(payload)
                     },
                     onDisconnectPairedRoom = {
+                        clearSavedSession()
                         _pairedRoomCode.value = null
                         webBridgeEngine.disconnect()
                     },
@@ -187,10 +198,36 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private fun restoreActiveOneHourSessionIfValid() {
+        val prefs = getSharedPreferences("lanbridge_prefs", MODE_PRIVATE)
+        val savedRoom = prefs.getString("paired_room_code", null)
+        val expiresAt = prefs.getLong("paired_room_expires_at", 0L)
+        if (!savedRoom.isNullOrBlank() && System.currentTimeMillis() < expiresAt) {
+            _pairedRoomCode.value = savedRoom
+            webBridgeEngine.connectToRoom(savedRoom)
+            LanBridgeSessionService.startSession(this, savedRoom)
+        }
+    }
+
+    private fun clearSavedSession() {
+        getSharedPreferences("lanbridge_prefs", MODE_PRIVATE)
+            .edit()
+            .remove("paired_room_code")
+            .remove("paired_room_expires_at")
+            .apply()
+    }
+
     private fun activatePairedSession(payload: ScannedPairingPayload) {
         val room = payload.roomCode.uppercase()
+        val expiresAt = System.currentTimeMillis() + LanBridgeSessionService.SESSION_DURATION_MS
+        getSharedPreferences("lanbridge_prefs", MODE_PRIVATE)
+            .edit()
+            .putString("paired_room_code", room)
+            .putLong("paired_room_expires_at", expiresAt)
+            .apply()
         _pairedRoomCode.value = room
         webBridgeEngine.connectToRoom(room)
+        LanBridgeSessionService.startSession(this, room)
         updateManager.checkAndPushUpdate(
             githubRepo = payload.githubRepo,
             advertisedVersionCode = payload.latestVersionCode,
@@ -266,6 +303,7 @@ private fun LanBridgeRootScreen(
     updateManager: AppUpdateManager,
     pairedRoomFlow: kotlinx.coroutines.flow.StateFlow<String?>,
     stagedUrisFlow: kotlinx.coroutines.flow.StateFlow<List<Uri>>,
+    onUpdateDeviceName: (String) -> Unit,
     onPairingScanned: (ScannedPairingPayload) -> Unit,
     onDisconnectPairedRoom: () -> Unit,
     onAddStagedUris: (List<Uri>) -> Unit,
@@ -274,6 +312,7 @@ private fun LanBridgeRootScreen(
 ) {
     val context = LocalContext.current
     val devices by discoveryEngine.devices.collectAsState()
+    val deviceName by discoveryEngine.deviceName.collectAsState()
     val isScanning by discoveryEngine.isScanning.collectAsState()
     val localIp by discoveryEngine.localIpAddress.collectAsState()
     val listeningPort by transferManager.listeningPort.collectAsState()
@@ -287,6 +326,8 @@ private fun LanBridgeRootScreen(
     val stagedUris by stagedUrisFlow.collectAsState()
 
     var showQrScanner by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var deviceNameDraft by remember(deviceName) { mutableStateOf(deviceName) }
     var directSendTarget by remember { mutableStateOf<LanDevice?>(null) }
     var directWebPeerTarget by remember { mutableStateOf<WebPeerDevice?>(null) }
     var historyTabIndex by remember { mutableIntStateOf(0) } // 0 = Received, 1 = Sent
@@ -449,6 +490,49 @@ private fun LanBridgeRootScreen(
                                 contentDescription = "Scan QR Code",
                                 tint = Color.White
                             )
+                        }
+                    }
+                }
+            }
+
+            // Editable Device Name Card (Manual Device Naming)
+            item {
+                GlassCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "This Device Name",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextSecondary
+                            )
+                            Text(
+                                text = deviceName,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                deviceNameDraft = deviceName
+                                showRenameDialog = true
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Edit,
+                                contentDescription = null,
+                                tint = ElectricCyan,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(text = "Rename", color = ElectricCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -682,6 +766,41 @@ private fun LanBridgeRootScreen(
             }
 
             item { Spacer(modifier = Modifier.height(24.dp)) }
+        }
+
+        if (showRenameDialog) {
+            AlertDialog(
+                onDismissRequest = { showRenameDialog = false },
+                containerColor = FrostedSlate,
+                title = { Text(text = "Set Device Name", color = TextPrimary) },
+                text = {
+                    OutlinedTextField(
+                        value = deviceNameDraft,
+                        onValueChange = { deviceNameDraft = it.take(36) },
+                        singleLine = true,
+                        label = { Text("Device Name") }
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            onUpdateDeviceName(deviceNameDraft)
+                            showRenameDialog = false
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ElectricCyan,
+                            contentColor = Color(0xFF06131F)
+                        )
+                    ) {
+                        Text("Save", fontWeight = FontWeight.SemiBold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showRenameDialog = false }) {
+                        Text("Cancel", color = TextSecondary)
+                    }
+                }
+            )
         }
     }
 }

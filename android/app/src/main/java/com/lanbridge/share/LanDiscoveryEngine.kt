@@ -58,7 +58,28 @@ class LanDiscoveryEngine(context: Context) {
     private val _localIpAddress = MutableStateFlow<String?>(findLocalIpv4Address())
     val localIpAddress: StateFlow<String?> = _localIpAddress.asStateFlow()
 
-    val friendlyDeviceName: String = buildFriendlyDeviceName()
+    private val prefs = appContext.getSharedPreferences("lanbridge_prefs", Context.MODE_PRIVATE)
+
+    private val _deviceName = MutableStateFlow(loadDeviceName())
+    val deviceName: StateFlow<String> = _deviceName.asStateFlow()
+
+    val friendlyDeviceName: String
+        get() = _deviceName.value
+
+    fun updateDeviceName(customName: String) {
+        val cleaned = customName.trim().take(36)
+        val resolved = cleaned.ifBlank { buildFriendlyDeviceName() }
+        prefs.edit().putString("custom_device_name", resolved).apply()
+        _deviceName.value = resolved
+        if (activePort > 0) {
+            registerService(activePort)
+        }
+    }
+
+    private fun loadDeviceName(): String {
+        val saved = prefs.getString("custom_device_name", null)?.trim()
+        return if (!saved.isNullOrBlank()) saved else buildFriendlyDeviceName()
+    }
 
     init {
         // Process NsdManager service resolution requests sequentially to prevent FAILURE_ALREADY_ACTIVE

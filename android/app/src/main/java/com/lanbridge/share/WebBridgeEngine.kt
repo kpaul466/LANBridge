@@ -42,7 +42,7 @@ data class WebPeerDevice(
  */
 class WebBridgeEngine(
     context: Context,
-    private val localDeviceName: String,
+    initialDeviceName: String,
     private val transferManager: SocketTransferManager,
     private val onUpdatePushReceived: (versionCode: Int, versionName: String, apkUrl: String) -> Unit
 ) {
@@ -55,6 +55,9 @@ class WebBridgeEngine(
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var localDeviceName: String = initialDeviceName
 
     private var webView: WebView? = null
     private var activeRoomId: String? = null
@@ -115,10 +118,17 @@ class WebBridgeEngine(
         }
     }
 
+    fun updateDeviceName(newName: String) {
+        if (newName.isBlank()) return
+        localDeviceName = newName.trim()
+        evalJs("window.__lanbridgeSetName && window.__lanbridgeSetName(${JSONObject.quote(localDeviceName)});")
+    }
+
     fun disconnect() {
         activeRoomId = null
         _webPeers.value = emptyList()
         _connectionState.value = "Idle"
+        LanBridgeSessionService.stopSession(appContext)
         mainHandler.post {
             webView?.evaluateJavascript("window.__lanbridgeLeave && window.__lanbridgeLeave();", null)
         }
@@ -329,6 +339,7 @@ class WebBridgeEngine(
           const APP_ID = '$TRYSTERO_APP_ID';
           let activeRoom = null;
           let actions = null;
+          let keepAliveTimer = null;
           let localMeta = { name: 'Android Device', platform: 'Android App', versionCode: 2, versionName: '1.1.0' };
           const peers = new Map();
           let sendChain = Promise.resolve();
@@ -357,7 +368,18 @@ class WebBridgeEngine(
             return out;
           }
 
+          window.__lanbridgeSetName = function(newName) {
+            localMeta.name = newName || localMeta.name;
+            if (actions && actions.helloAction) {
+              actions.helloAction.send(localMeta).catch(() => {});
+            }
+          };
+
           window.__lanbridgeLeave = function() {
+            if (keepAliveTimer) {
+              clearInterval(keepAliveTimer);
+              keepAliveTimer = null;
+            }
             if (activeRoom) {
               try { activeRoom.leave(); } catch (e) {}
               activeRoom = null;
@@ -417,6 +439,13 @@ class WebBridgeEngine(
               });
               emitPeers();
             });
+
+            // 15-second WebRTC keep-alive heartbeat so session stays connected 1+ hour
+            keepAliveTimer = setInterval(() => {
+              if (actions && actions.helloAction && peers.size > 0) {
+                actions.helloAction.send(localMeta).catch(() => {});
+              }
+            }, 15000);
 
             fileMetaAction.onMessage((meta, { peerId }) => {
               if (!meta || !meta.id) return;

@@ -23,6 +23,9 @@ import socketTransferManagerKt from '../../android/app/src/main/java/com/lanbrid
 import webBridgeEngineKt from '../../android/app/src/main/java/com/lanbridge/share/WebBridgeEngine.kt?raw';
 import appUpdateManagerKt from '../../android/app/src/main/java/com/lanbridge/share/AppUpdateManager.kt?raw';
 import qrScannerScreenKt from '../../android/app/src/main/java/com/lanbridge/share/QrScannerScreen.kt?raw';
+import transferHistoryDbHelperKt from '../../android/app/src/main/java/com/lanbridge/share/TransferHistoryDbHelper.kt?raw';
+import transferNotificationHelperKt from '../../android/app/src/main/java/com/lanbridge/share/TransferNotificationHelper.kt?raw';
+import lanBridgeSessionServiceKt from '../../android/app/src/main/java/com/lanbridge/share/LanBridgeSessionService.kt?raw';
 import themeKt from '../../android/app/src/main/java/com/lanbridge/share/ui/theme/Theme.kt?raw';
 import readmeMd from '../../README.md?raw';
 
@@ -60,7 +63,7 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'docs/index.html',
     category: 'GitHub Pages Web',
     language: 'html',
-    summary: 'WhatsApp Web style split-pane GitHub Pages portal with QR sidebar, Connected Devices list, and file bubble stream.',
+    summary: 'WhatsApp Web split portal with big 280px hero + 210px sidebar QR, editable device name, PC folder picker, and Any File picker.',
     content: docsIndexHtml,
   },
   {
@@ -74,7 +77,7 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'docs/app.js',
     category: 'GitHub Pages Web',
     language: 'javascript',
-    summary: 'QR renderer, dual WebRTC + BroadcastChannel discovery, saved file history, and post-scan Android update push.',
+    summary: 'Big QR renderer, IndexedDB local DB (with sending device name), PC output folder/Auto Downloads, 1h persistent session, and update push.',
     content: docsAppJs,
   },
   {
@@ -123,7 +126,7 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'android/app/src/main/AndroidManifest.xml',
     category: 'Android Kotlin & Compose',
     language: 'xml',
-    summary: 'Permissions, FileProvider for APK updates, lanbridge://pair deep link, and Android Share Sheet filters.',
+    summary: 'Permissions, Foreground Service (dataSync), WakeLock, FileProvider, lanbridge://pair deep link, and Share Sheet filters.',
     content: androidManifest,
   },
   {
@@ -137,14 +140,35 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'android/app/src/main/java/com/lanbridge/share/MainActivity.kt',
     category: 'Android Kotlin & Compose',
     language: 'kotlin',
-    summary: 'Deep link & Share Sheet handler, WebRTC bridge, auto-update banner, custom receive folder, file selectors, and history.',
+    summary: 'Editable device name, 1-hour session restore, Share Sheet, WebRTC bridge, auto-update banner, custom receive folder, and SQLite history UI.',
     content: mainActivityKt,
+  },
+  {
+    path: 'android/app/src/main/java/com/lanbridge/share/TransferHistoryDbHelper.kt',
+    category: 'Android Kotlin & Compose',
+    language: 'kotlin',
+    summary: 'Local SQLite database (lanbridge_history.db) storing received and sent transfer history with sending device name and saved folder.',
+    content: transferHistoryDbHelperKt,
+  },
+  {
+    path: 'android/app/src/main/java/com/lanbridge/share/TransferNotificationHelper.kt',
+    category: 'Android Kotlin & Compose',
+    language: 'kotlin',
+    summary: 'Android notification channels and completion alerts posted immediately after finishing receiving or sending any file.',
+    content: transferNotificationHelperKt,
+  },
+  {
+    path: 'android/app/src/main/java/com/lanbridge/share/LanBridgeSessionService.kt',
+    category: 'Android Kotlin & Compose',
+    language: 'kotlin',
+    summary: 'Foreground keep-alive service holding WakeLock + WifiLock so QR-paired devices stay connected for at least 1 hour.',
+    content: lanBridgeSessionServiceKt,
   },
   {
     path: 'android/app/src/main/java/com/lanbridge/share/WebBridgeEngine.kt',
     category: 'Android Kotlin & Compose',
     language: 'kotlin',
-    summary: 'Embedded Trystero WebRTC bridge connecting the Android app directly into the desktop browser room after scanning QR.',
+    summary: 'Embedded Trystero WebRTC bridge with live device rename broadcast, 15s keep-alive heartbeat, and post-scan update push.',
     content: webBridgeEngineKt,
   },
   {
@@ -158,14 +182,14 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'android/app/src/main/java/com/lanbridge/share/LanDiscoveryEngine.kt',
     category: 'Android Kotlin & Compose',
     language: 'kotlin',
-    summary: 'MulticastLock + NsdManager mDNS broadcasting and peer resolution for _lanbridge._tcp.',
+    summary: 'MulticastLock + NsdManager mDNS broadcasting with persisted custom device name for _lanbridge._tcp.',
     content: lanDiscoveryEngineKt,
   },
   {
     path: 'android/app/src/main/java/com/lanbridge/share/SocketTransferManager.kt',
     category: 'Android Kotlin & Compose',
     language: 'kotlin',
-    summary: 'Embedded ServerSocket, 64 KB binary framing, manual SAF receive folder, WebRTC receive hooks, and saved history.',
+    summary: 'Embedded ServerSocket, 64 KB binary framing, manual SAF receive folder, SQLite DB history, and completion notifications.',
     content: socketTransferManagerKt,
   },
   {

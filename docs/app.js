@@ -1,9 +1,12 @@
 /**
  * LANBridge Static GitHub Pages Portal — WhatsApp Web Layout
- * - Left sidebar: QR code + Connected Devices list (always visible)
- * - Right pane: WhatsApp Web file stream (received left, sent right) + multi-file composer
- * - Dual-transport: Trystero WebRTC (Nostr relays + STUN) + BroadcastChannel local tab bridge
- * - Post-scan App Version Check & automatic WebRTC update push for Android clients
+ * 1. Big QR on screen (280x280 hero when idle + 210x210 left sidebar always accessible)
+ * 2. Manual editable device name persisted locally & broadcast live to peers
+ * 3. IndexedDB local database (LANBridgeLocalDB) saving file history with sending device name
+ * 4. Unrestricted Any File picker + Media picker + drag-and-drop
+ * 5. PC output folder selector (File System Access API persisted in IndexedDB) or automatic Downloads
+ * 6. 1-hour persistent QR session + 15s WebRTC keep-alive heartbeat + WakeLock/visibility reconnect
+ * 7. Post-scan Android version check & automatic WebRTC APK update push
  */
 
 (function () {
@@ -13,21 +16,34 @@
   var FALLBACK_GITHUB_REPO = 'lanbridge-share';
   var ANDROID_PACKAGE_ID = 'com.lanbridge.share';
   var TRYSTERO_APP_ID = 'lanbridge-share-webrtc-v1';
-  var HISTORY_STORAGE_KEY = 'lanbridge_file_history_v1';
+  var LEGACY_HISTORY_KEY = 'lanbridge_file_history_v1';
+  var DEVICE_NAME_KEY = 'lanbridge_device_name_v1';
+  var SESSION_STORAGE_KEY = 'lanbridge_active_session_v1';
+  var ONE_HOUR_MS = 60 * 60 * 1000;
   var CHUNK_SIZE = 64 * 1024;
   var DEFAULT_LATEST_VERSION = { versionCode: 2, versionName: '1.1.0' };
+  var DB_NAME = 'LANBridgeLocalDB';
+  var DB_VERSION = 1;
 
   var el = {
     appShell: document.getElementById('appShell'),
     statusText: document.getElementById('statusText'),
     toggleQrBtn: document.getElementById('toggleQrBtn'),
     qrPanel: document.getElementById('qrPanel'),
-    qrCanvas: document.getElementById('qrCanvas'),
+    qrCanvasSidebar: document.getElementById('qrCanvasSidebar'),
+    qrCanvasHero: document.getElementById('qrCanvasHero'),
+    bigQrHero: document.getElementById('bigQrHero'),
     roomCode: document.getElementById('roomCode'),
+    heroRoomCode: document.getElementById('heroRoomCode'),
+    sessionTimerBadge: document.getElementById('sessionTimerBadge'),
     copyLinkBtn: document.getElementById('copyLinkBtn'),
+    heroCopyBtn: document.getElementById('heroCopyBtn'),
     regenerateBtn: document.getElementById('regenerateBtn'),
+    heroNewQrBtn: document.getElementById('heroNewQrBtn'),
     apkLink: document.getElementById('apkLink'),
     apkVersionLabel: document.getElementById('apkVersionLabel'),
+    deviceNameForm: document.getElementById('deviceNameForm'),
+    deviceNameInput: document.getElementById('deviceNameInput'),
     androidHandoff: document.getElementById('androidHandoff'),
     androidIntentBtn: document.getElementById('androidIntentBtn'),
     androidDirectApkBtn: document.getElementById('androidDirectApkBtn'),
@@ -43,10 +59,14 @@
     activeAvatar: document.getElementById('activeAvatar'),
     activeChatTitle: document.getElementById('activeChatTitle'),
     activeChatSub: document.getElementById('activeChatSub'),
+    chooseFolderBtn: document.getElementById('chooseFolderBtn'),
+    outputFolderLabel: document.getElementById('outputFolderLabel'),
+    resetFolderBtn: document.getElementById('resetFolderBtn'),
     pushUpdateBtn: document.getElementById('pushUpdateBtn'),
     speedLabel: document.getElementById('speedLabel'),
     downloadAllBtn: document.getElementById('downloadAllBtn'),
     clearHistoryBtn: document.getElementById('clearHistoryBtn'),
+    dbCountLabel: document.getElementById('dbCountLabel'),
     chatStream: document.getElementById('chatStream'),
     emptyStreamState: document.getElementById('emptyStreamState'),
     historyList: document.getElementById('historyList'),
@@ -68,12 +88,15 @@
 
   var state = {
     roomId: '',
-    deviceName: detectDeviceName(),
+    sessionExpiresAt: 0,
+    deviceName: loadDeviceName(),
     latestRelease: {
       versionCode: DEFAULT_LATEST_VERSION.versionCode,
       versionName: DEFAULT_LATEST_VERSION.versionName,
       apkUrl: getApkDownloadUrl(),
     },
+    db: null,
+    outputDirHandle: null,
     room: null,
     actions: null,
     bc: null,
@@ -81,23 +104,351 @@
     selectedTargetId: null, // null = All Connected Devices
     searchQuery: '',
     queue: [],
-    history: loadSavedHistory(),
+    history: [],
     historyTab: 'all',
     incomingBuffers: new Map(),
     toastTimer: null,
-    helloTimer: null,
+    keepAliveTimer: null,
+    sessionClockTimer: null,
+    wakeLock: null,
   };
 
-  function detectDeviceName() {
+  /* ===================== DEVICE NAME ===================== */
+  function detectDefaultDeviceName() {
     var ua = navigator.userAgent;
     if (/Android/i.test(ua)) return 'Android Browser';
     if (/iPhone|iPad/i.test(ua)) return 'iOS Browser';
-    if (/Mac/i.test(ua)) return 'Mac Browser';
-    if (/Win/i.test(ua)) return 'Windows Browser';
-    if (/Linux/i.test(ua)) return 'Linux Browser';
-    return 'Web Device';
+    if (/Mac/i.test(ua)) return 'Mac PC';
+    if (/Win/i.test(ua)) return 'Windows PC';
+    if (/Linux/i.test(ua)) return 'Linux PC';
+    return 'Desktop Browser';
   }
 
+  function loadDeviceName() {
+    try {
+      var saved = localStorage.getItem(DEVICE_NAME_KEY);
+      if (saved && saved.trim()) return saved.trim().slice(0, 32);
+    } catch (e) {}
+    return detectDefaultDeviceName();
+  }
+
+  function saveDeviceName(raw) {
+    var cleaned = String(raw || '').trim().slice(0, 32) || detectDefaultDeviceName();
+    state.deviceName = cleaned;
+    el.deviceNameInput.value = cleaned;
+    try {
+      localStorage.setItem(DEVICE_NAME_KEY, cleaned);
+    } catch (e) {}
+    broadcastPresence();
+    showToast('Device name set to "' + cleaned + '"');
+  }
+
+  /* ===================== 1-HOUR PERSISTENT SESSION ===================== */
+  function loadValidSavedSession() {
+    try {
+      var raw = localStorage.getItem(SESSION_STORAGE_KEY);
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      if (parsed && parsed.roomId && Number(parsed.expiresAt) > Date.now()) {
+        return parsed;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function persistOneHourSession(roomId, extendFromNow) {
+    var now = Date.now();
+    var existing = loadValidSavedSession();
+    var expiresAt =
+      !extendFromNow && existing && existing.roomId === roomId
+        ? Math.max(existing.expiresAt, now + ONE_HOUR_MS)
+        : now + ONE_HOUR_MS;
+    state.sessionExpiresAt = expiresAt;
+    try {
+      localStorage.setItem(
+        SESSION_STORAGE_KEY,
+        JSON.stringify({
+          roomId: roomId,
+          startedAt: existing && existing.roomId === roomId ? existing.startedAt : now,
+          expiresAt: expiresAt,
+        })
+      );
+    } catch (e) {}
+    updateSessionTimerUi();
+  }
+
+  function updateSessionTimerUi() {
+    if (state.peers.size === 0 || state.sessionExpiresAt <= Date.now()) {
+      el.sessionTimerBadge.hidden = true;
+      return;
+    }
+    var remainingMs = Math.max(0, state.sessionExpiresAt - Date.now());
+    var mins = Math.max(1, Math.ceil(remainingMs / 60000));
+    el.sessionTimerBadge.textContent = '1h hold · ' + mins + 'm';
+    el.sessionTimerBadge.hidden = false;
+  }
+
+  function requestScreenWakeLock() {
+    if (!('wakeLock' in navigator) || !navigator.wakeLock || state.peers.size === 0) return;
+    navigator.wakeLock
+      .request('screen')
+      .then(function (sentinel) {
+        state.wakeLock = sentinel;
+      })
+      .catch(function () {});
+  }
+
+  function releaseScreenWakeLock() {
+    if (state.wakeLock) {
+      try {
+        state.wakeLock.release();
+      } catch (e) {}
+      state.wakeLock = null;
+    }
+  }
+
+  /* ===================== INDEXEDDB LOCAL DATABASE ===================== */
+  function openLocalDb() {
+    return new Promise(function (resolve) {
+      if (typeof indexedDB === 'undefined') {
+        resolve(null);
+        return;
+      }
+      var req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = function (ev) {
+        var db = ev.target.result;
+        if (!db.objectStoreNames.contains('transfers')) {
+          var store = db.createObjectStore('transfers', { keyPath: 'id' });
+          store.createIndex('timestamp', 'timestamp', { unique: false });
+        }
+        if (!db.objectStoreNames.contains('settings')) {
+          db.createObjectStore('settings', { keyPath: 'key' });
+        }
+      };
+      req.onsuccess = function (ev) {
+        state.db = ev.target.result;
+        resolve(state.db);
+      };
+      req.onerror = function () {
+        resolve(null);
+      };
+    });
+  }
+
+  function dbPutTransfer(record) {
+    if (!state.db) return Promise.resolve();
+    return new Promise(function (resolve) {
+      try {
+        var tx = state.db.transaction('transfers', 'readwrite');
+        tx.objectStore('transfers').put({
+          id: record.id,
+          name: record.name,
+          size: record.size,
+          direction: record.direction,
+          peerId: record.peerId || null,
+          peerName: record.peerName || 'Connected Device',
+          savedTo: record.savedTo || 'Auto Downloads',
+          speedMbps: Number(record.speedMbps) || 0,
+          progress: 100,
+          status: 'completed',
+          timestamp: record.timestamp || Date.now(),
+        });
+        tx.oncomplete = function () {
+          resolve();
+        };
+        tx.onerror = function () {
+          resolve();
+        };
+      } catch (e) {
+        resolve();
+      }
+    });
+  }
+
+  function dbGetAllTransfers() {
+    if (!state.db) return Promise.resolve([]);
+    return new Promise(function (resolve) {
+      try {
+        var tx = state.db.transaction('transfers', 'readonly');
+        var req = tx.objectStore('transfers').getAll();
+        req.onsuccess = function () {
+          var rows = Array.isArray(req.result) ? req.result : [];
+          rows.sort(function (a, b) {
+            return (b.timestamp || 0) - (a.timestamp || 0);
+          });
+          resolve(rows);
+        };
+        req.onerror = function () {
+          resolve([]);
+        };
+      } catch (e) {
+        resolve([]);
+      }
+    });
+  }
+
+  function dbClearTransfers() {
+    if (!state.db) return Promise.resolve();
+    return new Promise(function (resolve) {
+      try {
+        var tx = state.db.transaction('transfers', 'readwrite');
+        tx.objectStore('transfers').clear();
+        tx.oncomplete = function () {
+          resolve();
+        };
+        tx.onerror = function () {
+          resolve();
+        };
+      } catch (e) {
+        resolve();
+      }
+    });
+  }
+
+  function dbSaveSetting(key, value) {
+    if (!state.db) return Promise.resolve();
+    return new Promise(function (resolve) {
+      try {
+        var tx = state.db.transaction('settings', 'readwrite');
+        if (value === null || value === undefined) {
+          tx.objectStore('settings').delete(key);
+        } else {
+          tx.objectStore('settings').put({ key: key, value: value });
+        }
+        tx.oncomplete = function () {
+          resolve();
+        };
+        tx.onerror = function () {
+          resolve();
+        };
+      } catch (e) {
+        resolve();
+      }
+    });
+  }
+
+  function dbLoadSetting(key) {
+    if (!state.db) return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      try {
+        var tx = state.db.transaction('settings', 'readonly');
+        var req = tx.objectStore('settings').get(key);
+        req.onsuccess = function () {
+          resolve(req.result ? req.result.value : null);
+        };
+        req.onerror = function () {
+          resolve(null);
+        };
+      } catch (e) {
+        resolve(null);
+      }
+    });
+  }
+
+  function migrateLegacyLocalStorageHistory() {
+    try {
+      var raw = localStorage.getItem(LEGACY_HISTORY_KEY);
+      if (!raw) return Promise.resolve();
+      var items = JSON.parse(raw);
+      if (!Array.isArray(items) || items.length === 0) return Promise.resolve();
+      return Promise.all(
+        items.map(function (item) {
+          return dbPutTransfer(item);
+        })
+      ).then(function () {
+        localStorage.removeItem(LEGACY_HISTORY_KEY);
+      });
+    } catch (e) {
+      return Promise.resolve();
+    }
+  }
+
+  /* ===================== PC OUTPUT FOLDER / AUTO DOWNLOADS ===================== */
+  function updateOutputFolderUi() {
+    if (state.outputDirHandle) {
+      el.outputFolderLabel.textContent = 'Folder: ' + state.outputDirHandle.name;
+      el.resetFolderBtn.hidden = false;
+    } else {
+      el.outputFolderLabel.textContent = 'Auto Downloads';
+      el.resetFolderBtn.hidden = true;
+    }
+  }
+
+  async function chooseOutputFolder() {
+    if (typeof window.showDirectoryPicker !== 'function') {
+      showToast('Auto-saving directly to your PC Downloads folder (folder picker requires Chrome/Edge)');
+      return;
+    }
+    try {
+      var handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+      state.outputDirHandle = handle;
+      await dbSaveSetting('outputDirHandle', handle);
+      updateOutputFolderUi();
+      showToast('Received files will auto-save into "' + handle.name + '"');
+    } catch (err) {
+      if (err && err.name !== 'AbortError') {
+        showToast('Using automatic Downloads folder');
+      }
+    }
+  }
+
+  async function resetToAutoDownloads() {
+    state.outputDirHandle = null;
+    await dbSaveSetting('outputDirHandle', null);
+    updateOutputFolderUi();
+    showToast('Switched to automatic PC Downloads folder');
+  }
+
+  function triggerAutoBrowserDownload(blobUrl, fileName) {
+    var a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = fileName;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () {
+      a.remove();
+    }, 100);
+  }
+
+  async function saveBlobToPcDestination(blob, blobUrl, fileName) {
+    if (state.outputDirHandle) {
+      try {
+        var perm = await state.outputDirHandle.queryPermission({ mode: 'readwrite' });
+        if (perm !== 'granted') {
+          perm = await state.outputDirHandle.requestPermission({ mode: 'readwrite' });
+        }
+        if (perm === 'granted') {
+          var safeName = String(fileName || 'file').replace(/[\\/:*?"<>|]/g, '_');
+          var finalName = safeName;
+          var dot = safeName.lastIndexOf('.');
+          var base = dot > 0 ? safeName.slice(0, dot) : safeName;
+          var ext = dot > 0 ? safeName.slice(dot) : '';
+          for (var attempt = 1; attempt <= 50; attempt++) {
+            try {
+              await state.outputDirHandle.getFileHandle(finalName, { create: false });
+              finalName = base + ' (' + attempt + ')' + ext;
+            } catch (notFound) {
+              break;
+            }
+          }
+          var fileHandle = await state.outputDirHandle.getFileHandle(finalName, { create: true });
+          var writable = await fileHandle.createWritable();
+          await writable.write(blob);
+          await writable.close();
+          return 'Folder: ' + state.outputDirHandle.name;
+        }
+      } catch (err) {
+        console.warn('Direct folder write fell back to Downloads:', err);
+      }
+    }
+
+    // Automatic download straight into PC default Downloads folder
+    triggerAutoBrowserDownload(blobUrl, fileName);
+    return 'Auto Downloads';
+  }
+
+  /* ===================== GITHUB REPO & QR HELPERS ===================== */
   function detectGitHubRepo() {
     var ghParam = new URLSearchParams(window.location.search).get('gh');
     if (ghParam && ghParam.indexOf('/') !== -1) {
@@ -157,7 +508,7 @@
         el.apkLink.href = apkUrl;
         el.apkVersionLabel.textContent = 'v' + vName;
         if (state.roomId) {
-          drawQrOnCanvas(buildQrScanUrl(state.roomId));
+          drawAllQrCanvases(buildQrScanUrl(state.roomId));
           el.androidIntentBtn.href = buildAndroidIntentUri(state.roomId);
           el.androidDirectApkBtn.href = apkUrl;
         }
@@ -242,53 +593,17 @@
     return String(name || 'DV').slice(0, 2).toUpperCase();
   }
 
-  function loadSavedHistory() {
-    try {
-      var raw = localStorage.getItem(HISTORY_STORAGE_KEY);
-      if (!raw) return [];
-      var parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch (e) {
-      return [];
-    }
-  }
-
-  function saveHistoryToStorage() {
-    try {
-      var serializable = state.history
-        .filter(function (item) {
-          return item.status === 'completed';
-        })
-        .slice(0, 120)
-        .map(function (item) {
-          return {
-            id: item.id,
-            name: item.name,
-            size: item.size,
-            direction: item.direction,
-            peerId: item.peerId || null,
-            peerName: item.peerName,
-            speedMbps: item.speedMbps,
-            progress: 100,
-            status: 'completed',
-            timestamp: item.timestamp,
-          };
-        });
-      localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(serializable));
-    } catch (e) {}
-  }
-
   function showToast(msg) {
     el.toast.textContent = msg;
     el.toast.hidden = false;
     clearTimeout(state.toastTimer);
     state.toastTimer = setTimeout(function () {
       el.toast.hidden = true;
-    }, 2600);
+    }, 2800);
   }
 
-  function drawQrOnCanvas(payload) {
-    var canvas = el.qrCanvas;
+  function drawQrOnSingleCanvas(canvas, payload) {
+    if (!canvas) return;
     var ctx = canvas.getContext('2d');
     if (!ctx) return;
 
@@ -298,7 +613,7 @@
       qr.make();
       var count = qr.getModuleCount();
       var size = canvas.width;
-      var quiet = 8;
+      var quiet = 10;
       var cell = (size - quiet * 2) / count;
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, 0, size, size);
@@ -322,12 +637,17 @@
       .then(function (mod) {
         var QRCode = mod.default || mod;
         return QRCode.toCanvas(canvas, payload, {
-          width: 196,
+          width: canvas.width,
           margin: 1,
           color: { dark: '#090D16', light: '#FFFFFF' },
         });
       })
       .catch(function () {});
+  }
+
+  function drawAllQrCanvases(payload) {
+    drawQrOnSingleCanvas(el.qrCanvasSidebar, payload);
+    drawQrOnSingleCanvas(el.qrCanvasHero, payload);
   }
 
   function handleAndroidHandoff(roomId) {
@@ -348,6 +668,7 @@
     }
   }
 
+  /* ===================== UPDATE PUSH ===================== */
   function isPeerOutdated(peer) {
     if (!peer || !peer.versionCode) return false;
     return Number(peer.versionCode) < Number(state.latestRelease.versionCode);
@@ -378,6 +699,7 @@
     });
   }
 
+  /* ===================== UI RENDERING ===================== */
   function renderSidebarAndHeader() {
     var count = state.peers.size;
     if (state.selectedTargetId && !state.peers.has(state.selectedTargetId)) {
@@ -391,11 +713,17 @@
       el.statusText.textContent = count + (count === 1 ? ' device connected' : ' devices connected');
       el.statusText.className = 'wa-status wa-status--connected';
       el.emptyDevicesHint.hidden = true;
+      el.bigQrHero.hidden = true;
+      requestScreenWakeLock();
     } else {
       el.statusText.textContent = 'Room ' + state.roomId + ' · Waiting';
       el.statusText.className = 'wa-status';
       el.emptyDevicesHint.hidden = false;
+      el.bigQrHero.hidden = false;
+      releaseScreenWakeLock();
     }
+
+    updateSessionTimerUi();
 
     el.targetAllBtn.className =
       state.selectedTargetId === null ? 'wa-chat-row wa-chat-row--active' : 'wa-chat-row';
@@ -404,7 +732,11 @@
     el.devicesList.innerHTML = '';
 
     state.peers.forEach(function (peer) {
-      if (query && peer.name.toLowerCase().indexOf(query) === -1 && peer.platform.toLowerCase().indexOf(query) === -1) {
+      if (
+        query &&
+        peer.name.toLowerCase().indexOf(query) === -1 &&
+        peer.platform.toLowerCase().indexOf(query) === -1
+      ) {
         return;
       }
       var li = document.createElement('li');
@@ -441,11 +773,18 @@
       if (isPeerOutdated(peer)) {
         subEl.className = 'wa-chat-row__update';
         subEl.textContent =
-          'v' + (peer.versionName || '1.0') + ' -> Update v' + state.latestRelease.versionName + (peer.updatePushed ? ' pushed' : ' ready');
+          'v' +
+          (peer.versionName || '1.0') +
+          ' -> Update v' +
+          state.latestRelease.versionName +
+          (peer.updatePushed ? ' pushed' : ' ready');
       } else {
         subEl.className = 'wa-chat-row__sub';
         subEl.textContent =
-          peer.platform + (peer.versionName ? ' · v' + peer.versionName : '') + ' · ' + (peer.transport === 'local' ? 'Local Tab' : 'WebRTC');
+          peer.platform +
+          (peer.versionName ? ' · v' + peer.versionName : '') +
+          ' · ' +
+          (peer.transport === 'local' ? 'Local Tab' : 'WebRTC');
       }
 
       body.appendChild(top);
@@ -456,7 +795,7 @@
       el.devicesList.appendChild(li);
     });
 
-    // Update right chat header
+    // Right chat header
     if (state.selectedTargetId) {
       var peer = state.peers.get(state.selectedTargetId);
       el.activeAvatar.className = 'wa-avatar wa-avatar--device wa-avatar--online';
@@ -464,26 +803,27 @@
       el.activeChatTitle.textContent = peer.name;
       el.activeChatSub.textContent =
         peer.platform +
-        (peer.versionName ? ' · Installed v' + peer.versionName : '') +
-        ' · Connected directly';
+        (peer.versionName ? ' · v' + peer.versionName : '') +
+        ' · Connected (1h persistent hold)';
       el.pushUpdateBtn.hidden = !isPeerOutdated(peer);
-      el.composerPrompt.textContent = 'Drop files or click to select multiple files for ' + peer.name + '...';
+      el.composerPrompt.textContent = 'Drop any file or click to send to ' + peer.name + '...';
     } else {
       el.activeAvatar.className = 'wa-avatar wa-avatar--all';
       el.activeAvatar.textContent = 'ALL';
       el.activeChatTitle.textContent = 'All Connected Devices';
       el.activeChatSub.textContent =
         count > 0
-          ? count + (count === 1 ? ' device online' : ' devices online') + ' · Bidirectional multi-file transfer'
-          : 'Scan the QR code on the left to pair your Android phone or another browser';
+          ? count + (count === 1 ? ' device online' : ' devices online') + ' · 1h keep-alive active'
+          : 'Scan the big QR code below with your Android phone or open link on another PC';
       el.pushUpdateBtn.hidden = true;
       el.composerPrompt.textContent =
         count > 0
-          ? 'Drop files anywhere or click to select multiple files for all devices...'
-          : 'Select files now — they will be ready to send as soon as a device connects...';
+          ? 'Drop any file here or click to pick any file type for all devices...'
+          : 'Pick any files now — ready to send immediately once a device connects...';
     }
 
     renderQueueList();
+    renderHistoryList();
   }
 
   function renderQueueList() {
@@ -540,16 +880,23 @@
       return true;
     });
 
+    var completedCount = state.history.filter(function (i) {
+      return i.status === 'completed';
+    }).length;
+    el.dbCountLabel.textContent =
+      'Local DB · ' + completedCount + (completedCount === 1 ? ' record' : ' records');
+
     var downloadableCount = state.history.filter(function (i) {
       return i.direction === 'received' && i.blobUrl;
     }).length;
     el.downloadAllBtn.hidden = downloadableCount < 2;
     el.clearHistoryBtn.hidden = state.history.length === 0;
 
-    el.emptyStreamState.hidden = filtered.length > 0;
+    // Show empty state only when connected (hero hidden) and no files to display
+    el.emptyStreamState.hidden = filtered.length > 0 || state.peers.size === 0;
     el.historyList.innerHTML = '';
 
-    // WhatsApp Web order: oldest at top, newest at bottom
+    // Chronological WhatsApp Web order: oldest at top, newest at bottom
     var chronological = filtered.slice().reverse();
     chronological.forEach(function (item) {
       var li = document.createElement('li');
@@ -564,7 +911,9 @@
       var peerHeader = document.createElement('div');
       peerHeader.className = 'wa-bubble__peer';
       peerHeader.textContent =
-        item.direction === 'received' ? item.peerName : 'Sent to ' + item.peerName;
+        item.direction === 'received'
+          ? 'From: ' + (item.peerName || 'Connected Device')
+          : 'Sent to: ' + (item.peerName || 'Connected Device');
       bubble.appendChild(peerHeader);
 
       var main = document.createElement('div');
@@ -584,6 +933,13 @@
           : ' · ' + item.progress + '%');
       info.appendChild(name);
       info.appendChild(meta);
+
+      if (item.direction === 'received' && item.savedTo && item.status === 'completed') {
+        var saved = document.createElement('div');
+        saved.className = 'wa-bubble__saved';
+        saved.textContent = 'Saved to ' + item.savedTo;
+        info.appendChild(saved);
+      }
       main.appendChild(info);
 
       if (item.direction === 'received' && item.blobUrl) {
@@ -591,7 +947,7 @@
         dl.className = 'btn btn--cyan btn--sm';
         dl.href = item.blobUrl;
         dl.download = item.name;
-        dl.textContent = 'Save';
+        dl.textContent = 'Save Copy';
         main.appendChild(dl);
       }
 
@@ -613,7 +969,12 @@
       timeSpan.textContent = formatTime(item.timestamp);
       var statusSpan = document.createElement('span');
       statusSpan.className = 'wa-bubble__check';
-      statusSpan.textContent = item.status === 'completed' ? (item.direction === 'sent' ? '✓✓ Sent' : '✓ Saved') : 'Transferring...';
+      statusSpan.textContent =
+        item.status === 'completed'
+          ? item.direction === 'sent'
+            ? '✓✓ Sent'
+            : '✓ Saved in Local DB'
+          : 'Transferring...';
       foot.appendChild(timeSpan);
       foot.appendChild(statusSpan);
       bubble.appendChild(foot);
@@ -622,13 +983,19 @@
       el.historyList.appendChild(li);
     });
 
-    el.chatStream.scrollTop = el.chatStream.scrollHeight;
+    if (filtered.length > 0) {
+      el.chatStream.scrollTop = el.chatStream.scrollHeight;
+    }
   }
 
+  /* ===================== INCOMING FILE PIPELINE ===================== */
   function registerIncomingFileMeta(meta, peerId, peerName) {
     if (!meta || !meta.id) return;
+    persistOneHourSession(state.roomId, true);
+    var senderName = (meta.senderName && String(meta.senderName).trim()) || peerName || 'Connected Device';
     state.incomingBuffers.set(meta.id, {
       chunks: [],
+      name: meta.name || 'file',
       size: Number(meta.size) || 0,
       mime: meta.mime || 'application/octet-stream',
       received: 0,
@@ -640,7 +1007,8 @@
       size: Number(meta.size) || 0,
       direction: 'received',
       peerId: peerId,
-      peerName: peerName,
+      peerName: senderName,
+      savedTo: state.outputDirHandle ? 'Folder: ' + state.outputDirHandle.name : 'Auto Downloads',
       speedMbps: 0,
       progress: 0,
       status: 'receiving',
@@ -669,22 +1037,57 @@
     renderHistoryList();
   }
 
-  function registerIncomingFileDone(id) {
+  async function registerIncomingFileDone(id) {
     var bucket = state.incomingBuffers.get(id);
     if (!bucket) return;
     var blob = new Blob(bucket.chunks, { type: bucket.mime });
     var url = URL.createObjectURL(blob);
     state.incomingBuffers.delete(id);
+
+    var savedTo = await saveBlobToPcDestination(blob, url, bucket.name);
+    var completedItem = null;
     for (var i = 0; i < state.history.length; i++) {
       if (state.history[i].id === id) {
         state.history[i].progress = 100;
         state.history[i].status = 'completed';
         state.history[i].blobUrl = url;
+        state.history[i].savedTo = savedTo;
+        completedItem = state.history[i];
+        break;
       }
     }
-    saveHistoryToStorage();
+    if (completedItem) {
+      await dbPutTransfer(completedItem);
+      showToast('Received "' + completedItem.name + '" from ' + completedItem.peerName + ' (' + savedTo + ')');
+    }
     renderHistoryList();
-    showToast('File received and saved to history');
+  }
+
+  /* ===================== DUAL-TRANSPORT BRIDGE (WEBRTC + BROADCASTCHANNEL) ===================== */
+  function broadcastPresence(targetId) {
+    if (state.actions && state.actions.helloAction) {
+      var opts = targetId ? { target: targetId } : undefined;
+      state.actions.helloAction
+        .send(
+          {
+            name: state.deviceName,
+            platform: navigator.platform || 'Browser',
+          },
+          opts
+        )
+        .catch(function () {});
+    }
+    if (state.bc) {
+      try {
+        state.bc.postMessage({
+          type: 'hello',
+          from: localClientId,
+          target: targetId || null,
+          name: state.deviceName,
+          platform: navigator.platform || 'Browser',
+        });
+      } catch (e) {}
+    }
   }
 
   function connectLocalBroadcastBridge(roomId) {
@@ -716,6 +1119,7 @@
           versionName: null,
           updatePushed: false,
         });
+        persistOneHourSession(roomId, true);
         if (msg.type === 'hello') {
           bc.postMessage({
             type: 'hello-ack',
@@ -746,18 +1150,10 @@
       name: state.deviceName,
       platform: navigator.platform || 'Browser',
     });
-
-    window.addEventListener('beforeunload', function () {
-      if (state.bc) {
-        try {
-          state.bc.postMessage({ type: 'leave', from: localClientId });
-        } catch (e) {}
-      }
-    });
   }
 
   function connectWebRtcLazily(roomId) {
-    clearInterval(state.helloTimer);
+    clearInterval(state.keepAliveTimer);
     if (state.room) {
       try {
         state.room.leave();
@@ -779,6 +1175,7 @@
               iceServers: [
                 { urls: 'stun:stun.l.google.com:19302' },
                 { urls: 'stun:stun1.l.google.com:19302' },
+                { urls: 'stun:stun2.l.google.com:19302' },
               ],
             },
           },
@@ -800,13 +1197,6 @@
           appUpdateAction: appUpdateAction,
         };
 
-        function sendHello(targetId) {
-          var opts = targetId ? { target: targetId } : undefined;
-          helloAction
-            .send({ name: state.deviceName, platform: navigator.platform || 'Browser' }, opts)
-            .catch(function () {});
-        }
-
         room.onPeerJoin(
           function (ctx) {
             state.peers.set(ctx.peerId, {
@@ -818,9 +1208,10 @@
               versionName: null,
               updatePushed: false,
             });
-            sendHello(ctx.peerId);
+            persistOneHourSession(roomId, true);
+            broadcastPresence(ctx.peerId);
             renderSidebarAndHeader();
-            showToast('Device connected');
+            showToast('Device connected (1-hour keep-alive active)');
           },
           { replay: true }
         );
@@ -844,7 +1235,7 @@
           state.peers.set(ctx.peerId, updated);
           renderSidebarAndHeader();
 
-          // Check installed Android app version and push update immediately after scanning!
+          // Check installed Android app version and push update immediately after scanning
           if (isPeerOutdated(updated) && !updated.updatePushed) {
             pushUpdateToPeer(updated, false);
           }
@@ -864,15 +1255,19 @@
           if (payload && payload.id) registerIncomingFileDone(payload.id);
         });
 
-        state.helloTimer = setInterval(function () {
-          if (state.peers.size > 0) sendHello(null);
-        }, 12000);
+        // 15-second keep-alive heartbeat maintains NAT/WebRTC mappings for 1+ hour
+        state.keepAliveTimer = setInterval(function () {
+          if (state.peers.size > 0) {
+            broadcastPresence(null);
+          }
+        }, 15000);
       })
       .catch(function (err) {
         console.warn('WebRTC signaling deferred:', err);
       });
   }
 
+  /* ===================== OUTBOUND MULTI-FILE QUEUE ===================== */
   function enqueueFiles(fileList) {
     var files = Array.from(fileList || []);
     files.forEach(function (file) {
@@ -889,6 +1284,7 @@
 
   async function sendQueuedFiles() {
     if (state.peers.size === 0) return;
+    persistOneHourSession(state.roomId, true);
 
     var selectedPeer = state.selectedTargetId ? state.peers.get(state.selectedTargetId) : null;
     var sendToLocal = selectedPeer
@@ -920,6 +1316,7 @@
         name: item.file.name,
         size: item.file.size,
         mime: item.file.type || 'application/octet-stream',
+        senderName: state.deviceName,
       };
 
       if (sendToWebRtc && state.actions) {
@@ -978,20 +1375,22 @@
       item.status = 'completed';
       item.progress = 100;
 
-      state.history.unshift({
+      var sentRecord = {
         id: item.id,
         name: item.file.name,
         size: item.file.size,
         direction: 'sent',
         peerId: targetPeerId,
         peerName: targetName,
+        savedTo: 'Sent',
         speedMbps: item.speedMbps,
         progress: 100,
         status: 'completed',
         timestamp: Date.now(),
         blobUrl: null,
-      });
-      saveHistoryToStorage();
+      };
+      state.history.unshift(sentRecord);
+      await dbPutTransfer(sentRecord);
       renderQueueList();
       renderHistoryList();
     }
@@ -1000,43 +1399,77 @@
       return row.status !== 'completed';
     });
     renderQueueList();
-    showToast('Files sent');
+    showToast('Files sent to ' + targetName);
   }
 
-  function setRoom(roomId) {
+  /* ===================== ROOM LIFECYCLE ===================== */
+  function setRoom(roomId, resetSessionClock) {
     state.roomId = roomId;
     el.roomCode.textContent = roomId;
-    var cleanUrl = new URL(window.location.href);
-    cleanUrl.searchParams.set('room', roomId);
-    window.history.replaceState({}, '', cleanUrl.toString());
+    el.heroRoomCode.textContent = roomId;
+    persistOneHourSession(roomId, Boolean(resetSessionClock));
 
-    drawQrOnCanvas(buildQrScanUrl(roomId));
+    try {
+      var cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.set('room', roomId);
+      window.history.replaceState({}, '', cleanUrl.toString());
+    } catch (e) {}
+
+    drawAllQrCanvases(buildQrScanUrl(roomId));
     handleAndroidHandoff(roomId);
     connectWebRtcLazily(roomId);
   }
 
-  function init() {
+  function copyPairingLink() {
+    var link = buildCleanPairingUrl(state.roomId);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(link).then(function () {
+        showToast('Pairing link copied');
+      });
+    }
+  }
+
+  async function init() {
+    el.deviceNameInput.value = state.deviceName;
     el.apkLink.href = getApkDownloadUrl();
     el.apkVersionLabel.textContent = 'v' + state.latestRelease.versionName;
+
+    // Open IndexedDB, migrate legacy history if any, load persisted history + PC output folder handle
+    await openLocalDb();
+    await migrateLegacyLocalStorageHistory();
+    state.history = await dbGetAllTransfers();
+    var savedFolderHandle = await dbLoadSetting('outputDirHandle');
+    if (savedFolderHandle) {
+      state.outputDirHandle = savedFolderHandle;
+    }
+    updateOutputFolderUi();
     fetchLatestReleaseInfo();
+
+    el.deviceNameForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      saveDeviceName(el.deviceNameInput.value);
+    });
 
     el.toggleQrBtn.addEventListener('click', function () {
       el.qrPanel.hidden = !el.qrPanel.hidden;
+      el.toggleQrBtn.classList.toggle('icon-btn--active', !el.qrPanel.hidden);
     });
 
     el.regenerateBtn.addEventListener('click', function () {
-      setRoom(generateRoomCode(8));
+      setRoom(generateRoomCode(8), true);
       showToast('New QR room generated');
     });
 
-    el.copyLinkBtn.addEventListener('click', function () {
-      var link = buildCleanPairingUrl(state.roomId);
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(link).then(function () {
-          showToast('Pairing link copied');
-        });
-      }
+    el.heroNewQrBtn.addEventListener('click', function () {
+      setRoom(generateRoomCode(8), true);
+      showToast('New QR room generated');
     });
+
+    el.copyLinkBtn.addEventListener('click', copyPairingLink);
+    el.heroCopyBtn.addEventListener('click', copyPairingLink);
+
+    el.chooseFolderBtn.addEventListener('click', chooseOutputFolder);
+    el.resetFolderBtn.addEventListener('click', resetToAutoDownloads);
 
     el.deviceSearchInput.addEventListener('input', function () {
       state.searchQuery = el.deviceSearchInput.value || '';
@@ -1047,7 +1480,6 @@
       state.selectedTargetId = null;
       el.appShell.classList.add('wa-shell--chat-open');
       renderSidebarAndHeader();
-      renderHistoryList();
     });
 
     el.mobileBackBtn.addEventListener('click', function () {
@@ -1060,11 +1492,11 @@
       if (peer) pushUpdateToPeer(peer, false);
     });
 
-    el.attachMediaBtn.addEventListener('click', function () {
-      el.mediaInput.click();
-    });
     el.attachFileBtn.addEventListener('click', function () {
       el.fileInput.click();
+    });
+    el.attachMediaBtn.addEventListener('click', function () {
+      el.mediaInput.click();
     });
     el.composerDropTrigger.addEventListener('click', function () {
       el.fileInput.click();
@@ -1079,22 +1511,26 @@
     });
 
     var dragDepth = 0;
+    function setDropOverlayVisible(visible) {
+      el.dropOverlay.hidden = !visible;
+    }
+
     el.dropPane.addEventListener('dragenter', function (e) {
       e.preventDefault();
       dragDepth++;
-      el.dropOverlay.hidden = false;
+      setDropOverlayVisible(true);
     });
     el.dropPane.addEventListener('dragover', function (e) {
       e.preventDefault();
     });
     el.dropPane.addEventListener('dragleave', function () {
       dragDepth = Math.max(0, dragDepth - 1);
-      if (dragDepth === 0) el.dropOverlay.hidden = true;
+      if (dragDepth === 0) setDropOverlayVisible(false);
     });
     el.dropPane.addEventListener('drop', function (e) {
       e.preventDefault();
       dragDepth = 0;
-      el.dropOverlay.hidden = true;
+      setDropOverlayVisible(false);
       enqueueFiles(e.dataTransfer && e.dataTransfer.files);
     });
 
@@ -1110,23 +1546,18 @@
     el.downloadAllBtn.addEventListener('click', function () {
       state.history.forEach(function (item) {
         if (item.direction === 'received' && item.blobUrl) {
-          var a = document.createElement('a');
-          a.href = item.blobUrl;
-          a.download = item.name;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
+          triggerAutoBrowserDownload(item.blobUrl, item.name);
         }
       });
     });
 
-    el.clearHistoryBtn.addEventListener('click', function () {
+    el.clearHistoryBtn.addEventListener('click', async function () {
       state.history = state.history.filter(function (i) {
         return i.status !== 'completed';
       });
-      saveHistoryToStorage();
+      await dbClearTransfers();
       renderHistoryList();
-      showToast('File history cleared');
+      showToast('Local DB history cleared');
     });
 
     document.querySelectorAll('[data-history-tab]').forEach(function (btn) {
@@ -1142,8 +1573,38 @@
       });
     });
 
+    // Keep connection alive across sleep/wake & network switches
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible') {
+        broadcastPresence(null);
+        requestScreenWakeLock();
+      }
+    });
+    window.addEventListener('online', function () {
+      if (state.roomId) {
+        connectWebRtcLazily(state.roomId);
+      }
+    });
+    window.addEventListener('beforeunload', function () {
+      if (state.bc) {
+        try {
+          state.bc.postMessage({ type: 'leave', from: localClientId });
+        } catch (e) {}
+      }
+    });
+
+    state.sessionClockTimer = setInterval(updateSessionTimerUi, 30000);
+
     var fromUrl = sanitizeRoomCode(new URLSearchParams(window.location.search).get('room'));
-    setRoom(fromUrl.length >= 4 ? fromUrl : generateRoomCode(8));
+    var savedSession = loadValidSavedSession();
+    var initialRoom =
+      fromUrl.length >= 4
+        ? fromUrl
+        : savedSession
+        ? savedSession.roomId
+        : generateRoomCode(8);
+
+    setRoom(initialRoom, false);
     renderHistoryList();
   }
 

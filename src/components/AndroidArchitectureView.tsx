@@ -1,8 +1,11 @@
 import React from 'react';
 import {
   ArrowRight,
+  Bell,
   Camera,
+  Clock,
   Cpu,
+  Database,
   GitBranch,
   HardDriveDownload,
   Radio,
@@ -15,36 +18,60 @@ interface AndroidArchitectureViewProps {
 
 const MODULES = [
   {
-    title: 'WebRTC QR Bridge & Connected Devices',
+    title: 'WebRTC QR Bridge & Live Device Rename',
     file: 'android/app/src/main/java/com/lanbridge/share/WebBridgeEngine.kt',
     icon: Radio,
     detail:
-      'Joins the exact Trystero WebRTC room immediately after scanning the QR code so the phone appears in the desktop Connected Devices list and exchanges multiple files bidirectionally.',
-    specs: 'Trystero WebRTC · 64 KB Streaming · Bidirectional',
+      'Joins the Trystero WebRTC room right after scanning the QR code, sends 15-second keep-alive heartbeats, broadcasts manual device renames live, and streams files bidirectionally.',
+    specs: 'Trystero WebRTC · 15s Heartbeat · Live Rename',
+  },
+  {
+    title: '1-Hour Persistent Foreground Session',
+    file: 'android/app/src/main/java/com/lanbridge/share/LanBridgeSessionService.kt',
+    icon: Clock,
+    detail:
+      'Runs an Android foreground dataSync service holding partial WakeLock and WifiLock so QR-paired devices stay connected for at least 1 hour even with the screen off.',
+    specs: 'Foreground Service · WakeLock · WifiLock · 60 min',
+  },
+  {
+    title: 'Local SQLite Transfer History Database',
+    file: 'android/app/src/main/java/com/lanbridge/share/TransferHistoryDbHelper.kt',
+    icon: Database,
+    detail:
+      'Persists every received and sent file in a local SQLite database (lanbridge_history.db) recording the sending device name, saved folder path, speed, size, and timestamp.',
+    specs: 'SQLiteOpenHelper · Sending Device Name · Persistent',
+  },
+  {
+    title: 'Transfer Completion Notifications',
+    file: 'android/app/src/main/java/com/lanbridge/share/TransferNotificationHelper.kt',
+    icon: Bell,
+    detail:
+      'Posts native Android notifications immediately after completing every received or sent file transfer, showing the sender/recipient name, filename, size, and destination.',
+    specs: 'NotificationChannel · Android 13+ Permission Safe',
   },
   {
     title: 'Post-Scan Version Check & Auto-Update Push',
     file: 'android/app/src/main/java/com/lanbridge/share/AppUpdateManager.kt',
     icon: ShieldCheck,
     detail:
-      'Compares installed BuildConfig.VERSION_CODE against the scanned QR payload and GitHub Releases API, downloads newer APKs with live progress, and launches Android’s installer via FileProvider.',
+      'Compares installed BuildConfig.VERSION_CODE against the scanned QR payload and GitHub Releases API, downloads newer APKs with live progress, and launches Android’s installer.',
     specs: 'FileProvider · GitHub Releases API · Auto Push',
   },
   {
-    title: 'Share Sheet, File Pickers & Receive Folder',
+    title: 'Share Sheet, Device Name & Receive Folder',
     file: 'android/app/src/main/java/com/lanbridge/share/MainActivity.kt',
     icon: Cpu,
     detail:
-      'Registers in Android’s system Share menu (ACTION_SEND & ACTION_SEND_MULTIPLE), provides in-app Photos/Video, Documents, and Any Files selectors, and handles lanbridge://pair deep links.',
+      'Provides manual device naming, registers in Android’s Share menu (ACTION_SEND / ACTION_SEND_MULTIPLE), offers multi-file pickers, and restores active 1-hour sessions.',
     specs: 'API 26–35 · System Share Sheet · Material 3',
   },
   {
-    title: 'TCP Streaming, Custom Folder & Saved History',
+    title: 'TCP Streaming & Manual SAF Folder',
     file: 'android/app/src/main/java/com/lanbridge/share/SocketTransferManager.kt',
     icon: HardDriveDownload,
     detail:
-      'Streams 64 KB chunks over an embedded ServerSocket or WebRTC bridge directly into a user-configured SAF folder (or Downloads/LANBridge) and persists Sent/Received transfer history.',
-    specs: '64 KB Chunks · SAF Folder Picker · Saved History',
+      'Streams 64 KB chunks over an embedded ServerSocket or WebRTC bridge directly into a user-configured SAF folder (or Downloads/LANBridge), logging to SQLite and notifying.',
+    specs: '64 KB Chunks · SAF Folder Picker · SQLite + Alerts',
   },
   {
     title: 'In-App CameraX + ML Kit QR Scanner',
@@ -72,7 +99,7 @@ export const AndroidArchitectureView: React.FC<AndroidArchitectureViewProps> = (
           Native Android Engine &amp; Automated Release Pipeline
         </h1>
         <p className="text-sm leading-relaxed text-slate-400 sm:text-base">
-          Every Gradle script, AndroidManifest permission, Kotlin source file, and CI workflow is generated in full—ready to push straight to GitHub for instant APK publishing.
+          Every Gradle script, AndroidManifest permission, SQLite database helper, notification channel, 1-hour foreground keep-alive service, and CI workflow is generated in full—ready to push straight to GitHub.
         </p>
       </div>
 
@@ -114,7 +141,7 @@ export const AndroidArchitectureView: React.FC<AndroidArchitectureViewProps> = (
             <div className="font-mono text-xs font-semibold text-emerald-400">Frame 03 · 64 KB Chunks</div>
             <div className="mt-1 text-sm font-semibold text-slate-100">Raw File Byte Stream</div>
             <p className="mt-1 font-mono text-[11px] text-slate-400">
-              Direct copy to MediaStore Downloads/LANBridge/
+              Direct copy to SAF Folder / Downloads + SQLite &amp; Notification
             </p>
           </div>
         </div>

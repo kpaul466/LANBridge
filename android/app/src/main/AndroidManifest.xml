@@ -36,6 +36,11 @@
     <!-- Allow installing downloaded LANBridge APK updates -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- Keep QR-paired connections alive for at least 1 hour -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
@@ -45,6 +50,11 @@
         android:theme="@style/Theme.LANBridge"
         android:usesCleartextTraffic="true"
         tools:targetApi="35">
+
+        <service
+            android:name=".LanBridgeSessionService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <provider
             android:name="androidx.core.content.FileProvider"
