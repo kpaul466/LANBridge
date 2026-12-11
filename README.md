@@ -54,12 +54,13 @@ Pushing to `main` automatically runs **Build & Publish LANBridge Android APK** (
 
 > **Optional Persistent Signing Key:** By default, the workflow generates a valid PKCS12 signing keystore on the fly so the very first build installs cleanly on Android. To keep identical signatures across updates, add repository secrets `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD`.
 
-### 3. Enable GitHub Pages
+### 3. Enable GitHub Pages (Single-Page QR Homepage)
 1. Go to **Settings → Pages** in your GitHub repository.
-2. Under **Build and deployment → Source**, choose **Deploy from a branch**.
-3. Select Branch **`main`** and Folder **`/docs`**, then click **Save**.
-4. Visit `https://<YOUR_USERNAME>.github.io/<YOUR_REPO>/`.
+2. Under **Build and deployment → Source**, pick **either**:
+   - **GitHub Actions** (recommended — `.github/workflows/deploy-pages.yml` automatically deploys `/docs` on every push to `main`), **or**
+   - **Deploy from a branch** → Branch **`main`** → Folder **`/docs`** (the exported ZIP also includes a root `index.html` redirect so even `/(root)` opens `/docs/` automatically).
+3. Visit `https://<YOUR_USERNAME>.github.io/<YOUR_REPO>/` to see the single-page QR pairing portal.
 
-`docs/app.js` automatically detects your GitHub username and repository name from `window.location` and encodes the smart Android `intent://` URI into the QR code:
+`docs/app.js` automatically detects your GitHub username and repository name from `window.location` and links to your `latest` GitHub Release APK:
 - If **LANBridge** is installed on the phone, scanning opens the app directly into the paired room.
 - If **LANBridge** is not installed, Android Chrome automatically downloads `app-release.apk` from your `latest` GitHub Release.

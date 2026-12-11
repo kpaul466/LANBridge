@@ -1,7 +1,9 @@
 import buildApkYml from '../../.github/workflows/build-apk.yml?raw';
+import deployPagesYml from '../../.github/workflows/deploy-pages.yml?raw';
 import docsIndexHtml from '../../docs/index.html?raw';
 import docsStyleCss from '../../docs/style.css?raw';
 import docsAppJs from '../../docs/app.js?raw';
+import docsNojekyll from '../../docs/.nojekyll?raw';
 import androidSettingsGradle from '../../android/settings.gradle.kts?raw';
 import androidRootGradle from '../../android/build.gradle.kts?raw';
 import androidGradleProperties from '../../android/gradle.properties?raw';
@@ -34,8 +36,15 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: '.github/workflows/build-apk.yml',
     category: 'CI/CD & Docs',
     language: 'yaml',
-    summary: 'Automated JDK 17 + Android SDK APK builder, signer, and GitHub Releases publisher.',
+    summary: 'Automated JDK 17 + Android SDK 35 APK builder, signer, and GitHub Releases publisher.',
     content: buildApkYml,
+  },
+  {
+    path: '.github/workflows/deploy-pages.yml',
+    category: 'CI/CD & Docs',
+    language: 'yaml',
+    summary: 'Automated GitHub Actions deployment of /docs QR homepage to GitHub Pages.',
+    content: deployPagesYml,
   },
   {
     path: 'README.md',
@@ -48,22 +57,29 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'docs/index.html',
     category: 'GitHub Pages Web',
     language: 'html',
-    summary: 'Static GitHub Pages portal with smart QR pairing, radar discovery, and transfer workspace.',
+    summary: 'Minimal single-page GitHub Pages QR pairing portal.',
     content: docsIndexHtml,
   },
   {
     path: 'docs/style.css',
     category: 'GitHub Pages Web',
     language: 'css',
-    summary: 'Cyber-Minimalist Glass & Slate stylesheet with responsive grid and radar animations.',
+    summary: 'Single-screen Cyber-Minimalist Glass & Slate styles.',
     content: docsStyleCss,
   },
   {
     path: 'docs/app.js',
     category: 'GitHub Pages Web',
     language: 'javascript',
-    summary: 'Dynamic GitHub repo detection, Android intent:// QR encoding, and Trystero WebRTC transfer.',
+    summary: 'Zero-blocking QR renderer, dynamic GitHub APK URL detection, and lazy WebRTC bridge.',
     content: docsAppJs,
+  },
+  {
+    path: 'docs/.nojekyll',
+    category: 'GitHub Pages Web',
+    language: 'text',
+    summary: 'Disables Jekyll processing on GitHub Pages so static files serve immediately.',
+    content: docsNojekyll,
   },
   {
     path: 'android/settings.gradle.kts',

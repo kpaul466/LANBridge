@@ -61,6 +61,12 @@ export const RepositoryExplorerView: React.FC<RepositoryExplorerViewProps> = ({
         for (const file of REPO_FILES) {
           rootFolder.file(file.path, file.content);
         }
+        // Ensure GitHub Pages opens the QR homepage even if source is set to /(root) instead of /docs
+        rootFolder.file('.nojekyll', '');
+        rootFolder.file(
+          'index.html',
+          `<!DOCTYPE html>\n<html lang="en">\n<head>\n  <meta charset="UTF-8" />\n  <meta http-equiv="refresh" content="0; url=./docs/" />\n  <title>LANBridge</title>\n  <script>window.location.replace('./docs/' + window.location.search + window.location.hash);</script>\n</head>\n<body style="background:#090D16;color:#F8FAFC;font-family:sans-serif;display:grid;place-items:center;min-height:100vh;margin:0">\n  <a href="./docs/" style="color:#38BDF8">Open LANBridge QR Portal</a>\n</body>\n</html>\n`
+        );
       }
       const blob = await zip.generateAsync({ type: 'blob' });
       const url = URL.createObjectURL(blob);
