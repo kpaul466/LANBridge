@@ -168,7 +168,7 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'android/app/src/main/java/com/lanbridge/share/WebBridgeEngine.kt',
     category: 'Android Kotlin & Compose',
     language: 'kotlin',
-    summary: 'Zero-dependency inline MQTT-over-WSS + native WebRTC P2P DataChannel + relay fallback engine with instant detection and live device rename.',
+    summary: '100% native Kotlin OkHttp WebSocket + MQTT 3.1.1 bridge (zero WebView) across 3 WSS brokers including port-443 shiftr.io with SUBACK-gated instant discovery.',
     content: webBridgeEngineKt,
   },
   {

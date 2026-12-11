@@ -978,7 +978,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                 {peers.length > 0
                   ? `${peers.length} ${peers.length === 1 ? 'device' : 'devices'} detected · ${remainingMinutes}m`
                   : brokerCount > 0
-                    ? `Room ${roomId} · Ready (${brokerCount}/2)`
+                    ? `Room ${roomId} · Ready (${brokerCount}/3)`
                     : `Room ${roomId} · Connecting...`}
               </div>
             </div>
@@ -1786,7 +1786,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                   <div className="flex justify-between">
                     <span className="text-slate-500">Signaling Relays</span>
                     <span className={brokerCount > 0 ? 'text-emerald-400' : 'text-amber-400'}>
-                      {brokerCount}/2 connected
+                      {brokerCount}/3 connected
                     </span>
                   </div>
                   <div className="flex justify-between">

@@ -354,6 +354,8 @@ private fun LanBridgeRootScreen(
     var activeTab by remember { mutableStateOf(AppNavTab.DEVICES) }
     var showQrScanner by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
+    var showRoomCodeDialog by remember { mutableStateOf(false) }
+    var roomCodeDraft by remember { mutableStateOf("") }
     var deviceNameDraft by remember(deviceName) { mutableStateOf(deviceName) }
     var directSendTarget by remember { mutableStateOf<LanDevice?>(null) }
     var directWebPeerTarget by remember { mutableStateOf<WebPeerDevice?>(null) }
@@ -587,28 +589,42 @@ private fun LanBridgeRootScreen(
                                         )
                                     }
                                     Spacer(modifier = Modifier.width(12.dp))
-                                    Button(
-                                        onClick = {
-                                            val hasCamera = ContextCompat.checkSelfPermission(
-                                                context,
-                                                Manifest.permission.CAMERA
-                                            ) == PackageManager.PERMISSION_GRANTED
-                                            if (hasCamera) showQrScanner = true
-                                            else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                                        },
-                                        shape = RoundedCornerShape(12.dp),
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = ElectricCyan,
-                                            contentColor = Color(0xFF06131F)
-                                        )
+                                    Column(
+                                        horizontalAlignment = Alignment.End,
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.QrCodeScanner,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Scan QR", fontWeight = FontWeight.Bold)
+                                        Button(
+                                            onClick = {
+                                                val hasCamera = ContextCompat.checkSelfPermission(
+                                                    context,
+                                                    Manifest.permission.CAMERA
+                                                ) == PackageManager.PERMISSION_GRANTED
+                                                if (hasCamera) showQrScanner = true
+                                                else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                            },
+                                            shape = RoundedCornerShape(12.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = ElectricCyan,
+                                                contentColor = Color(0xFF06131F)
+                                            )
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.QrCodeScanner,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Scan QR", fontWeight = FontWeight.Bold)
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                roomCodeDraft = ""
+                                                showRoomCodeDialog = true
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("Enter Code", color = ElectricCyan, fontSize = 12.sp)
+                                        }
                                     }
                                 }
                             }
@@ -979,6 +995,44 @@ private fun LanBridgeRootScreen(
                 },
                 dismissButton = {
                     TextButton(onClick = { showRenameDialog = false }) {
+                        Text("Cancel", color = TextSecondary)
+                    }
+                }
+            )
+        }
+
+        if (showRoomCodeDialog) {
+            AlertDialog(
+                onDismissRequest = { showRoomCodeDialog = false },
+                containerColor = FrostedSlate,
+                title = { Text(text = "Enter PC Room Code", color = TextPrimary) },
+                text = {
+                    OutlinedTextField(
+                        value = roomCodeDraft,
+                        onValueChange = { raw ->
+                            roomCodeDraft = raw.uppercase().filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(16)
+                        },
+                        singleLine = true,
+                        label = { Text("8-character Room Code") }
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        enabled = roomCodeDraft.length >= 4,
+                        onClick = {
+                            onPairingScanned(ScannedPairingPayload(roomCode = roomCodeDraft))
+                            showRoomCodeDialog = false
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ElectricCyan,
+                            contentColor = Color(0xFF06131F)
+                        )
+                    ) {
+                        Text("Connect", fontWeight = FontWeight.SemiBold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showRoomCodeDialog = false }) {
                         Text("Cancel", color = TextSecondary)
                     }
                 }

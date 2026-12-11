@@ -18,12 +18,12 @@ interface AndroidArchitectureViewProps {
 
 const MODULES = [
   {
-    title: 'Dual-Broker MQTT + WebRTC P2P & Relay Engine',
+    title: 'Native OkHttp 3-Broker MQTT Bridge (Zero WebView)',
     file: 'android/app/src/main/java/com/lanbridge/share/WebBridgeEngine.kt',
     icon: Radio,
     detail:
-      'Zero-dependency inline MQTT-over-WSS signaling paired with native WebRTC P2P DataChannels and automatic WSS chunk relay fallback for instant (<300ms) browser detection and reliable transfers.',
-    specs: 'MQTT-WSS · Native WebRTC P2P · Relay Fallback',
+      'Pure native Kotlin OkHttp WebSocket + MQTT 3.1.1 engine connecting to 3 WSS relays (including port-443 shiftr.io) with SUBACK-gated instant discovery and background streaming.',
+    specs: 'OkHttp 4.12 · Port-443 WSS · Zero WebView',
   },
   {
     title: '1-Hour Persistent Foreground Session',

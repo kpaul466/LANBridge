@@ -1,47 +1,59 @@
 package com.lanbridge.share
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
-import android.os.Handler
-import android.os.Looper
 import android.provider.OpenableColumns
 import android.util.Base64
 import android.util.Log
-import android.webkit.ConsoleMessage
-import android.webkit.JavascriptInterface
-import android.webkit.WebChromeClient
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import org.json.JSONArray
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 data class WebPeerDevice(
     val peerId: String,
     val name: String,
     val platform: String,
-    val transport: String = "P2P"
+    val transport: String = "Connected",
+    val lastSeen: Long = System.currentTimeMillis()
+)
+
+private data class MqttBrokerSpec(
+    val name: String,
+    val url: String,
+    val username: String? = null,
+    val password: String? = null
 )
 
 /**
- * Zero-dependency inline MQTT-over-WSS + Native WebRTC P2P + Relay Fallback engine.
- * - Zero external CDN script imports (starts in <10ms on any Android WebView API 26–35)
- * - Dual WSS brokers (broker.emqx.io + broker.hivemq.com) for instant (<300ms) detection
- * - Automatic direct RTCPeerConnection + RTCDataChannel upgrade with seamless relay fallback
- * - 12-second keep-alive heartbeat maintains 1+ hour connected sessions
+ * 100% Native Kotlin OkHttp WebSocket + MQTT 3.1.1 Bridge Engine (ZERO WebView!).
+ * - Runs natively on Dispatchers.IO so it NEVER suspends when detached, switching apps, or screen locked
+ * - Connects simultaneously to 3 verified WSS brokers (including standard Port 443 shiftr.io for firewall bypass)
+ * - Gates presence announcements on MQTT SUBACK with an instant burst (0ms / 1.1s / 3.1s) + 8s keep-alive
+ * - Streams incoming and outgoing files natively via Kotlin streams directly to SocketTransferManager
  */
 class WebBridgeEngine(
     context: Context,
@@ -51,21 +63,53 @@ class WebBridgeEngine(
 ) {
     companion object {
         private const val TAG = "WebBridgeEngine"
-        private const val OUTGOING_CHUNK_BYTES = 24 * 1024 // Clean chunk size for both P2P and MQTT relay
+        private const val OUTGOING_CHUNK_BYTES = 24 * 1024
+
+        // Identical broker list shared with docs/app.js and src/utils/lanBridgeTransport.ts
+        private val BROKER_SPECS = listOf(
+            MqttBrokerSpec("shiftr-443", "wss://public.cloud.shiftr.io", "public", "public"),
+            MqttBrokerSpec("emqx-8084", "wss://broker.emqx.io:8084/mqtt", null, null),
+            MqttBrokerSpec("hivemq-8884", "wss://broker.hivemq.com:8884/mqtt", null, null)
+        )
+    }
+
+    private inner class BrokerConnection(val spec: MqttBrokerSpec) {
+        @Volatile var ws: WebSocket? = null
+        @Volatile var subscribed: Boolean = false
+        var recvBuffer: ByteArray = ByteArray(0)
+        var pingJob: Job? = null
+        var reconnectJob: Job? = null
     }
 
     private val appContext = context.applicationContext
-    private val mainHandler = Handler(Looper.getMainLooper())
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val incomingWriteDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+    private val incomingWriteScope = CoroutineScope(SupervisorJob() + incomingWriteDispatcher)
+    private val clientId = "and-${System.currentTimeMillis().toString(36)}-${UUID.randomUUID().toString().take(6)}"
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
 
     @Volatile
     private var localDeviceName: String = initialDeviceName
 
-    private var webView: WebView? = null
+    @Volatile
     private var activeRoomId: String? = null
-    private var bridgeReady = false
 
+    @Volatile
+    private var activeTopic: String? = null
+
+    private val brokerConnections = mutableListOf<BrokerConnection>()
+    private val peersMap = ConcurrentHashMap<String, WebPeerDevice>()
     private val incomingHandles = ConcurrentHashMap<String, SocketTransferManager.ExternalReceiveHandle>()
+    private val seenMsgIds = Collections.synchronizedSet(LinkedHashSet<String>())
+
+    private var heartbeatJob: Job? = null
+    private var pruneJob: Job? = null
 
     private val _webPeers = MutableStateFlow<List<WebPeerDevice>>(emptyList())
     val webPeers: StateFlow<List<WebPeerDevice>> = _webPeers.asStateFlow()
@@ -73,92 +117,98 @@ class WebBridgeEngine(
     private val _connectionState = MutableStateFlow("Idle")
     val connectionState: StateFlow<String> = _connectionState.asStateFlow()
 
-    @SuppressLint("SetJavaScriptEnabled")
+    @Synchronized
     fun connectToRoom(roomId: String, forceReconnect: Boolean = false) {
         val cleanRoom = roomId.trim().uppercase()
         if (cleanRoom.isBlank()) return
-        if (!forceReconnect && activeRoomId == cleanRoom && webView != null && bridgeReady) {
-            evalJs("window.__lanbridgeReconnect && window.__lanbridgeReconnect();")
+
+        if (!forceReconnect && activeRoomId == cleanRoom && brokerConnections.isNotEmpty()) {
+            reconnectActiveRoom()
             return
         }
 
-        activeRoomId = cleanRoom
-        _connectionState.value = "Connecting to room $cleanRoom..."
-        _webPeers.value = emptyList()
+        teardownConnectionsLocked(sendLeave = activeTopic != null)
 
-        mainHandler.post {
-            if (webView == null) {
-                val wv = WebView(appContext).apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.databaseEnabled = true
-                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                    webChromeClient = object : WebChromeClient() {
-                        override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
-                            consoleMessage?.let {
-                                Log.d(TAG, "JS [${it.messageLevel()}]: ${it.message()}")
-                            }
-                            return true
-                        }
+        activeRoomId = cleanRoom
+        activeTopic = "lanbridge/v2/$cleanRoom"
+        peersMap.clear()
+        _webPeers.value = emptyList()
+        _connectionState.value = "Room $cleanRoom · Connecting to relays..."
+
+        BROKER_SPECS.forEach { spec ->
+            val conn = BrokerConnection(spec)
+            brokerConnections.add(conn)
+            openBroker(conn)
+        }
+
+        heartbeatJob = ioScope.launch {
+            while (isActive && activeTopic != null) {
+                delay(8_000)
+                announceHello(null)
+            }
+        }
+
+        pruneJob = ioScope.launch {
+            while (isActive && activeTopic != null) {
+                delay(10_000)
+                val now = System.currentTimeMillis()
+                var removed = false
+                val iter = peersMap.entries.iterator()
+                while (iter.hasNext()) {
+                    val entry = iter.next()
+                    if (now - entry.value.lastSeen > 45_000) {
+                        iter.remove()
+                        removed = true
                     }
-                    webViewClient = object : WebViewClient() {
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            view?.onResume()
-                            view?.resumeTimers()
-                        }
-                    }
-                    addJavascriptInterface(JsBridgeCallback(), "AndroidBridge")
-                    onResume()
-                    resumeTimers()
                 }
-                webView = wv
-                wv.loadDataWithBaseURL(
-                    "https://appassets.androidplatform.net/",
-                    buildBridgeHtml(),
-                    "text/html",
-                    "UTF-8",
-                    null
-                )
-            } else if (bridgeReady) {
-                webView?.onResume()
-                webView?.resumeTimers()
-                joinRoomInJs(cleanRoom)
+                if (removed) emitPeersAndStatus()
             }
         }
     }
 
+    @Synchronized
     fun reconnectActiveRoom() {
         val room = activeRoomId ?: return
-        connectToRoom(room, forceReconnect = false)
+        if (brokerConnections.isEmpty()) {
+            connectToRoom(room, forceReconnect = true)
+            return
+        }
+        brokerConnections.forEach { conn ->
+            if (!conn.subscribed || conn.ws == null) {
+                openBroker(conn)
+            }
+        }
+        announceHello(null)
     }
 
     fun updateDeviceName(newName: String) {
         if (newName.isBlank()) return
         localDeviceName = newName.trim()
-        evalJs("window.__lanbridgeSetName && window.__lanbridgeSetName(${JSONObject.quote(localDeviceName)});")
+        announceHello(null)
     }
 
+    @Synchronized
     fun disconnect() {
+        teardownConnectionsLocked(sendLeave = true)
         activeRoomId = null
+        activeTopic = null
+        peersMap.clear()
         _webPeers.value = emptyList()
         _connectionState.value = "Idle"
         LanBridgeSessionService.stopSession(appContext)
-        mainHandler.post {
-            webView?.evaluateJavascript("window.__lanbridgeLeave && window.__lanbridgeLeave();", null)
-        }
     }
 
     fun sendFilesToWebPeer(targetPeerId: String?, uris: List<Uri>) {
         if (uris.isEmpty()) return
         val peerLabel = if (targetPeerId != null) {
-            _webPeers.value.firstOrNull { it.peerId == targetPeerId }?.name ?: "PC Browser"
+            peersMap[targetPeerId]?.name ?: "PC Browser"
         } else {
-            "All Web Devices (${_webPeers.value.size})"
+            "All Web Devices (${peersMap.size})"
         }
 
         ioScope.launch {
             for (uri in uris) {
-                streamUriOverBridge(targetPeerId, peerLabel, uri)
+                streamUriOverMqtt(targetPeerId, peerLabel, uri)
             }
         }
     }
@@ -168,29 +218,351 @@ class WebBridgeEngine(
             transferManager.failExternalIncoming(handle, "Bridge closed")
         }
         incomingHandles.clear()
+        synchronized(this) {
+            teardownConnectionsLocked(sendLeave = true)
+            activeRoomId = null
+            activeTopic = null
+        }
         ioScope.cancel()
-        mainHandler.post {
-            webView?.apply {
-                stopLoading()
-                removeJavascriptInterface("AndroidBridge")
-                destroy()
+        incomingWriteScope.cancel()
+        incomingWriteDispatcher.close()
+        httpClient.dispatcher.executorService.shutdown()
+        httpClient.connectionPool.evictAll()
+    }
+
+    private fun teardownConnectionsLocked(sendLeave: Boolean) {
+        if (sendLeave && activeTopic != null) {
+            runCatching { publishSignal(JSONObject().put("type", "leave")) }
+        }
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        pruneJob?.cancel()
+        pruneJob = null
+
+        brokerConnections.forEach { conn ->
+            conn.reconnectJob?.cancel()
+            conn.pingJob?.cancel()
+            conn.subscribed = false
+            runCatching { conn.ws?.close(1000, "disconnect") }
+            conn.ws = null
+        }
+        brokerConnections.clear()
+    }
+
+    private fun openBroker(conn: BrokerConnection) {
+        val topicAtStart = activeTopic ?: return
+        conn.reconnectJob?.cancel()
+        conn.pingJob?.cancel()
+        conn.subscribed = false
+        conn.recvBuffer = ByteArray(0)
+        runCatching { conn.ws?.close(1000, "reopen") }
+
+        val request = Request.Builder()
+            .url(conn.spec.url)
+            .header("Sec-WebSocket-Protocol", "mqtt")
+            .build()
+
+        val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (conn.ws !== webSocket || activeTopic != topicAtStart) {
+                    webSocket.close(1000, "stale")
+                    return
+                }
+                val mqttClientId = "lba-${clientId.takeLast(8)}-${UUID.randomUUID().toString().take(4)}"
+                val connectPacket = buildMqttConnect(mqttClientId, conn.spec.username, conn.spec.password)
+                webSocket.send(connectPacket.toByteString())
             }
-            webView = null
-            bridgeReady = false
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (conn.ws !== webSocket || activeTopic != topicAtStart) return
+                val incoming = bytes.toByteArray()
+                conn.recvBuffer = concatBytes(conn.recvBuffer, incoming)
+                conn.recvBuffer = parseMqttBuffer(conn, webSocket, topicAtStart, conn.recvBuffer)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                handleBrokerClosed(conn, webSocket, topicAtStart)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                Log.w(TAG, "Broker ${conn.spec.name} failure: ${t.message}")
+                handleBrokerClosed(conn, webSocket, topicAtStart)
+            }
+        }
+
+        conn.ws = httpClient.newWebSocket(request, listener)
+    }
+
+    private fun handleBrokerClosed(conn: BrokerConnection, webSocket: WebSocket, expectedTopic: String) {
+        if (conn.ws !== webSocket) return
+        conn.ws = null
+        conn.subscribed = false
+        conn.pingJob?.cancel()
+        emitPeersAndStatus()
+
+        if (activeTopic == expectedTopic) {
+            conn.reconnectJob = ioScope.launch {
+                delay(2_500)
+                if (activeTopic == expectedTopic) {
+                    openBroker(conn)
+                }
+            }
         }
     }
 
-    private fun joinRoomInJs(roomId: String) {
-        val payload = JSONObject().apply {
-            put("roomId", roomId)
-            put("deviceName", localDeviceName)
-            put("versionCode", BuildConfig.VERSION_CODE)
-            put("versionName", BuildConfig.VERSION_NAME)
-        }.toString()
-        webView?.evaluateJavascript("window.__lanbridgeJoin(${JSONObject.quote(payload)});", null)
+    private fun parseMqttBuffer(
+        conn: BrokerConnection,
+        ws: WebSocket,
+        topic: String,
+        buf: ByteArray
+    ): ByteArray {
+        var off = 0
+        while (off < buf.size) {
+            if (off + 2 > buf.size) break
+            val header = buf[off].toInt() and 0xFF
+            val type = header shr 4
+            val flags = header and 0x0F
+
+            var mult = 1
+            var len = 0
+            var idx = off + 1
+            var b: Int
+            var incomplete = false
+            do {
+                if (idx >= buf.size) {
+                    incomplete = true
+                    break
+                }
+                b = buf[idx++].toInt() and 0xFF
+                len += (b and 127) * mult
+                mult *= 128
+            } while ((b and 128) != 0)
+
+            if (incomplete || idx + len > buf.size) break
+            val end = idx + len
+
+            when (type) {
+                2 -> {
+                    // CONNACK: verify return code == 0 before subscribing
+                    val rc = if (idx + 1 < end) buf[idx + 1].toInt() and 0xFF else 1
+                    if (rc != 0) {
+                        Log.w(TAG, "Broker ${conn.spec.name} rejected CONNACK rc=$rc")
+                        ws.close(1000, "connack_rc_$rc")
+                        return ByteArray(0)
+                    }
+                    ws.send(buildMqttSubscribe(1, topic).toByteString())
+                    conn.pingJob?.cancel()
+                    conn.pingJob = ioScope.launch {
+                        while (isActive && conn.ws === ws) {
+                            delay(22_000)
+                            ws.send(byteArrayOf(0xC0.toByte(), 0x00).toByteString())
+                        }
+                    }
+                }
+                9 -> {
+                    // SUBACK: broker subscription is live -> burst hello immediately!
+                    conn.subscribed = true
+                    emitPeersAndStatus()
+                    ioScope.launch {
+                        announceHello(null)
+                        delay(1_100)
+                        if (activeTopic == topic) announceHello(null)
+                        delay(2_000)
+                        if (activeTopic == topic) announceHello(null)
+                    }
+                }
+                3 -> {
+                    // PUBLISH
+                    if (idx + 2 <= end) {
+                        val tLen = ((buf[idx].toInt() and 0xFF) shl 8) or (buf[idx + 1].toInt() and 0xFF)
+                        var pStart = idx + 2 + tLen
+                        val qos = (flags shr 1) and 3
+                        if (qos > 0) pStart += 2
+                        if (pStart <= end) {
+                            val payloadText = String(buf, pStart, end - pStart, Charsets.UTF_8)
+                            handleSignalJson(payloadText)
+                        }
+                    }
+                }
+            }
+            off = end
+        }
+        return if (off == 0) buf else buf.copyOfRange(off, buf.size)
     }
 
-    private suspend fun streamUriOverBridge(targetPeerId: String?, peerLabel: String, uri: Uri) {
+    private fun handleSignalJson(rawText: String) {
+        val msg = runCatching { JSONObject(rawText) }.getOrNull() ?: return
+        val peerId = msg.optString("from", "")
+        if (peerId.isBlank() || peerId == clientId) return
+
+        val target = msg.optString("target", "")
+        if (target.isNotBlank() && target != "null" && target != clientId) return
+
+        val mid = msg.optString("mid", "")
+        if (mid.isNotBlank() && isDuplicateMsg(mid)) return
+
+        val type = msg.optString("type", "")
+        when (type) {
+            "hello", "hello-ack" -> {
+                val prev = peersMap[peerId]
+                val resolvedName = msg.optString("name", "").trim().ifBlank { prev?.name ?: "PC Browser" }
+                val resolvedPlatform = msg.optString("platform", "").trim().ifBlank { prev?.platform ?: "Browser" }
+                peersMap[peerId] = WebPeerDevice(
+                    peerId = peerId,
+                    name = resolvedName,
+                    platform = resolvedPlatform,
+                    transport = "Connected",
+                    lastSeen = System.currentTimeMillis()
+                )
+                emitPeersAndStatus()
+                if (type == "hello") {
+                    announceHello(peerId)
+                }
+            }
+            "leave" -> {
+                if (peersMap.remove(peerId) != null) {
+                    emitPeersAndStatus()
+                }
+            }
+            "file-meta" -> {
+                val meta = msg.optJSONObject("meta") ?: return
+                val id = meta.optString("id", "")
+                if (id.isBlank()) return
+                val name = meta.optString("name", "received-file")
+                val size = meta.optLong("size", 0L)
+                val mime = meta.optString("mime", "application/octet-stream")
+                val sender = meta.optString("senderName", "").trim()
+                    .ifBlank { peersMap[peerId]?.name ?: "PC Browser" }
+                touchPeer(peerId, sender)
+
+                incomingWriteScope.launch {
+                    val handle = transferManager.beginExternalIncoming(id, name, size, mime, sender)
+                    if (handle != null) {
+                        incomingHandles[id] = handle
+                    }
+                }
+            }
+            "file-chunk" -> {
+                val id = msg.optString("id", "")
+                val b64 = msg.optString("b64", "")
+                if (id.isBlank() || b64.isBlank()) return
+                touchPeer(peerId, null)
+
+                incomingWriteScope.launch {
+                    val handle = incomingHandles[id] ?: return@launch
+                    try {
+                        val bytes = Base64.decode(b64, Base64.DEFAULT)
+                        transferManager.writeExternalIncomingChunk(handle, bytes)
+                    } catch (e: Exception) {
+                        incomingHandles.remove(id)
+                        transferManager.failExternalIncoming(handle, e.message ?: "Chunk decode failed")
+                    }
+                }
+            }
+            "file-done" -> {
+                val id = msg.optString("id", "")
+                if (id.isBlank()) return
+                incomingWriteScope.launch {
+                    val handle = incomingHandles.remove(id) ?: return@launch
+                    transferManager.finishExternalIncoming(handle)
+                }
+            }
+            "app-update" -> {
+                val payload = msg.optJSONObject("payload") ?: return
+                val vCode = payload.optInt("versionCode", 0)
+                val vName = payload.optString("versionName", "")
+                val apkUrl = payload.optString("apkUrl", "")
+                if (apkUrl.startsWith("https://")) {
+                    onUpdatePushReceived(vCode, vName, apkUrl)
+                }
+            }
+        }
+    }
+
+    private fun touchPeer(peerId: String, fallbackName: String?) {
+        val prev = peersMap[peerId]
+        if (prev != null) {
+            peersMap[peerId] = prev.copy(lastSeen = System.currentTimeMillis())
+        } else if (!fallbackName.isNullOrBlank()) {
+            peersMap[peerId] = WebPeerDevice(
+                peerId = peerId,
+                name = fallbackName,
+                platform = "Browser",
+                transport = "Connected",
+                lastSeen = System.currentTimeMillis()
+            )
+            emitPeersAndStatus()
+            announceHello(peerId)
+        }
+    }
+
+    private fun isDuplicateMsg(mid: String): Boolean {
+        synchronized(seenMsgIds) {
+            if (seenMsgIds.contains(mid)) return true
+            seenMsgIds.add(mid)
+            if (seenMsgIds.size > 800) {
+                val it = seenMsgIds.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+            return false
+        }
+    }
+
+    private fun publishSignal(body: JSONObject) {
+        val topic = activeTopic ?: return
+        body.put("from", clientId)
+        body.put("mid", "${clientId.takeLast(5)}-${System.currentTimeMillis().toString(36)}-${UUID.randomUUID().toString().take(4)}")
+        val packet = buildMqttPublish(topic, body.toString()).toByteString()
+
+        val snapshot = synchronized(this) { brokerConnections.toList() }
+        for (conn in snapshot) {
+            if (conn.subscribed) {
+                conn.ws?.send(packet)
+            }
+        }
+    }
+
+    private fun announceHello(targetId: String?) {
+        val payload = JSONObject().apply {
+            put("type", if (targetId != null) "hello-ack" else "hello")
+            if (targetId != null) put("target", targetId)
+            put("name", localDeviceName)
+            put("platform", "Android App")
+            put("versionCode", BuildConfig.VERSION_CODE)
+            put("versionName", BuildConfig.VERSION_NAME)
+        }
+        publishSignal(payload)
+    }
+
+    private fun emitPeersAndStatus() {
+        val list = peersMap.values.sortedBy { it.name.lowercase() }
+        _webPeers.value = list
+
+        val readyRelays = synchronized(this) { brokerConnections.count { it.subscribed } }
+        val room = activeRoomId ?: ""
+
+        _connectionState.value = when {
+            list.isNotEmpty() -> {
+                "Connected · ${list.size} ${if (list.size == 1) "browser" else "browsers"} paired"
+            }
+            readyRelays > 0 -> {
+                "Room $room · Relay ready ($readyRelays/${BROKER_SPECS.size}) · Waiting for browser..."
+            }
+            room.isNotBlank() -> {
+                "Room $room · Connecting to relays..."
+            }
+            else -> "Idle"
+        }
+    }
+
+    private suspend fun streamUriOverMqtt(targetPeerId: String?, peerLabel: String, uri: Uri) {
         var fileName = "file_${System.currentTimeMillis()}"
         var fileSize = 0L
         val mimeType = appContext.contentResolver.getType(uri) ?: "application/octet-stream"
@@ -214,18 +586,26 @@ class WebBridgeEngine(
         transferManager.recordExternalOutgoingStart(transferId, fileName, fileSize, mimeType, peerLabel)
 
         try {
-            val metaJson = JSONObject().apply {
+            val targets = if (targetPeerId != null) listOf(targetPeerId) else peersMap.keys.toList()
+            if (targets.isEmpty()) throw IllegalStateException("No connected browser")
+
+            val metaObj = JSONObject().apply {
                 put("id", transferId)
                 put("name", fileName)
                 put("size", fileSize)
                 put("mime", mimeType)
                 put("senderName", localDeviceName)
-                if (targetPeerId != null) put("target", targetPeerId)
-            }.toString()
-            evalJs("window.__lanbridgeSendMeta(${JSONObject.quote(metaJson)});")
+            }
+            targets.forEach { tid ->
+                publishSignal(JSONObject().apply {
+                    put("type", "file-meta")
+                    put("target", tid)
+                    put("meta", metaObj)
+                })
+            }
 
             val inputStream = appContext.contentResolver.openInputStream(uri)
-                ?: throw IllegalStateException("Cannot read selected file")
+                ?: throw IllegalStateException("Cannot open selected file")
 
             val buffer = ByteArray(OUTGOING_CHUNK_BYTES)
             var sentBytes = 0L
@@ -236,12 +616,14 @@ class WebBridgeEngine(
                     val read = stream.read(buffer)
                     if (read == -1) break
                     val b64 = Base64.encodeToString(buffer, 0, read, Base64.NO_WRAP)
-                    val chunkJson = JSONObject().apply {
-                        put("id", transferId)
-                        put("b64", b64)
-                        if (targetPeerId != null) put("target", targetPeerId)
-                    }.toString()
-                    evalJs("window.__lanbridgeSendChunk(${JSONObject.quote(chunkJson)});")
+                    targets.forEach { tid ->
+                        publishSignal(JSONObject().apply {
+                            put("type", "file-chunk")
+                            put("target", tid)
+                            put("id", transferId)
+                            put("b64", b64)
+                        })
+                    }
 
                     sentBytes += read
                     val elapsedSec = ((System.nanoTime() - startedNanos) / 1_000_000_000.0).coerceAtLeast(0.05)
@@ -249,690 +631,88 @@ class WebBridgeEngine(
                     val pct = if (fileSize > 0L) ((sentBytes * 100) / fileSize).toInt().coerceIn(0, 100) else 100
                     transferManager.recordExternalOutgoingProgress(transferId, pct, speedMbps)
 
-                    delay(14)
+                    delay(18)
                 }
             }
 
-            val doneJson = JSONObject().apply {
-                put("id", transferId)
-                if (targetPeerId != null) put("target", targetPeerId)
-            }.toString()
-            evalJs("window.__lanbridgeSendDone(${JSONObject.quote(doneJson)});")
+            targets.forEach { tid ->
+                publishSignal(JSONObject().apply {
+                    put("type", "file-done")
+                    put("target", tid)
+                    put("id", transferId)
+                })
+            }
 
             val elapsedSec = ((System.nanoTime() - startedNanos) / 1_000_000_000.0).coerceAtLeast(0.05)
             val finalSpeed = (sentBytes / (1024.0 * 1024.0)) / elapsedSec
             transferManager.recordExternalOutgoingComplete(transferId, finalSpeed, peerLabel)
         } catch (e: Exception) {
-            Log.e(TAG, "Bridge file send failed for $fileName", e)
+            Log.e(TAG, "Native bridge file send failed for $fileName", e)
             transferManager.recordExternalOutgoingFailed(transferId, e.message ?: "Transfer failed")
         }
     }
 
-    private fun evalJs(script: String) {
-        mainHandler.post {
-            webView?.evaluateJavascript(script, null)
-        }
+    /* ===================== MINIMAL MQTT 3.1.1 BINARY CODEC ===================== */
+    private fun encodeVarInt(value: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        var n = value
+        do {
+            var b = n % 128
+            n /= 128
+            if (n > 0) b = b or 128
+            out.write(b)
+        } while (n > 0)
+        return out.toByteArray()
     }
 
-    private inner class JsBridgeCallback {
-        @JavascriptInterface
-        fun onBridgeReady() {
-            mainHandler.post {
-                bridgeReady = true
-                activeRoomId?.let { joinRoomInJs(it) }
-            }
-        }
-
-        @JavascriptInterface
-        fun onStatus(status: String) {
-            _connectionState.value = status
-        }
-
-        @JavascriptInterface
-        fun onPeersUpdated(peersJson: String) {
-            runCatching {
-                val arr = JSONArray(peersJson)
-                val list = mutableListOf<WebPeerDevice>()
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    list.add(
-                        WebPeerDevice(
-                            peerId = o.optString("id"),
-                            name = o.optString("name", "PC Browser"),
-                            platform = o.optString("platform", "Browser"),
-                            transport = o.optString("transport", "Relay")
-                        )
-                    )
-                }
-                _webPeers.value = list
-                _connectionState.value = if (list.isNotEmpty()) {
-                    val p2pCount = list.count { it.transport == "P2P Direct" }
-                    val mode = if (p2pCount > 0) "P2P Direct" else "Connected"
-                    "$mode · ${list.size} ${if (list.size == 1) "browser" else "browsers"} paired"
-                } else {
-                    "Paired room ${activeRoomId ?: ""} · Searching for browser..."
-                }
-            }
-        }
-
-        @JavascriptInterface
-        fun onIncomingFileStart(id: String, name: String, size: Long, mime: String, peerName: String) {
-            ioScope.launch {
-                val handle = transferManager.beginExternalIncoming(id, name, size, mime, peerName)
-                if (handle != null) {
-                    incomingHandles[id] = handle
-                }
-            }
-        }
-
-        @JavascriptInterface
-        fun onIncomingFileChunk(id: String, base64Data: String) {
-            ioScope.launch {
-                val handle = incomingHandles[id] ?: return@launch
-                try {
-                    val bytes = Base64.decode(base64Data, Base64.DEFAULT)
-                    transferManager.writeExternalIncomingChunk(handle, bytes)
-                } catch (e: Exception) {
-                    incomingHandles.remove(id)
-                    transferManager.failExternalIncoming(handle, e.message ?: "Chunk write failed")
-                }
-            }
-        }
-
-        @JavascriptInterface
-        fun onIncomingFileDone(id: String) {
-            ioScope.launch {
-                val handle = incomingHandles.remove(id) ?: return@launch
-                transferManager.finishExternalIncoming(handle)
-            }
-        }
-
-        @JavascriptInterface
-        fun onAppUpdatePush(versionCode: Int, versionName: String, apkUrl: String) {
-            onUpdatePushReceived(versionCode, versionName, apkUrl)
-        }
+    private fun encodeMqttStr(str: String): ByteArray {
+        val bytes = str.toByteArray(Charsets.UTF_8)
+        val out = ByteArray(2 + bytes.size)
+        out[0] = ((bytes.size shr 8) and 0xFF).toByte()
+        out[1] = (bytes.size and 0xFF).toByte()
+        System.arraycopy(bytes, 0, out, 2, bytes.size)
+        return out
     }
 
-    private fun buildBridgeHtml(): String = """
-        <!doctype html>
-        <html>
-        <head><meta charset="utf-8" /></head>
-        <body>
-        <script>
-        (function() {
-          const MQTT_BROKERS = [
-            'wss://broker.emqx.io:8084/mqtt',
-            'wss://broker.hivemq.com:8884/mqtt'
-          ];
-          const ICE_SERVERS = [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' },
-            { urls: 'stun:stun2.l.google.com:19302' },
-            { urls: 'stun:stun.cloudflare.com:3478' },
-            { urls: 'stun:global.stun.twilio.com:3478' }
-          ];
+    private fun concatBytes(vararg parts: ByteArray): ByteArray {
+        val total = parts.sumOf { it.size }
+        val res = ByteArray(total)
+        var off = 0
+        for (p in parts) {
+            System.arraycopy(p, 0, res, off, p.size)
+            off += p.size
+        }
+        return res
+    }
 
-          const encoder = new TextEncoder();
-          const decoder = new TextDecoder();
-          const clientId = 'and-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    private fun buildMqttConnect(cid: String, username: String?, password: String?): ByteArray {
+        var flags = 0x02 // Clean session
+        val payloadParts = mutableListOf(encodeMqttStr(cid))
+        if (!username.isNullOrEmpty()) {
+            flags = flags or 0x80
+            payloadParts.add(encodeMqttStr(username))
+        }
+        if (!password.isNullOrEmpty()) {
+            flags = flags or 0x40
+            payloadParts.add(encodeMqttStr(password))
+        }
+        val vh = concatBytes(encodeMqttStr("MQTT"), byteArrayOf(0x04, flags.toByte(), 0x00, 0x3C))
+        val pl = concatBytes(*payloadParts.toTypedArray())
+        val rem = encodeVarInt(vh.size + pl.size)
+        return concatBytes(byteArrayOf(0x10), rem, vh, pl)
+    }
 
-          let activeTopic = null;
-          let localMeta = { name: 'Android Device', platform: 'Android App', versionCode: 2, versionName: '1.1.0' };
-          let brokers = [];
-          const peers = new Map();
-          const rtcSessions = new Map();
-          const seenIds = new Set();
-          const seenQueue = [];
-          let heartbeatTimer = null;
-          let pruneTimer = null;
-          let sendChain = Promise.resolve();
+    private fun buildMqttSubscribe(packetId: Int, topic: String): ByteArray {
+        val vh = byteArrayOf(((packetId shr 8) and 0xFF).toByte(), (packetId and 0xFF).toByte())
+        val pl = concatBytes(encodeMqttStr(topic), byteArrayOf(0x00))
+        val rem = encodeVarInt(vh.size + pl.size)
+        return concatBytes(byteArrayOf(0x82.toByte()), rem, vh, pl)
+    }
 
-          function encodeVarInt(n) {
-            const out = [];
-            do {
-              let b = n % 128;
-              n = Math.floor(n / 128);
-              if (n > 0) b |= 128;
-              out.push(b);
-            } while (n > 0);
-            return out;
-          }
-
-          function encodeStr(str) {
-            const bytes = encoder.encode(str);
-            const out = new Uint8Array(2 + bytes.length);
-            out[0] = (bytes.length >> 8) & 0xff;
-            out[1] = bytes.length & 0xff;
-            out.set(bytes, 2);
-            return out;
-          }
-
-          function concatBytes(parts) {
-            let total = 0;
-            for (let i = 0; i < parts.length; i++) total += parts[i].length;
-            const res = new Uint8Array(total);
-            let off = 0;
-            for (let i = 0; i < parts.length; i++) {
-              res.set(parts[i], off);
-              off += parts[i].length;
-            }
-            return res;
-          }
-
-          function buildConnect(cid) {
-            const vh = concatBytes([encodeStr('MQTT'), new Uint8Array([4, 2, 0, 60])]);
-            const pl = encodeStr(cid);
-            const rem = encodeVarInt(vh.length + pl.length);
-            return concatBytes([new Uint8Array([0x10].concat(rem)), vh, pl]);
-          }
-
-          function buildSubscribe(pid, topic) {
-            const vh = new Uint8Array([(pid >> 8) & 0xff, pid & 0xff]);
-            const pl = concatBytes([encodeStr(topic), new Uint8Array([0])]);
-            const rem = encodeVarInt(vh.length + pl.length);
-            return concatBytes([new Uint8Array([0x82].concat(rem)), vh, pl]);
-          }
-
-          function buildPublish(topic, text) {
-            const vh = encodeStr(topic);
-            const pl = encoder.encode(text);
-            const rem = encodeVarInt(vh.length + pl.length);
-            return concatBytes([new Uint8Array([0x30].concat(rem)), vh, pl]);
-          }
-
-          function bytesToBase64(bytes) {
-            let binary = '';
-            const step = 0x8000;
-            for (let i = 0; i < bytes.length; i += step) {
-              binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
-            }
-            return btoa(binary);
-          }
-
-          function base64ToBytes(b64) {
-            const binary = atob(b64);
-            const out = new Uint8Array(binary.length);
-            for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-            return out;
-          }
-
-          function packBinaryChunk(id, chunkBytes) {
-            const idBytes = encoder.encode(id);
-            const out = new Uint8Array(2 + idBytes.length + chunkBytes.byteLength);
-            out[0] = (idBytes.length >> 8) & 0xff;
-            out[1] = idBytes.length & 0xff;
-            out.set(idBytes, 2);
-            out.set(chunkBytes, 2 + idBytes.length);
-            return out;
-          }
-
-          function unpackBinaryChunk(ab) {
-            const view = new Uint8Array(ab);
-            if (view.byteLength < 3) return null;
-            const idLen = (view[0] << 8) | view[1];
-            if (2 + idLen > view.byteLength) return null;
-            return {
-              id: decoder.decode(view.subarray(2, 2 + idLen)),
-              chunk: view.subarray(2 + idLen)
-            };
-          }
-
-          function markSeen(mid) {
-            if (!mid) return false;
-            if (seenIds.has(mid)) return true;
-            seenIds.add(mid);
-            seenQueue.push(mid);
-            if (seenQueue.length > 600) {
-              const old = seenQueue.shift();
-              if (old) seenIds.delete(old);
-            }
-            return false;
-          }
-
-          function emitPeers() {
-            const list = [];
-            peers.forEach(function(p) {
-              list.push({
-                id: p.id,
-                name: p.name,
-                platform: p.platform,
-                transport: p.transport === 'p2p' ? 'P2P Direct' : 'Relay'
-              });
-            });
-            if (window.AndroidBridge) {
-              window.AndroidBridge.onPeersUpdated(JSON.stringify(list));
-            }
-          }
-
-          function publishSignal(body) {
-            if (!activeTopic) return;
-            const payload = JSON.stringify(Object.assign({}, body, {
-              from: clientId,
-              mid: clientId.slice(-5) + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6)
-            }));
-            const packet = buildPublish(activeTopic, payload);
-            for (let i = 0; i < brokers.length; i++) {
-              const b = brokers[i];
-              if (b.ready && b.ws && b.ws.readyState === 1) {
-                try { b.ws.send(packet); } catch (e) {}
-              }
-            }
-          }
-
-          function announceHello(targetId) {
-            publishSignal({
-              type: targetId ? 'hello-ack' : 'hello',
-              target: targetId || null,
-              name: localMeta.name,
-              platform: localMeta.platform,
-              versionCode: localMeta.versionCode,
-              versionName: localMeta.versionName
-            });
-          }
-
-          function closeRtc(peerId) {
-            const s = rtcSessions.get(peerId);
-            if (!s) return;
-            rtcSessions.delete(peerId);
-            try { if (s.dc) s.dc.close(); } catch (e) {}
-            try { s.pc.close(); } catch (e) {}
-          }
-
-          function wireDc(peerId, session, dc) {
-            dc.binaryType = 'arraybuffer';
-            session.dc = dc;
-            dc.onopen = function() {
-              const p = peers.get(peerId);
-              if (p) {
-                p.transport = 'p2p';
-                p.lastSeen = Date.now();
-                emitPeers();
-              }
-            };
-            dc.onclose = function() {
-              const p = peers.get(peerId);
-              if (p && p.transport === 'p2p') {
-                p.transport = 'relay';
-                emitPeers();
-              }
-            };
-            dc.onmessage = function(ev) {
-              const p = peers.get(peerId);
-              if (p) p.lastSeen = Date.now();
-              if (typeof ev.data === 'string') {
-                try {
-                  const m = JSON.parse(ev.data);
-                  if (m.t === 'file-meta' && m.meta) {
-                    const sender = (m.meta.senderName && String(m.meta.senderName).trim()) || (p ? p.name : 'PC Browser');
-                    window.AndroidBridge && window.AndroidBridge.onIncomingFileStart(
-                      String(m.meta.id),
-                      String(m.meta.name || 'file'),
-                      Number(m.meta.size || 0),
-                      String(m.meta.mime || 'application/octet-stream'),
-                      String(sender)
-                    );
-                  } else if (m.t === 'file-done' && m.id) {
-                    window.AndroidBridge && window.AndroidBridge.onIncomingFileDone(String(m.id));
-                  } else if (m.t === 'app-update' && m.apkUrl) {
-                    window.AndroidBridge && window.AndroidBridge.onAppUpdatePush(
-                      Number(m.versionCode || 0),
-                      String(m.versionName || ''),
-                      String(m.apkUrl)
-                    );
-                  }
-                } catch (e) {}
-              } else if (ev.data instanceof ArrayBuffer) {
-                const unpacked = unpackBinaryChunk(ev.data);
-                if (unpacked && window.AndroidBridge) {
-                  window.AndroidBridge.onIncomingFileChunk(String(unpacked.id), bytesToBase64(unpacked.chunk));
-                }
-              }
-            };
-          }
-
-          function createRtc(peerId) {
-            closeRtc(peerId);
-            const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
-            const session = { pc: pc, dc: null, pendingIce: [], remoteSet: false };
-            rtcSessions.set(peerId, session);
-            pc.onicecandidate = function(ev) {
-              if (ev.candidate && activeTopic) {
-                publishSignal({
-                  type: 'rtc-ice',
-                  target: peerId,
-                  candidate: ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate
-                });
-              }
-            };
-            pc.onconnectionstatechange = function() {
-              if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-                const p = peers.get(peerId);
-                if (p && p.transport === 'p2p') {
-                  p.transport = 'relay';
-                  emitPeers();
-                }
-              }
-            };
-            return session;
-          }
-
-          function initiateWebRtc(peerId) {
-            if (typeof RTCPeerConnection === 'undefined') return;
-            try {
-              const session = createRtc(peerId);
-              const dc = session.pc.createDataChannel('lanbridge', { ordered: true });
-              wireDc(peerId, session, dc);
-              session.pc.createOffer().then(function(offer) {
-                return session.pc.setLocalDescription(offer).then(function() {
-                  publishSignal({ type: 'rtc-offer', target: peerId, sdp: { type: offer.type, sdp: offer.sdp } });
-                });
-              }).catch(function() {});
-            } catch (e) {}
-          }
-
-          function handleOffer(peerId, sdp) {
-            if (typeof RTCPeerConnection === 'undefined') return;
-            try {
-              const session = createRtc(peerId);
-              session.pc.ondatachannel = function(ev) { wireDc(peerId, session, ev.channel); };
-              session.pc.setRemoteDescription(new RTCSessionDescription(sdp)).then(function() {
-                session.remoteSet = true;
-                while (session.pendingIce.length > 0) {
-                  session.pc.addIceCandidate(new RTCIceCandidate(session.pendingIce.shift())).catch(function() {});
-                }
-                return session.pc.createAnswer();
-              }).then(function(answer) {
-                return session.pc.setLocalDescription(answer).then(function() {
-                  publishSignal({ type: 'rtc-answer', target: peerId, sdp: { type: answer.type, sdp: answer.sdp } });
-                });
-              }).catch(function() {});
-            } catch (e) {}
-          }
-
-          function handleAnswer(peerId, sdp) {
-            const session = rtcSessions.get(peerId);
-            if (!session || session.pc.signalingState !== 'have-local-offer') return;
-            session.pc.setRemoteDescription(new RTCSessionDescription(sdp)).then(function() {
-              session.remoteSet = true;
-              while (session.pendingIce.length > 0) {
-                session.pc.addIceCandidate(new RTCIceCandidate(session.pendingIce.shift())).catch(function() {});
-              }
-            }).catch(function() {});
-          }
-
-          function handleIce(peerId, candidate) {
-            const session = rtcSessions.get(peerId);
-            if (!session) return;
-            if (!session.remoteSet) {
-              session.pendingIce.push(candidate);
-              return;
-            }
-            session.pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(function() {});
-          }
-
-          function handleSignal(raw) {
-            let msg;
-            try { msg = JSON.parse(raw); } catch (e) { return; }
-            if (!msg || !msg.from || msg.from === clientId) return;
-            if (msg.target && msg.target !== clientId) return;
-            if (msg.mid && markSeen(msg.mid)) return;
-
-            const peerId = String(msg.from);
-            const t = String(msg.type || '');
-
-            if (t === 'hello' || t === 'hello-ack') {
-              const prev = peers.get(peerId);
-              const rtc = rtcSessions.get(peerId);
-              const dcOpen = rtc && rtc.dc && rtc.dc.readyState === 'open';
-              peers.set(peerId, {
-                id: peerId,
-                name: (msg.name && String(msg.name).trim()) || (prev ? prev.name : 'PC Browser'),
-                platform: (msg.platform && String(msg.platform).trim()) || (prev ? prev.platform : 'Browser'),
-                transport: dcOpen ? 'p2p' : 'relay',
-                lastSeen: Date.now()
-              });
-              emitPeers();
-              if (t === 'hello') announceHello(peerId);
-              if (clientId < peerId) {
-                if (!rtc || rtc.pc.connectionState === 'failed' || rtc.pc.connectionState === 'closed') {
-                  initiateWebRtc(peerId);
-                }
-              }
-            } else if (t === 'leave') {
-              peers.delete(peerId);
-              closeRtc(peerId);
-              emitPeers();
-            } else if (t === 'rtc-offer' && msg.sdp) {
-              handleOffer(peerId, msg.sdp);
-            } else if (t === 'rtc-answer' && msg.sdp) {
-              handleAnswer(peerId, msg.sdp);
-            } else if (t === 'rtc-ice' && msg.candidate) {
-              handleIce(peerId, msg.candidate);
-            } else if (t === 'file-meta' && msg.meta) {
-              const p = peers.get(peerId);
-              if (p) p.lastSeen = Date.now();
-              const sender = (msg.meta.senderName && String(msg.meta.senderName).trim()) || (p ? p.name : 'PC Browser');
-              window.AndroidBridge && window.AndroidBridge.onIncomingFileStart(
-                String(msg.meta.id),
-                String(msg.meta.name || 'file'),
-                Number(msg.meta.size || 0),
-                String(msg.meta.mime || 'application/octet-stream'),
-                String(sender)
-              );
-            } else if (t === 'file-chunk' && msg.id && msg.b64) {
-              const p = peers.get(peerId);
-              if (p) p.lastSeen = Date.now();
-              window.AndroidBridge && window.AndroidBridge.onIncomingFileChunk(String(msg.id), String(msg.b64));
-            } else if (t === 'file-done' && msg.id) {
-              window.AndroidBridge && window.AndroidBridge.onIncomingFileDone(String(msg.id));
-            } else if (t === 'app-update' && msg.payload && msg.payload.apkUrl) {
-              window.AndroidBridge && window.AndroidBridge.onAppUpdatePush(
-                Number(msg.payload.versionCode || 0),
-                String(msg.payload.versionName || ''),
-                String(msg.payload.apkUrl)
-              );
-            }
-          }
-
-          function parseMqtt(broker, buf) {
-            let off = 0;
-            while (off < buf.length) {
-              if (off + 2 > buf.length) break;
-              const type = buf[off] >> 4;
-              const flags = buf[off] & 0x0f;
-              let mult = 1, len = 0, idx = off + 1, b = 0, incomplete = false;
-              do {
-                if (idx >= buf.length) { incomplete = true; break; }
-                b = buf[idx++];
-                len += (b & 127) * mult;
-                mult *= 128;
-              } while ((b & 128) !== 0);
-              if (incomplete || idx + len > buf.length) break;
-              const end = idx + len;
-              if (type === 2) {
-                broker.ready = true;
-                if (broker.ws && broker.ws.readyState === 1 && activeTopic) {
-                  broker.ws.send(buildSubscribe(1, activeTopic));
-                  broker.pingTimer = setInterval(function() {
-                    if (broker.ws && broker.ws.readyState === 1) {
-                      broker.ws.send(new Uint8Array([0xc0, 0x00]));
-                    }
-                  }, 22000);
-                  setTimeout(function() { announceHello(null); }, 100);
-                }
-              } else if (type === 3) {
-                const tLen = (buf[idx] << 8) | buf[idx + 1];
-                let pStart = idx + 2 + tLen;
-                const qos = (flags >> 1) & 3;
-                if (qos > 0) pStart += 2;
-                if (pStart <= end) {
-                  handleSignal(decoder.decode(buf.subarray(pStart, end)));
-                }
-              }
-              off = end;
-            }
-            return buf.subarray(off);
-          }
-
-          function openBroker(broker) {
-            if (!activeTopic) return;
-            clearTimeout(broker.reconnectTimer);
-            clearInterval(broker.pingTimer);
-            try { if (broker.ws) broker.ws.close(); } catch (e) {}
-            broker.ready = false;
-            broker.buffer = new Uint8Array(0);
-
-            try {
-              const ws = new WebSocket(broker.url, ['mqtt']);
-              ws.binaryType = 'arraybuffer';
-              broker.ws = ws;
-              ws.onopen = function() {
-                if (broker.ws !== ws) return;
-                const cid = 'lba-' + clientId.slice(-8) + '-' + Math.random().toString(36).slice(2, 6);
-                ws.send(buildConnect(cid));
-              };
-              ws.onmessage = function(ev) {
-                if (broker.ws !== ws) return;
-                broker.buffer = concatBytes([broker.buffer, new Uint8Array(ev.data)]);
-                broker.buffer = parseMqtt(broker, broker.buffer);
-              };
-              ws.onclose = function() {
-                if (broker.ws !== ws) return;
-                broker.ready = false;
-                clearInterval(broker.pingTimer);
-                if (activeTopic) {
-                  broker.reconnectTimer = setTimeout(function() { openBroker(broker); }, 2500);
-                }
-              };
-              ws.onerror = function() {
-                try { ws.close(); } catch (e) {}
-              };
-            } catch (e) {
-              if (activeTopic) {
-                broker.reconnectTimer = setTimeout(function() { openBroker(broker); }, 3000);
-              }
-            }
-          }
-
-          function sendDataToTargets(targetId, controlObj, binaryTransferId, b64Chunk) {
-            const targets = targetId ? (peers.has(targetId) ? [peers.get(targetId)] : []) : Array.from(peers.values());
-            for (let i = 0; i < targets.length; i++) {
-              const peer = targets[i];
-              const rtc = rtcSessions.get(peer.id);
-              const dcOpen = rtc && rtc.dc && rtc.dc.readyState === 'open';
-              if (dcOpen) {
-                if (binaryTransferId && b64Chunk) {
-                  rtc.dc.send(packBinaryChunk(binaryTransferId, base64ToBytes(b64Chunk)));
-                } else if (controlObj) {
-                  rtc.dc.send(JSON.stringify(controlObj));
-                }
-              } else {
-                if (binaryTransferId && b64Chunk) {
-                  publishSignal({ type: 'file-chunk', target: peer.id, id: binaryTransferId, b64: b64Chunk });
-                } else if (controlObj && controlObj.t === 'file-meta') {
-                  publishSignal({ type: 'file-meta', target: peer.id, meta: controlObj.meta });
-                } else if (controlObj && controlObj.t === 'file-done') {
-                  publishSignal({ type: 'file-done', target: peer.id, id: controlObj.id });
-                }
-              }
-            }
-          }
-
-          window.__lanbridgeSetName = function(newName) {
-            localMeta.name = newName || localMeta.name;
-            announceHello(null);
-          };
-
-          window.__lanbridgeReconnect = function() {
-            for (let i = 0; i < brokers.length; i++) {
-              if (!brokers[i].ready) openBroker(brokers[i]);
-            }
-            announceHello(null);
-          };
-
-          window.__lanbridgeLeave = function() {
-            clearInterval(heartbeatTimer);
-            clearInterval(pruneTimer);
-            publishSignal({ type: 'leave' });
-            activeTopic = null;
-            rtcSessions.forEach(function(_, id) { closeRtc(id); });
-            for (let i = 0; i < brokers.length; i++) {
-              clearTimeout(brokers[i].reconnectTimer);
-              clearInterval(brokers[i].pingTimer);
-              try { if (brokers[i].ws) brokers[i].ws.close(); } catch (e) {}
-            }
-            brokers = [];
-            peers.clear();
-            emitPeers();
-          };
-
-          window.__lanbridgeJoin = function(jsonStr) {
-            const cfg = JSON.parse(jsonStr);
-            window.__lanbridgeLeave();
-            localMeta = {
-              name: cfg.deviceName || 'Android App',
-              platform: 'Android App',
-              versionCode: cfg.versionCode || 2,
-              versionName: cfg.versionName || '1.1.0'
-            };
-            activeTopic = 'lanbridge/v2/' + String(cfg.roomId || '').trim().toUpperCase();
-            brokers = MQTT_BROKERS.map(function(url) {
-              return { url: url, ws: null, ready: false, buffer: new Uint8Array(0), reconnectTimer: null, pingTimer: null };
-            });
-            for (let i = 0; i < brokers.length; i++) openBroker(brokers[i]);
-
-            heartbeatTimer = setInterval(function() {
-              if (activeTopic) announceHello(null);
-            }, 12000);
-
-            pruneTimer = setInterval(function() {
-              const now = Date.now();
-              let changed = false;
-              peers.forEach(function(p, id) {
-                const rtc = rtcSessions.get(id);
-                const dcOpen = rtc && rtc.dc && rtc.dc.readyState === 'open';
-                if (!dcOpen && now - p.lastSeen > 45000) {
-                  peers.delete(id);
-                  closeRtc(id);
-                  changed = true;
-                }
-              });
-              if (changed) emitPeers();
-            }, 10000);
-
-            window.AndroidBridge && window.AndroidBridge.onStatus('Room ' + cfg.roomId + ' · Connecting to browser...');
-          };
-
-          window.__lanbridgeSendMeta = function(jsonStr) {
-            const m = JSON.parse(jsonStr);
-            sendChain = sendChain.then(function() {
-              sendDataToTargets(m.target || null, {
-                t: 'file-meta',
-                meta: { id: m.id, name: m.name, size: m.size, mime: m.mime, senderName: m.senderName || localMeta.name }
-              }, null, null);
-            }).catch(function() {});
-          };
-
-          window.__lanbridgeSendChunk = function(jsonStr) {
-            const c = JSON.parse(jsonStr);
-            sendChain = sendChain.then(function() {
-              sendDataToTargets(c.target || null, null, c.id, c.b64);
-            }).catch(function() {});
-          };
-
-          window.__lanbridgeSendDone = function(jsonStr) {
-            const d = JSON.parse(jsonStr);
-            sendChain = sendChain.then(function() {
-              sendDataToTargets(d.target || null, { t: 'file-done', id: d.id }, null, null);
-            }).catch(function() {});
-          };
-
-          if (window.AndroidBridge) {
-            window.AndroidBridge.onBridgeReady();
-          }
-        })();
-        </script>
-        </body>
-        </html>
-    """.trimIndent()
+    private fun buildMqttPublish(topic: String, text: String): ByteArray {
+        val vh = encodeMqttStr(topic)
+        val pl = text.toByteArray(Charsets.UTF_8)
+        val rem = encodeVarInt(vh.size + pl.size)
+        return concatBytes(byteArrayOf(0x30), rem, vh, pl)
+    }
 }

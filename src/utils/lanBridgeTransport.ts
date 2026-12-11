@@ -6,9 +6,16 @@
  * - Same-origin BroadcastChannel for instant local browser tab testing
  */
 
-export const MQTT_BROKERS = [
-  'wss://broker.emqx.io:8084/mqtt',
-  'wss://broker.hivemq.com:8884/mqtt',
+export interface MqttBrokerSpec {
+  url: string;
+  username?: string;
+  password?: string;
+}
+
+export const MQTT_BROKERS: MqttBrokerSpec[] = [
+  { url: 'wss://public.cloud.shiftr.io', username: 'public', password: 'public' },
+  { url: 'wss://broker.emqx.io:8084/mqtt' },
+  { url: 'wss://broker.hivemq.com:8884/mqtt' },
 ];
 
 export const ICE_SERVERS: RTCIceServer[] = [
@@ -85,9 +92,19 @@ function concatBytes(parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
   return res;
 }
 
-function buildMqttConnect(clientId: string): Uint8Array<ArrayBuffer> {
-  const vh = concatBytes([encodeMqttStr('MQTT'), new Uint8Array([4, 2, 0, 60])]);
-  const pl = encodeMqttStr(clientId);
+function buildMqttConnect(clientId: string, username?: string, password?: string): Uint8Array<ArrayBuffer> {
+  let flags = 0x02; // Clean session
+  const plParts: Uint8Array[] = [encodeMqttStr(clientId)];
+  if (username) {
+    flags |= 0x80;
+    plParts.push(encodeMqttStr(username));
+  }
+  if (password) {
+    flags |= 0x40;
+    plParts.push(encodeMqttStr(password));
+  }
+  const vh = concatBytes([encodeMqttStr('MQTT'), new Uint8Array([4, flags, 0, 60])]);
+  const pl = concatBytes(plParts);
   const rem = encodeVarInt(vh.length + pl.length);
   return concatBytes([new Uint8Array([0x10, ...rem]), vh, pl]);
 }
@@ -143,7 +160,7 @@ function unpackBinaryChunk(raw: ArrayBuffer): { id: string; chunk: Uint8Array } 
 }
 
 interface BrokerLink {
-  url: string;
+  spec: MqttBrokerSpec;
   ws: WebSocket | null;
   ready: boolean;
   buffer: Uint8Array;
@@ -192,11 +209,11 @@ export class LanBridgeTransport {
     this.connectBroadcastChannel();
     this.connectMqttBrokers();
 
-    // 12s keep-alive heartbeat (maintains 1+ hour session & retries WebRTC if needed)
+    // 8s keep-alive heartbeat (maintains 1+ hour session & ensures instant re-discovery)
     this.heartbeatTimer = window.setInterval(() => {
       if (this.destroyed) return;
       this.announceHello();
-    }, 12000);
+    }, 8000);
 
     // Prune stale peers that haven't sent heartbeat in 45s (if not actively open on P2P)
     this.pruneTimer = window.setInterval(() => {
@@ -495,8 +512,8 @@ export class LanBridgeTransport {
   }
 
   private connectMqttBrokers(): void {
-    this.brokers = MQTT_BROKERS.map((url) => ({
-      url,
+    this.brokers = MQTT_BROKERS.map((spec) => ({
+      spec,
       ws: null,
       ready: false,
       buffer: new Uint8Array(0),
@@ -527,14 +544,14 @@ export class LanBridgeTransport {
     broker.buffer = new Uint8Array(0);
 
     try {
-      const ws = new WebSocket(broker.url, ['mqtt']);
+      const ws = new WebSocket(broker.spec.url, ['mqtt']);
       ws.binaryType = 'arraybuffer';
       broker.ws = ws;
 
       ws.onopen = () => {
         if (this.destroyed || broker.ws !== ws) return;
         const cid = `lb-${this.clientId.slice(-10)}-${Math.random().toString(36).slice(2, 6)}`;
-        ws.send(buildMqttConnect(cid));
+        ws.send(buildMqttConnect(cid, broker.spec.username, broker.spec.password));
       };
 
       ws.onmessage = (ev) => {
@@ -595,9 +612,16 @@ export class LanBridgeTransport {
 
       const end = idx + len;
       if (type === 2) {
-        // CONNACK -> subscribe & immediately announce presence
-        broker.ready = true;
-        this.emitBrokerCount();
+        // CONNACK -> verify RC == 0, then subscribe
+        const rc = idx + 1 < end ? buf[idx + 1] : 1;
+        if (rc !== 0) {
+          try {
+            broker.ws?.close();
+          } catch {
+            // ignore
+          }
+          return new Uint8Array(0);
+        }
         if (broker.ws?.readyState === WebSocket.OPEN) {
           broker.ws.send(buildMqttSubscribe(1, this.topic));
           broker.pingTimer = window.setInterval(() => {
@@ -605,8 +629,18 @@ export class LanBridgeTransport {
               broker.ws.send(new Uint8Array([0xc0, 0x00]));
             }
           }, 22000);
-          window.setTimeout(() => this.announceHello(), 120);
         }
+      } else if (type === 9) {
+        // SUBACK -> subscription live, burst hello immediately!
+        broker.ready = true;
+        this.emitBrokerCount();
+        this.announceHello();
+        window.setTimeout(() => {
+          if (!this.destroyed) this.announceHello();
+        }, 1100);
+        window.setTimeout(() => {
+          if (!this.destroyed) this.announceHello();
+        }, 3100);
       } else if (type === 3) {
         // PUBLISH
         const tLen = (buf[idx] << 8) | buf[idx + 1];

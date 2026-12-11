@@ -22,8 +22,9 @@
   var DB_VERSION = 1;
 
   var MQTT_BROKERS = [
-    'wss://broker.emqx.io:8084/mqtt',
-    'wss://broker.hivemq.com:8884/mqtt',
+    { url: 'wss://public.cloud.shiftr.io', username: 'public', password: 'public' },
+    { url: 'wss://broker.emqx.io:8084/mqtt' },
+    { url: 'wss://broker.hivemq.com:8884/mqtt' },
   ];
   var ICE_SERVERS = [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -173,9 +174,19 @@
     return res;
   }
 
-  function buildMqttConnect(cid) {
-    var vh = concatBytes([encodeMqttStr('MQTT'), new Uint8Array([4, 2, 0, 60])]);
-    var pl = encodeMqttStr(cid);
+  function buildMqttConnect(cid, username, password) {
+    var flags = 2;
+    var plParts = [encodeMqttStr(cid)];
+    if (username) {
+      flags |= 0x80;
+      plParts.push(encodeMqttStr(username));
+    }
+    if (password) {
+      flags |= 0x40;
+      plParts.push(encodeMqttStr(password));
+    }
+    var vh = concatBytes([encodeMqttStr('MQTT'), new Uint8Array([4, flags, 0, 60])]);
+    var pl = concatBytes(plParts);
     var rem = encodeVarInt(vh.length + pl.length);
     return concatBytes([new Uint8Array([0x10].concat(rem)), vh, pl]);
   }
@@ -1110,8 +1121,13 @@
 
       var end = idx + len;
       if (type === 2) {
-        broker.ready = true;
-        renderSidebarAndHeader();
+        var rc = idx + 1 < end ? buf[idx + 1] : 1;
+        if (rc !== 0) {
+          try {
+            if (broker.ws) broker.ws.close();
+          } catch (e) {}
+          return new Uint8Array(0);
+        }
         if (broker.ws && broker.ws.readyState === 1 && state.topic) {
           broker.ws.send(buildMqttSubscribe(1, state.topic));
           broker.pingTimer = setInterval(function () {
@@ -1119,10 +1135,17 @@
               broker.ws.send(new Uint8Array([0xc0, 0x00]));
             }
           }, 22000);
-          setTimeout(function () {
-            announceHello(null);
-          }, 120);
         }
+      } else if (type === 9) {
+        broker.ready = true;
+        renderSidebarAndHeader();
+        announceHello(null);
+        setTimeout(function () {
+          if (state.topic) announceHello(null);
+        }, 1100);
+        setTimeout(function () {
+          if (state.topic) announceHello(null);
+        }, 3100);
       } else if (type === 3) {
         var tLen = (buf[idx] << 8) | buf[idx + 1];
         var pStart = idx + 2 + tLen;
@@ -1148,13 +1171,13 @@
     broker.buffer = new Uint8Array(0);
 
     try {
-      var ws = new WebSocket(broker.url, ['mqtt']);
+      var ws = new WebSocket(broker.spec.url, ['mqtt']);
       ws.binaryType = 'arraybuffer';
       broker.ws = ws;
       ws.onopen = function () {
         if (broker.ws !== ws) return;
         var cid = 'lbw-' + localClientId.slice(-8) + '-' + Math.random().toString(36).slice(2, 6);
-        ws.send(buildMqttConnect(cid));
+        ws.send(buildMqttConnect(cid, broker.spec.username, broker.spec.password));
       };
       ws.onmessage = function (ev) {
         if (broker.ws !== ws) return;
@@ -1264,8 +1287,8 @@
     }
     state.peers.clear();
     state.topic = 'lanbridge/v2/' + roomId;
-    state.brokers = MQTT_BROKERS.map(function (url) {
-      return { url: url, ws: null, ready: false, buffer: new Uint8Array(0), reconnectTimer: null, pingTimer: null };
+    state.brokers = MQTT_BROKERS.map(function (spec) {
+      return { spec: spec, ws: null, ready: false, buffer: new Uint8Array(0), reconnectTimer: null, pingTimer: null };
     });
 
     connectLocalBroadcastBridge(roomId);
@@ -1273,7 +1296,7 @@
 
     state.keepAliveTimer = setInterval(function () {
       if (state.topic) announceHello(null);
-    }, 12000);
+    }, 8000);
 
     state.pruneTimer = setInterval(function () {
       var now = Date.now();
@@ -1324,7 +1347,9 @@
       requestScreenWakeLock();
     } else {
       el.statusText.textContent =
-        openBrokers > 0 ? 'Room ' + state.roomId + ' · Ready for scan' : 'Connecting signaling...';
+        openBrokers > 0
+          ? 'Room ' + state.roomId + ' · Ready (' + openBrokers + '/' + MQTT_BROKERS.length + ')'
+          : 'Connecting signaling...';
       el.statusText.className = 'wa-status';
       el.emptyDevicesHint.hidden = false;
       el.bigQrHero.hidden = false;

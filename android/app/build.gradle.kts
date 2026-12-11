@@ -94,6 +94,9 @@ dependencies {
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
+    // Native OkHttp WebSocket for instant zero-WebView MQTT-over-WSS pairing & relay
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
     // CameraX for in-app QR scanning
     val cameraXVersion = "1.4.1"
     implementation("androidx.camera:camera-core:$cameraXVersion")
