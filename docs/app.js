@@ -74,6 +74,12 @@
     androidHandoff: document.getElementById('androidHandoff'),
     androidIntentBtn: document.getElementById('androidIntentBtn'),
     androidDirectApkBtn: document.getElementById('androidDirectApkBtn'),
+    androidPairOverlay: document.getElementById('androidPairOverlay'),
+    androidPairRoomCode: document.getElementById('androidPairRoomCode'),
+    androidPairOpenAppBtn: document.getElementById('androidPairOpenAppBtn'),
+    androidPairApkBtn: document.getElementById('androidPairApkBtn'),
+    androidPairApkVersion: document.getElementById('androidPairApkVersion'),
+    androidPairWebBtn: document.getElementById('androidPairWebBtn'),
     deviceSearchInput: document.getElementById('deviceSearchInput'),
     peerCountMeta: document.getElementById('peerCountMeta'),
     allCountLabel: document.getElementById('allCountLabel'),
@@ -128,6 +134,8 @@
     brokers: [],
     ntfySource: null,
     ntfyReady: false,
+    lastNtfyHelloAt: 0,
+    androidPairDeferred: false,
     bc: null,
     peers: new Map(),
     rtcSessions: new Map(),
@@ -203,11 +211,11 @@
     return concatBytes([new Uint8Array([0x82].concat(rem)), vh, pl]);
   }
 
-  function buildMqttPublish(topic, text) {
+  function buildMqttPublish(topic, text, retain) {
     var vh = encodeMqttStr(topic);
     var pl = textEncoder.encode(text);
     var rem = encodeVarInt(vh.length + pl.length);
-    return concatBytes([new Uint8Array([0x30].concat(rem)), vh, pl]);
+    return concatBytes([new Uint8Array([retain ? 0x31 : 0x30].concat(rem)), vh, pl]);
   }
 
   function bytesToBase64(bytes) {
@@ -669,12 +677,19 @@
         state.latestRelease = { versionCode: vCode, versionName: vName, apkUrl: apkUrl };
         el.apkLink.href = apkUrl;
         el.apkVersionLabel.textContent = 'v' + vName;
+        el.androidPairApkVersion.textContent = 'v' + vName;
         if (state.roomId) {
           drawAllQrCanvases(buildQrScanUrl(state.roomId));
-          el.androidIntentBtn.href = buildAndroidIntentUri(state.roomId);
+          var updatedIntent = buildAndroidIntentUri(state.roomId);
+          el.androidIntentBtn.href = updatedIntent;
           el.androidDirectApkBtn.href = apkUrl;
+          el.androidPairOpenAppBtn.href = updatedIntent;
+          el.androidPairApkBtn.href = apkUrl;
         }
         checkAllConnectedPeersForUpdates();
+        if (state.topic && !state.androidPairDeferred) {
+          announceHello(null);
+        }
         return state.latestRelease;
       })
       .catch(function () {
@@ -806,17 +821,25 @@
     var isAndroid = /Android/i.test(navigator.userAgent);
     var isPairScan = params.get('pair') === '1';
     var intentUri = buildAndroidIntentUri(roomId);
+    var apkUrl = state.latestRelease.apkUrl || getApkDownloadUrl();
     el.androidIntentBtn.href = intentUri;
-    el.androidDirectApkBtn.href = state.latestRelease.apkUrl || getApkDownloadUrl();
+    el.androidDirectApkBtn.href = apkUrl;
+    el.androidPairRoomCode.textContent = roomId;
+    el.androidPairOpenAppBtn.href = intentUri;
+    el.androidPairApkBtn.href = apkUrl;
+    el.androidPairApkVersion.textContent = 'v' + state.latestRelease.versionName;
 
     if (isAndroid) {
       el.androidHandoff.hidden = false;
       if (isPairScan) {
-        window.setTimeout(function () {
-          window.location.href = intentUri;
-        }, 350);
+        state.androidPairDeferred = true;
+        el.androidPairOverlay.hidden = false;
+        return true;
       }
     }
+    state.androidPairDeferred = false;
+    el.androidPairOverlay.hidden = true;
+    return false;
   }
 
   /* ===================== UPDATE PUSH ===================== */
@@ -827,10 +850,12 @@
 
   function pushUpdateToPeer(peer, silent) {
     if (!peer || peer.transport === 'local') return;
+    var repo = detectGitHubRepo();
     var payload = {
       versionCode: state.latestRelease.versionCode,
       versionName: state.latestRelease.versionName,
       apkUrl: state.latestRelease.apkUrl || getApkDownloadUrl(),
+      githubRepo: repo.user + '/' + repo.repo,
     };
     var rtc = state.rtcSessions.get(peer.id);
     if (rtc && rtc.dc && rtc.dc.readyState === 'open') {
@@ -838,7 +863,7 @@
         rtc.dc.send(JSON.stringify(Object.assign({ t: 'app-update' }, payload)));
       } catch (e) {}
     }
-    publishSignal({ type: 'app-update', target: peer.id, payload: payload });
+    publishSignal({ type: 'app-update', target: peer.id, payload: payload }, true, false);
     peer.updatePushed = true;
     if (!silent) showToast('Update v' + payload.versionName + ' pushed to ' + peer.name);
     renderSidebarAndHeader();
@@ -851,7 +876,20 @@
   }
 
   /* ===================== MQTT + HTTPS SSE + WEBRTC P2P + RELAY ENGINE ===================== */
-  function publishSignal(body, includeNtfy) {
+  function clearRetainedPresence() {
+    if (!state.topic) return;
+    var clearPacket = buildMqttPublish(state.topic + '/p/' + localClientId, '', true);
+    for (var i = 0; i < state.brokers.length; i++) {
+      var b = state.brokers[i];
+      if (b.ready && b.ws && b.ws.readyState === 1) {
+        try {
+          b.ws.send(clearPacket);
+        } catch (e) {}
+      }
+    }
+  }
+
+  function publishSignal(body, includeNtfy, retainPresence) {
     if (!state.topic) return;
     var sendOverNtfy = includeNtfy !== false;
     var packet = JSON.stringify(
@@ -860,12 +898,14 @@
         mid: localClientId.slice(-5) + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
       })
     );
-    var encoded = buildMqttPublish(state.topic, packet);
+    var encoded = buildMqttPublish(state.topic, packet, false);
+    var retainedEncoded = retainPresence ? buildMqttPublish(state.topic + '/p/' + localClientId, packet, true) : null;
     for (var i = 0; i < state.brokers.length; i++) {
       var b = state.brokers[i];
       if (b.ready && b.ws && b.ws.readyState === 1) {
         try {
           b.ws.send(encoded);
+          if (retainedEncoded) b.ws.send(retainedEncoded);
         } catch (e) {}
       }
     }
@@ -881,12 +921,27 @@
   }
 
   function announceHello(targetId) {
-    publishSignal({
-      type: targetId ? 'hello-ack' : 'hello',
-      target: targetId || null,
-      name: state.deviceName,
-      platform: navigator.platform || 'PC Browser',
-    });
+    var now = Date.now();
+    var sendNtfy = Boolean(targetId);
+    if (!targetId && now - state.lastNtfyHelloAt >= 4000) {
+      state.lastNtfyHelloAt = now;
+      sendNtfy = true;
+    }
+    var repo = detectGitHubRepo();
+    publishSignal(
+      {
+        type: targetId ? 'hello-ack' : 'hello',
+        target: targetId || null,
+        name: state.deviceName,
+        platform: navigator.platform || 'PC Browser',
+        latestVersionCode: state.latestRelease.versionCode,
+        latestVersionName: state.latestRelease.versionName,
+        apkUrl: state.latestRelease.apkUrl || getApkDownloadUrl(),
+        githubRepo: repo.user + '/' + repo.repo,
+      },
+      sendNtfy,
+      !targetId
+    );
     if (state.bc) {
       try {
         state.bc.postMessage({
@@ -1151,6 +1206,7 @@
         }
         if (broker.ws && broker.ws.readyState === 1 && state.topic) {
           broker.ws.send(buildMqttSubscribe(1, state.topic));
+          broker.ws.send(buildMqttSubscribe(2, state.topic + '/p/+'));
           broker.pingTimer = setInterval(function () {
             if (broker.ws && broker.ws.readyState === 1) {
               broker.ws.send(new Uint8Array([0xc0, 0x00]));
@@ -1158,15 +1214,17 @@
           }, 22000);
         }
       } else if (type === 9) {
-        broker.ready = true;
-        renderSidebarAndHeader();
-        announceHello(null);
-        setTimeout(function () {
-          if (state.topic) announceHello(null);
-        }, 1100);
-        setTimeout(function () {
-          if (state.topic) announceHello(null);
-        }, 3100);
+        if (!broker.ready) {
+          broker.ready = true;
+          renderSidebarAndHeader();
+          announceHello(null);
+          setTimeout(function () {
+            if (state.topic && state.peers.size === 0) announceHello(null);
+          }, 1200);
+          setTimeout(function () {
+            if (state.topic && state.peers.size === 0) announceHello(null);
+          }, 3200);
+        }
       } else if (type === 3) {
         var tLen = (buf[idx] << 8) | buf[idx + 1];
         var pStart = idx + 2 + tLen;
@@ -1340,7 +1398,10 @@
   function connectRoomBridge(roomId) {
     clearInterval(state.keepAliveTimer);
     clearInterval(state.pruneTimer);
-    if (state.topic) publishSignal({ type: 'leave' });
+    if (state.topic) {
+      clearRetainedPresence();
+      publishSignal({ type: 'leave' });
+    }
     if (state.ntfySource) {
       try {
         state.ntfySource.close();
@@ -1359,6 +1420,7 @@
       } catch (e) {}
     }
     state.peers.clear();
+    state.lastNtfyHelloAt = 0;
     state.topic = 'lanbridge/v2/' + roomId;
     state.ntfyTopic = 'lanbridge-v2-' + roomId;
     state.brokers = MQTT_BROKERS.map(function (spec) {
@@ -1369,9 +1431,14 @@
     connectNtfySse();
     for (var j = 0; j < state.brokers.length; j++) openBroker(state.brokers[j]);
 
+    var tickCount = 0;
     state.keepAliveTimer = setInterval(function () {
-      if (state.topic) announceHello(null);
-    }, 8000);
+      if (!state.topic) return;
+      tickCount++;
+      if (state.peers.size === 0 || tickCount % 2 === 0) {
+        announceHello(null);
+      }
+    }, 4500);
 
     state.pruneTimer = setInterval(function () {
       var now = Date.now();
@@ -1944,8 +2011,10 @@
     } catch (e) {}
 
     drawAllQrCanvases(buildQrScanUrl(roomId));
-    handleAndroidHandoff(roomId);
-    connectRoomBridge(roomId);
+    var deferredForAndroidApp = handleAndroidHandoff(roomId);
+    if (!deferredForAndroidApp) {
+      connectRoomBridge(roomId);
+    }
   }
 
   function copyPairingLink() {
@@ -1976,6 +2045,11 @@
 
     el.openSettingsBtn.addEventListener('click', function () {
       setSettingsOpen(true);
+    });
+    el.androidPairWebBtn.addEventListener('click', function () {
+      state.androidPairDeferred = false;
+      el.androidPairOverlay.hidden = true;
+      connectRoomBridge(state.roomId);
     });
     el.headerSettingsBtn.addEventListener('click', function () {
       setSettingsOpen(true);
@@ -2152,6 +2226,7 @@
       announceHello(null);
     });
     window.addEventListener('beforeunload', function () {
+      clearRetainedPresence();
       publishSignal({ type: 'leave' });
       if (state.bc) {
         try {

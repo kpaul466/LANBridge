@@ -647,15 +647,22 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         versionCode: rel.versionCode,
         versionName: rel.versionName,
         apkUrl: rel.apkUrl,
+        githubRepo: `${githubUser}/${githubRepo}`,
       });
       transportRef.current.markPeerUpdatePushed(peer.id);
       onNotify(`Update v${rel.versionName} pushed to ${peer.name}`);
     },
-    [onNotify]
+    [onNotify, githubUser, githubRepo]
   );
 
-  // Check if newly fetched GitHub release should push update to already-connected outdated Android peers
+  // Keep transport release advertisement in sync & push updates to already-connected outdated Android peers
   useEffect(() => {
+    transportRef.current?.updateReleaseInfo({
+      versionCode: latestRelease.versionCode,
+      versionName: latestRelease.versionName,
+      apkUrl: latestRelease.apkUrl,
+      githubRepo: `${githubUser}/${githubRepo}`,
+    });
     peers.forEach((peer) => {
       if (
         peer.transport !== 'local' &&
@@ -666,7 +673,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         pushUpdateToPeer(peer);
       }
     });
-  }, [latestRelease, peers, pushUpdateToPeer]);
+  }, [latestRelease, peers, pushUpdateToPeer, githubUser, githubRepo]);
 
   // Core room connection: Dual-Broker MQTT-over-WSS + Native WebRTC P2P + Relay Fallback + BroadcastChannel
   useEffect(() => {
@@ -785,6 +792,12 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     );
 
     transportRef.current = transport;
+    transport.updateReleaseInfo({
+      versionCode: latestReleaseRef.current.versionCode,
+      versionName: latestReleaseRef.current.versionName,
+      apkUrl: latestReleaseRef.current.apkUrl,
+      githubRepo: `${githubUser}/${githubRepo}`,
+    });
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {

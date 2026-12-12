@@ -117,11 +117,11 @@ function buildMqttSubscribe(packetId: number, topic: string): Uint8Array<ArrayBu
   return concatBytes([new Uint8Array([0x82, ...rem]), vh, pl]);
 }
 
-function buildMqttPublish(topic: string, text: string): Uint8Array<ArrayBuffer> {
+function buildMqttPublish(topic: string, text: string, retain = false): Uint8Array<ArrayBuffer> {
   const vh = encodeMqttStr(topic);
   const pl = textEncoder.encode(text);
   const rem = encodeVarInt(vh.length + pl.length);
-  return concatBytes([new Uint8Array([0x30, ...rem]), vh, pl]);
+  return concatBytes([new Uint8Array([retain ? 0x31 : 0x30, ...rem]), vh, pl]);
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -189,6 +189,13 @@ export class LanBridgeTransport {
   private brokers: BrokerLink[] = [];
   private ntfySource: EventSource | null = null;
   private ntfyReady = false;
+  private lastNtfyHelloAt = 0;
+  private latestReleaseInfo: {
+    versionCode: number;
+    versionName: string;
+    apkUrl: string;
+    githubRepo?: string;
+  } | null = null;
   private bc: BroadcastChannel | null = null;
   private peers = new Map<string, BridgePeer>();
   private rtcSessions = new Map<string, RtcSession>();
@@ -215,11 +222,15 @@ export class LanBridgeTransport {
     this.connectNtfySse();
     this.connectMqttBrokers();
 
-    // 8s keep-alive heartbeat (maintains 1+ hour session & ensures instant re-discovery)
+    // Fast 4.5s heartbeat while waiting for phone, relaxes to 9s once paired
+    let tickCount = 0;
     this.heartbeatTimer = window.setInterval(() => {
       if (this.destroyed) return;
-      this.announceHello();
-    }, 8000);
+      tickCount += 1;
+      if (this.peers.size === 0 || tickCount % 2 === 0) {
+        this.announceHello();
+      }
+    }, 4500);
 
     // Prune stale peers that haven't sent heartbeat in 45s (if not actively open on P2P)
     this.pruneTimer = window.setInterval(() => {
@@ -242,6 +253,18 @@ export class LanBridgeTransport {
   public updateLocalName(name: string): void {
     this.localName = name;
     this.announceHello();
+  }
+
+  public updateReleaseInfo(info: {
+    versionCode: number;
+    versionName: string;
+    apkUrl: string;
+    githubRepo?: string;
+  }): void {
+    this.latestReleaseInfo = info;
+    if (!this.destroyed) {
+      this.announceHello();
+    }
   }
 
   public reconnectNow(): void {
@@ -267,7 +290,7 @@ export class LanBridgeTransport {
 
   public sendUpdatePush(
     peerId: string,
-    payload: { versionCode: number; versionName: string; apkUrl: string }
+    payload: { versionCode: number; versionName: string; apkUrl: string; githubRepo?: string }
   ): void {
     const rtc = this.rtcSessions.get(peerId);
     if (rtc?.dc?.readyState === 'open') {
@@ -277,7 +300,7 @@ export class LanBridgeTransport {
         // fall through to signaling
       }
     }
-    this.publishSignal({ type: 'app-update', target: peerId, payload });
+    this.publishSignal({ type: 'app-update', target: peerId, payload }, true, false);
   }
 
   public async sendFile(
@@ -407,6 +430,7 @@ export class LanBridgeTransport {
     if (this.heartbeatTimer !== null) window.clearInterval(this.heartbeatTimer);
     if (this.pruneTimer !== null) window.clearInterval(this.pruneTimer);
 
+    this.clearRetainedPresence();
     this.publishSignal({ type: 'leave' });
     if (this.bc) {
       try {
@@ -697,6 +721,7 @@ export class LanBridgeTransport {
         }
         if (broker.ws?.readyState === WebSocket.OPEN) {
           broker.ws.send(buildMqttSubscribe(1, this.topic));
+          broker.ws.send(buildMqttSubscribe(2, `${this.topic}/p/+`));
           broker.pingTimer = window.setInterval(() => {
             if (broker.ws?.readyState === WebSocket.OPEN) {
               broker.ws.send(new Uint8Array([0xc0, 0x00]));
@@ -705,15 +730,17 @@ export class LanBridgeTransport {
         }
       } else if (type === 9) {
         // SUBACK -> subscription live, burst hello immediately!
-        broker.ready = true;
-        this.emitBrokerCount();
-        this.announceHello();
-        window.setTimeout(() => {
-          if (!this.destroyed) this.announceHello();
-        }, 1100);
-        window.setTimeout(() => {
-          if (!this.destroyed) this.announceHello();
-        }, 3100);
+        if (!broker.ready) {
+          broker.ready = true;
+          this.emitBrokerCount();
+          this.announceHello();
+          window.setTimeout(() => {
+            if (!this.destroyed && this.peers.size === 0) this.announceHello();
+          }, 1200);
+          window.setTimeout(() => {
+            if (!this.destroyed && this.peers.size === 0) this.announceHello();
+          }, 3200);
+        }
       } else if (type === 3) {
         // PUBLISH
         const tLen = (buf[idx] << 8) | buf[idx + 1];
@@ -730,17 +757,38 @@ export class LanBridgeTransport {
     return buf.subarray(off);
   }
 
-  private publishSignal(body: Record<string, unknown>, includeNtfy = true): void {
+  private clearRetainedPresence(): void {
+    const clearPacket = buildMqttPublish(`${this.topic}/p/${this.clientId}`, '', true);
+    for (const broker of this.brokers) {
+      if (broker.ready && broker.ws?.readyState === WebSocket.OPEN) {
+        try {
+          broker.ws.send(clearPacket);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private publishSignal(
+    body: Record<string, unknown>,
+    includeNtfy = true,
+    retainPresence = false
+  ): void {
     const packet = JSON.stringify({
       ...body,
       from: this.clientId,
       mid: `${this.clientId.slice(-5)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     });
-    const encoded = buildMqttPublish(this.topic, packet);
+    const encoded = buildMqttPublish(this.topic, packet, false);
+    const retainedEncoded = retainPresence
+      ? buildMqttPublish(`${this.topic}/p/${this.clientId}`, packet, true)
+      : null;
     for (const broker of this.brokers) {
       if (broker.ready && broker.ws?.readyState === WebSocket.OPEN) {
         try {
           broker.ws.send(encoded);
+          if (retainedEncoded) broker.ws.send(retainedEncoded);
         } catch {
           // ignore
         }
@@ -756,12 +804,31 @@ export class LanBridgeTransport {
   }
 
   private announceHello(targetId?: string): void {
-    this.publishSignal({
-      type: targetId ? 'hello-ack' : 'hello',
-      target: targetId || null,
-      name: this.localName,
-      platform: this.localPlatform,
-    });
+    const now = Date.now();
+    let sendNtfy = Boolean(targetId);
+    if (!targetId && now - this.lastNtfyHelloAt >= 4000) {
+      this.lastNtfyHelloAt = now;
+      sendNtfy = true;
+    }
+    const rel = this.latestReleaseInfo;
+    this.publishSignal(
+      {
+        type: targetId ? 'hello-ack' : 'hello',
+        target: targetId || null,
+        name: this.localName,
+        platform: this.localPlatform,
+        ...(rel
+          ? {
+              latestVersionCode: rel.versionCode,
+              latestVersionName: rel.versionName,
+              apkUrl: rel.apkUrl,
+              githubRepo: rel.githubRepo,
+            }
+          : {}),
+      },
+      sendNtfy,
+      !targetId
+    );
     if (this.bc) {
       try {
         this.bc.postMessage({

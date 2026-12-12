@@ -14,7 +14,7 @@
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="./style.css?v=20261212" />
+    <link rel="stylesheet" href="./style.css?v=20261212b" />
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
   </head>
   <body>
@@ -406,8 +406,35 @@
       </aside>
     </div>
 
+    <!-- ANDROID CAMERA QR SCAN HANDOFF OVERLAY -->
+    <div id="androidPairOverlay" class="android-pair-overlay" hidden>
+      <div class="android-pair-card" role="dialog" aria-modal="true" aria-label="Pair with LANBridge App">
+        <span class="wa-brand-mark android-pair-mark">LB</span>
+        <span class="wa-big-qr-kicker mono">QR PAIRING DETECTED</span>
+        <h2 class="android-pair-title">Connect &amp; Update LANBridge</h2>
+        <p class="android-pair-sub">
+          Tap below to open the LANBridge Android app, automatically check for the latest APK update, and link with your PC for 1 hour.
+        </p>
+        <div class="android-pair-room-pill">
+          <span class="wa-room-label">ROOM CODE</span>
+          <strong id="androidPairRoomCode" class="wa-hero-room-code mono">--------</strong>
+        </div>
+        <div class="android-pair-actions">
+          <a id="androidPairOpenAppBtn" class="btn btn--primary android-pair-cta" href="#">
+            Open LANBridge App &amp; Connect
+          </a>
+          <a id="androidPairApkBtn" class="btn btn--cyan android-pair-cta" href="#" download>
+            Download / Update APK <span id="androidPairApkVersion" class="mono">v1.1.0</span>
+          </a>
+          <button id="androidPairWebBtn" type="button" class="wa-link-btn android-pair-web-link">
+            Continue in Mobile Browser instead
+          </button>
+        </div>
+      </div>
+    </div>
+
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <script src="./app.js?v=20261212"></script>
+    <script src="./app.js?v=20261212b"></script>
   </body>
 </html>

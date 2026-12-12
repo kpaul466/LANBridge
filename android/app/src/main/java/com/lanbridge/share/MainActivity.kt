@@ -148,13 +148,14 @@ class MainActivity : ComponentActivity() {
             context = this,
             initialDeviceName = discoveryEngine.friendlyDeviceName,
             transferManager = transferManager,
-            onUpdatePushReceived = { versionCode, versionName, apkUrl ->
+            onUpdatePushReceived = { versionCode, versionName, apkUrl, githubRepo ->
                 updateManager.checkAndPushUpdate(
-                    githubRepo = null,
+                    githubRepo = githubRepo ?: updateManager.getSavedGitHubRepo(),
                     advertisedVersionCode = versionCode,
                     advertisedVersionName = versionName,
                     advertisedApkUrl = apkUrl,
-                    autoDownload = true
+                    autoDownload = true,
+                    forceRecheck = false
                 )
             }
         )
@@ -256,11 +257,12 @@ class MainActivity : ComponentActivity() {
         webBridgeEngine.connectToRoom(room, forceReconnect = true)
         LanBridgeSessionService.startSession(this, room)
         updateManager.checkAndPushUpdate(
-            githubRepo = payload.githubRepo,
+            githubRepo = payload.githubRepo ?: updateManager.getSavedGitHubRepo(),
             advertisedVersionCode = payload.latestVersionCode,
             advertisedVersionName = payload.latestVersionName,
             advertisedApkUrl = payload.apkUrl,
-            autoDownload = true
+            autoDownload = true,
+            forceRecheck = true
         )
     }
 
@@ -944,20 +946,44 @@ private fun LanBridgeRootScreen(
                         }
                     }
 
-                    // App Version & Local DB Info Card
+                    // App Version & Update Check Card
                     item {
                         GlassCard {
-                            Text(
-                                text = "LANBridge App",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = TextPrimary
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Version v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) · Local SQLite DB: ${transfers.size} records · Notifications enabled on send & receive.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = TextSecondary
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "LANBridge App",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = TextPrimary
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = "Version v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) · Local SQLite DB: ${transfers.size} records · Auto-checks updates on QR scan.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = TextSecondary
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    updateManager.checkAndPushUpdate(
+                                        githubRepo = updateManager.getSavedGitHubRepo(),
+                                        advertisedVersionCode = null,
+                                        advertisedVersionName = null,
+                                        advertisedApkUrl = null,
+                                        autoDownload = true,
+                                        forceRecheck = true
+                                    )
+                                },
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Check for App Update", color = ElectricCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
                 }
@@ -1441,8 +1467,8 @@ private fun AppUpdateBannerCard(
                 Text(
                     text = when (state.status) {
                         UpdateStateStatus.CHECKING -> "Checking for App Updates..."
-                        UpdateStateStatus.AVAILABLE -> "Update Available · v${state.latestVersionName}"
-                        UpdateStateStatus.DOWNLOADING -> "Downloading Update v${state.latestVersionName} (${state.progressPercent}%)"
+                        UpdateStateStatus.UPDATE_AVAILABLE -> "Update Available · v${state.latestVersionName}"
+                        UpdateStateStatus.DOWNLOADING -> "Downloading Update v${state.latestVersionName} (${state.downloadProgress}%)"
                         UpdateStateStatus.READY_TO_INSTALL -> "Update Ready · v${state.latestVersionName}"
                         UpdateStateStatus.ERROR -> "Update Check Failed"
                         else -> "Up to date"
@@ -1452,7 +1478,7 @@ private fun AppUpdateBannerCard(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = state.message.ifBlank {
+                    text = state.message.orEmpty().ifBlank {
                         "Installed v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) -> Latest v${state.latestVersionName}"
                     },
                     style = MaterialTheme.typography.bodyMedium,
@@ -1474,7 +1500,7 @@ private fun AppUpdateBannerCard(
         if (state.status == UpdateStateStatus.DOWNLOADING) {
             Spacer(modifier = Modifier.height(10.dp))
             LinearProgressIndicator(
-                progress = { state.progressPercent / 100f },
+                progress = { state.downloadProgress / 100f },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(6.dp)
@@ -1484,7 +1510,7 @@ private fun AppUpdateBannerCard(
             )
         }
 
-        if (state.status == UpdateStateStatus.AVAILABLE || state.status == UpdateStateStatus.READY_TO_INSTALL) {
+        if (state.status == UpdateStateStatus.UPDATE_AVAILABLE || state.status == UpdateStateStatus.READY_TO_INSTALL) {
             Spacer(modifier = Modifier.height(12.dp))
             Button(
                 onClick = if (state.status == UpdateStateStatus.READY_TO_INSTALL) onInstallNow else onDownloadNow,
@@ -1874,7 +1900,7 @@ private fun TransferHistoryRow(record: TransferRecord) {
                     )
                     Text(
                         text = if (record.direction == TransferDirection.RECEIVED) {
-                            "From: ${record.peerName} · ${formatBytes(record.fileSize)} · ${record.savedLocation}"
+                            "From: ${record.peerName} · ${formatBytes(record.fileSize)} · ${record.savedLocation ?: "Downloads/LANBridge"}"
                         } else {
                             "To: ${record.peerName} · ${formatBytes(record.fileSize)} · ${String.format(Locale.US, "%.2f", record.speedMbps)} MB/s"
                         },

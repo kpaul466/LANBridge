@@ -61,27 +61,37 @@ jobs:
           fi
           chmod +x ./gradlew
 
+      - name: Restore Persistent Signing Keystore Cache
+        if: ${{ env.HAS_SECRET_KEYSTORE != 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/lanbridge-signing
+          key: lanbridge-signing-keystore-v1
+
       - name: Prepare Signing Keystore
         shell: bash
         run: |
-          KEYSTORE_PATH="${RUNNER_TEMP}/lanbridge-signing.jks"
+          mkdir -p "${RUNNER_TEMP}/lanbridge-signing"
+          KEYSTORE_PATH="${RUNNER_TEMP}/lanbridge-signing/lanbridge-signing.jks"
           if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
             echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > "${KEYSTORE_PATH}"
             echo "LANBRIDGE_KEYSTORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
             echo "LANBRIDGE_KEY_ALIAS=${{ secrets.KEY_ALIAS }}" >> "$GITHUB_ENV"
             echo "LANBRIDGE_KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}" >> "$GITHUB_ENV"
           else
-            keytool -genkeypair \
-              -v \
-              -keystore "${KEYSTORE_PATH}" \
-              -storetype PKCS12 \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -alias lanbridge \
-              -storepass lanbridge-release \
-              -keypass lanbridge-release \
-              -dname "CN=LANBridge, OU=Mobile, O=LANBridge, L=Local, S=NA, C=US"
+            if [ ! -f "${KEYSTORE_PATH}" ]; then
+              keytool -genkeypair \
+                -v \
+                -keystore "${KEYSTORE_PATH}" \
+                -storetype PKCS12 \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -alias lanbridge \
+                -storepass lanbridge-release \
+                -keypass lanbridge-release \
+                -dname "CN=LANBridge, OU=Mobile, O=LANBridge, L=Local, S=NA, C=US"
+            fi
             echo "LANBRIDGE_KEYSTORE_PASSWORD=lanbridge-release" >> "$GITHUB_ENV"
             echo "LANBRIDGE_KEY_ALIAS=lanbridge" >> "$GITHUB_ENV"
             echo "LANBRIDGE_KEY_PASSWORD=lanbridge-release" >> "$GITHUB_ENV"

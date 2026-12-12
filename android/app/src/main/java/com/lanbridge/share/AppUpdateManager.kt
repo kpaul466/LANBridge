@@ -54,6 +54,7 @@ class AppUpdateManager(context: Context) {
     }
 
     private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("lanbridge_prefs", Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _state = MutableStateFlow(AppUpdateState())
@@ -61,8 +62,12 @@ class AppUpdateManager(context: Context) {
 
     private var lastAutoPushedVersionCode: Int = -1
 
+    fun getSavedGitHubRepo(): String? {
+        return prefs.getString("last_github_repo", null)?.takeIf { it.contains("/") }
+    }
+
     /**
-     * Triggered immediately after scanning a QR code or receiving a WebRTC update push.
+     * Triggered immediately after scanning a QR code or receiving a browser update push.
      * Checks installed BuildConfig.VERSION_CODE against both the scanned payload and GitHub Releases.
      */
     fun checkAndPushUpdate(
@@ -70,14 +75,21 @@ class AppUpdateManager(context: Context) {
         advertisedVersionCode: Int?,
         advertisedVersionName: String?,
         advertisedApkUrl: String?,
-        autoDownload: Boolean = true
+        autoDownload: Boolean = true,
+        forceRecheck: Boolean = false
     ) {
         scope.launch {
+            val cleanRepo = githubRepo?.trim()?.takeIf { it.contains("/") && it != "lanbridge-dev/lanbridge-share" }
+            if (cleanRepo != null) {
+                prefs.edit().putString("last_github_repo", cleanRepo).apply()
+            }
+            val effectiveRepo = cleanRepo ?: getSavedGitHubRepo()
+
             val installedCode = BuildConfig.VERSION_CODE
             var resolvedCode = advertisedVersionCode ?: installedCode
             var resolvedName = advertisedVersionName?.takeIf { it.isNotBlank() } ?: BuildConfig.VERSION_NAME
             var resolvedApkUrl = advertisedApkUrl?.takeIf { it.startsWith("https://") }
-                ?: githubRepo?.takeIf { it.contains("/") }?.let {
+                ?: effectiveRepo?.let {
                     "https://github.com/$it/releases/latest/download/app-release.apk"
                 }
 
@@ -86,9 +98,9 @@ class AppUpdateManager(context: Context) {
                 message = "Checking installed v${BuildConfig.VERSION_NAME} against latest release..."
             )
 
-            // Query GitHub Releases API & version.json if repo is known for authoritative version info
-            if (!githubRepo.isNullOrBlank() && githubRepo.contains("/")) {
-                val remote = fetchLatestReleaseFromGitHub(githubRepo)
+            // Query GitHub Releases version.json & API if repo is known for authoritative version info
+            if (!effectiveRepo.isNullOrBlank()) {
+                val remote = fetchLatestReleaseFromGitHub(effectiveRepo)
                 if (remote != null && remote.versionCode >= resolvedCode) {
                     resolvedCode = remote.versionCode
                     resolvedName = remote.versionName
@@ -97,6 +109,26 @@ class AppUpdateManager(context: Context) {
             }
 
             if (resolvedCode > installedCode && !resolvedApkUrl.isNullOrBlank()) {
+                val cachedApk = File(File(appContext.cacheDir, "updates"), "lanbridge-update-v$resolvedCode.apk")
+                if (cachedApk.exists() && cachedApk.length() > 100_000L) {
+                    _state.value = AppUpdateState(
+                        status = UpdateStateStatus.READY_TO_INSTALL,
+                        installedVersionCode = installedCode,
+                        installedVersionName = BuildConfig.VERSION_NAME,
+                        latestVersionCode = resolvedCode,
+                        latestVersionName = resolvedName,
+                        apkUrl = resolvedApkUrl,
+                        downloadProgress = 100,
+                        downloadedApkPath = cachedApk.absolutePath,
+                        message = "LANBridge v$resolvedName ready to install (installed v${BuildConfig.VERSION_NAME})"
+                    )
+                    if (autoDownload && (forceRecheck || lastAutoPushedVersionCode != resolvedCode)) {
+                        lastAutoPushedVersionCode = resolvedCode
+                        launchApkInstaller(cachedApk.absolutePath)
+                    }
+                    return@launch
+                }
+
                 _state.value = AppUpdateState(
                     status = UpdateStateStatus.UPDATE_AVAILABLE,
                     installedVersionCode = installedCode,
@@ -108,7 +140,7 @@ class AppUpdateManager(context: Context) {
                     message = "Update v$resolvedName available (installed v${BuildConfig.VERSION_NAME})"
                 )
 
-                if (autoDownload && lastAutoPushedVersionCode != resolvedCode) {
+                if (autoDownload && (forceRecheck || lastAutoPushedVersionCode != resolvedCode)) {
                     lastAutoPushedVersionCode = resolvedCode
                     downloadAndInstallUpdate(resolvedApkUrl, resolvedCode, resolvedName)
                 }

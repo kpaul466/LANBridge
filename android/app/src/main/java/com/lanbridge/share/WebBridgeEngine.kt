@@ -69,7 +69,7 @@ class WebBridgeEngine(
     context: Context,
     initialDeviceName: String,
     private val transferManager: SocketTransferManager,
-    private val onUpdatePushReceived: (versionCode: Int, versionName: String, apkUrl: String) -> Unit
+    private val onUpdatePushReceived: (versionCode: Int, versionName: String, apkUrl: String, githubRepo: String?) -> Unit
 ) {
     companion object {
         private const val TAG = "WebBridgeEngine"
@@ -124,6 +124,9 @@ class WebBridgeEngine(
     @Volatile
     private var activeNtfyCall: Call? = null
 
+    @Volatile
+    private var lastNtfyHelloMillis: Long = 0L
+
     private val brokerConnections = mutableListOf<BrokerConnection>()
     private val peersMap = ConcurrentHashMap<String, WebPeerDevice>()
     private val incomingHandles = ConcurrentHashMap<String, SocketTransferManager.ExternalReceiveHandle>()
@@ -171,7 +174,7 @@ class WebBridgeEngine(
 
         heartbeatJob = ioScope.launch {
             while (isActive && activeTopic != null) {
-                delay(8_000)
+                delay(if (peersMap.isEmpty()) 4_500L else 10_000L)
                 announceHello(null)
             }
         }
@@ -267,6 +270,7 @@ class WebBridgeEngine(
 
     private fun teardownConnectionsLocked(sendLeave: Boolean) {
         if (sendLeave && activeTopic != null) {
+            runCatching { clearRetainedPresenceLocked() }
             runCatching { publishSignal(JSONObject().put("type", "leave"), includeNtfy = true) }
         }
         heartbeatJob?.cancel()
@@ -487,6 +491,7 @@ class WebBridgeEngine(
                         return ByteArray(0)
                     }
                     ws.send(buildMqttSubscribe(1, topic).toByteString())
+                    ws.send(buildMqttSubscribe(2, "$topic/p/+").toByteString())
                     conn.pingJob?.cancel()
                     conn.pingJob = ioScope.launch {
                         while (isActive && conn.ws === ws) {
@@ -496,14 +501,16 @@ class WebBridgeEngine(
                     }
                 }
                 9 -> {
-                    conn.subscribed = true
-                    emitPeersAndStatus()
-                    ioScope.launch {
-                        announceHello(null)
-                        delay(1_100)
-                        if (activeTopic == topic) announceHello(null)
-                        delay(2_000)
-                        if (activeTopic == topic) announceHello(null)
+                    if (!conn.subscribed) {
+                        conn.subscribed = true
+                        emitPeersAndStatus()
+                        ioScope.launch {
+                            announceHello(null)
+                            delay(1_200)
+                            if (activeTopic == topic && peersMap.isEmpty()) announceHello(null)
+                            delay(2_200)
+                            if (activeTopic == topic && peersMap.isEmpty()) announceHello(null)
+                        }
                     }
                 }
                 3 -> {
@@ -551,6 +558,14 @@ class WebBridgeEngine(
                 emitPeersAndStatus()
                 if (type == "hello") {
                     announceHello(peerId)
+                }
+                // If PC browser advertises a newer APK release inside hello/hello-ack, check/update immediately!
+                val advCode = msg.optInt("latestVersionCode", 0)
+                val advName = msg.optString("latestVersionName", "")
+                val advApkUrl = msg.optString("apkUrl", "")
+                val advRepo = msg.optString("githubRepo", "").takeIf { it.contains("/") }
+                if (advCode > BuildConfig.VERSION_CODE && advApkUrl.startsWith("https://")) {
+                    onUpdatePushReceived(advCode, advName, advApkUrl, advRepo)
                 }
             }
             "leave" -> {
@@ -606,8 +621,9 @@ class WebBridgeEngine(
                 val vCode = payload.optInt("versionCode", 0)
                 val vName = payload.optString("versionName", "")
                 val apkUrl = payload.optString("apkUrl", "")
+                val ghRepo = payload.optString("githubRepo", "").takeIf { it.contains("/") }
                 if (apkUrl.startsWith("https://")) {
-                    onUpdatePushReceived(vCode, vName, apkUrl)
+                    onUpdatePushReceived(vCode, vName, apkUrl, ghRepo)
                 }
             }
         }
@@ -649,17 +665,39 @@ class WebBridgeEngine(
         return synchronized(this) { brokerConnections.any { it.subscribed } }
     }
 
-    private fun publishSignal(body: JSONObject, includeNtfy: Boolean = true) {
+    private fun clearRetainedPresenceLocked() {
+        val topic = activeTopic ?: return
+        val clearPacket = buildMqttPublish("$topic/p/$clientId", "", retain = true).toByteString()
+        for (conn in brokerConnections) {
+            if (conn.subscribed) {
+                conn.ws?.send(clearPacket)
+            }
+        }
+    }
+
+    private fun publishSignal(
+        body: JSONObject,
+        includeNtfy: Boolean = true,
+        retainPresence: Boolean = false
+    ) {
         val topic = activeTopic ?: return
         body.put("from", clientId)
         body.put("mid", "${clientId.takeLast(5)}-${System.currentTimeMillis().toString(36)}-${UUID.randomUUID().toString().take(4)}")
         val jsonText = body.toString()
-        val packet = buildMqttPublish(topic, jsonText).toByteString()
+        val packet = buildMqttPublish(topic, jsonText, retain = false).toByteString()
+        val retainedPacket = if (retainPresence) {
+            buildMqttPublish("$topic/p/$clientId", jsonText, retain = true).toByteString()
+        } else {
+            null
+        }
 
         val snapshot = synchronized(this) { brokerConnections.toList() }
         for (conn in snapshot) {
             if (conn.subscribed) {
                 conn.ws?.send(packet)
+                if (retainedPacket != null) {
+                    conn.ws?.send(retainedPacket)
+                }
             }
         }
         if (includeNtfy) {
@@ -668,6 +706,15 @@ class WebBridgeEngine(
     }
 
     private fun announceHello(targetId: String?) {
+        val now = System.currentTimeMillis()
+        val sendNtfy = if (targetId != null) {
+            true
+        } else if (now - lastNtfyHelloMillis >= 4_000L) {
+            lastNtfyHelloMillis = now
+            true
+        } else {
+            false
+        }
         val payload = JSONObject().apply {
             put("type", if (targetId != null) "hello-ack" else "hello")
             if (targetId != null) put("target", targetId)
@@ -676,7 +723,7 @@ class WebBridgeEngine(
             put("versionCode", BuildConfig.VERSION_CODE)
             put("versionName", BuildConfig.VERSION_NAME)
         }
-        publishSignal(payload, includeNtfy = true)
+        publishSignal(payload, includeNtfy = sendNtfy, retainPresence = targetId == null)
     }
 
     private fun emitPeersAndStatus() {
@@ -861,10 +908,11 @@ class WebBridgeEngine(
         return concatBytes(byteArrayOf(0x82.toByte()), rem, vh, pl)
     }
 
-    private fun buildMqttPublish(topic: String, text: String): ByteArray {
+    private fun buildMqttPublish(topic: String, text: String, retain: Boolean = false): ByteArray {
         val vh = encodeMqttStr(topic)
         val pl = text.toByteArray(Charsets.UTF_8)
         val rem = encodeVarInt(vh.size + pl.size)
-        return concatBytes(byteArrayOf(0x30), rem, vh, pl)
+        val headerByte = if (retain) 0x31.toByte() else 0x30.toByte()
+        return concatBytes(byteArrayOf(headerByte), rem, vh, pl)
     }
 }
