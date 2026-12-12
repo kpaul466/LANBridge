@@ -333,6 +333,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   const [liveSpeedMbps, setLiveSpeedMbps] = useState<number>(0);
   const [isDragging, setIsDragging] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [roomJoinDraft, setRoomJoinDraft] = useState('');
   const [userDraft, setUserDraft] = useState(githubUser);
   const [repoDraft, setRepoDraft] = useState(githubRepo);
   const [latestRelease, setLatestRelease] = useState({
@@ -883,6 +884,20 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     onNotify(`New QR room ${fresh}`);
   };
 
+  const handleJoinRoomCode = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = sanitizeRoomCode(roomJoinDraft);
+    if (cleaned.length < 4) {
+      onNotify('Enter at least 4 characters for the room code');
+      return;
+    }
+    setRoomId(cleaned);
+    setRoomJoinDraft('');
+    setSessionExpiresAt(saveOneHourSession(cleaned, true));
+    setShowSettingsDrawer(false);
+    onNotify(`Joined room ${cleaned}`);
+  };
+
   const handleReconnectNow = () => {
     transportRef.current?.reconnectNow();
     onNotify('Reconnecting signaling & peers...');
@@ -978,7 +993,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                 {peers.length > 0
                   ? `${peers.length} ${peers.length === 1 ? 'device' : 'devices'} detected · ${remainingMinutes}m`
                   : brokerCount > 0
-                    ? `Room ${roomId} · Ready (${brokerCount}/3)`
+                    ? `Room ${roomId} · Ready (${brokerCount}/4)`
                     : `Room ${roomId} · Connecting...`}
               </div>
             </div>
@@ -1786,7 +1801,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                   <div className="flex justify-between">
                     <span className="text-slate-500">Signaling Relays</span>
                     <span className={brokerCount > 0 ? 'text-emerald-400' : 'text-amber-400'}>
-                      {brokerCount}/3 connected
+                      {brokerCount}/4 connected
                     </span>
                   </div>
                   <div className="flex justify-between">
@@ -1798,7 +1813,23 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                     <span>{remainingMinutes} min remaining</span>
                   </div>
                 </div>
-                <div className="mt-3 flex gap-2">
+                <form onSubmit={handleJoinRoomCode} className="mt-3 flex items-center gap-2">
+                  <input
+                    type="text"
+                    maxLength={16}
+                    value={roomJoinDraft}
+                    onChange={(e) => setRoomJoinDraft(e.target.value.toUpperCase())}
+                    placeholder="Join room code (e.g. A7K2M9XP)"
+                    className="h-9 min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-[#090D16] px-2.5 font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-100 placeholder:normal-case placeholder:tracking-normal placeholder:text-slate-500 outline-none focus:border-sky-400/60"
+                  />
+                  <button
+                    type="submit"
+                    className="h-9 shrink-0 rounded-lg border border-sky-400/35 bg-sky-400/15 px-3 text-xs font-bold text-sky-300 hover:bg-sky-400/25"
+                  >
+                    Join
+                  </button>
+                </form>
+                <div className="mt-2.5 flex gap-2">
                   <button
                     type="button"
                     onClick={handleReconnectNow}
@@ -1814,6 +1845,9 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                     New QR
                   </button>
                 </div>
+                <p className="mt-2 font-mono text-[10px] text-slate-500">
+                  Bridge v2.2 · MQTT WSS + HTTPS SSE replay
+                </p>
               </div>
 
               {/* 4. GitHub APK Target */}

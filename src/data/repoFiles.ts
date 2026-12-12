@@ -77,7 +77,7 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'docs/app.js',
     category: 'GitHub Pages Web',
     language: 'javascript',
-    summary: 'Dual-broker MQTT-WSS + native WebRTC P2P + relay fallback, instant "1 device detected" auto-hide QR, IndexedDB, PC folder picker, and Settings drawer.',
+    summary: '4-relay bridge (HTTPS SSE with 60s replay + 3 MQTT-WSS brokers) + native WebRTC P2P, instant "1 device detected" auto-hide QR, IndexedDB, PC folder picker, and Settings drawer.',
     content: docsAppJs,
   },
   {
@@ -168,7 +168,7 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'android/app/src/main/java/com/lanbridge/share/WebBridgeEngine.kt',
     category: 'Android Kotlin & Compose',
     language: 'kotlin',
-    summary: '100% native Kotlin OkHttp WebSocket + MQTT 3.1.1 bridge (zero WebView) across 3 WSS brokers including port-443 shiftr.io with SUBACK-gated instant discovery.',
+    summary: '100% native Kotlin OkHttp 4-relay bridge (plain HTTPS SSE with 60s replay + 3 MQTT-WSS brokers, zero WebView) with ordered single-thread incoming file writer.',
     content: webBridgeEngineKt,
   },
   {

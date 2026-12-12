@@ -1,10 +1,10 @@
 /**
- * LANBridge Static GitHub Pages Portal — Zero-Dependency Instant P2P Bridge
- * - Dual-broker MQTT-over-WSS (broker.emqx.io + broker.hivemq.com) for instant (<300ms) detection
- * - Automatic Native WebRTC P2P upgrade (RTCPeerConnection + RTCDataChannel) + seamless WSS relay fallback
+ * LANBridge Static GitHub Pages Portal — Zero-Dependency Multi-Channel Instant P2P Bridge (v2.2)
+ * - 4 Parallel Relays: Plain HTTPS SSE (ntfy.sh with 60s replay) + 3 MQTT-over-WSS brokers (shiftr, emqx, hivemq)
+ * - Automatic Native WebRTC P2P upgrade (RTCPeerConnection + RTCDataChannel) + seamless MQTT/HTTPS relay fallback
  * - Immediate "1 device detected" browser response & auto-hide of right-side big QR
- * - PC Settings menu drawer (Device Name, PC Output Folder / Auto Downloads, Connection, IndexedDB, APK)
- * - 1-hour persistent session hold + 12s keep-alive heartbeat + WakeLock
+ * - PC Settings menu drawer (Device Name, PC Output Folder / Auto Downloads, Join Room, Connection, IndexedDB, APK)
+ * - 1-hour persistent session hold + 8s keep-alive heartbeat + WakeLock
  */
 
 (function () {
@@ -49,6 +49,8 @@
     settingsChooseFolderBtn: document.getElementById('settingsChooseFolderBtn'),
     settingsResetFolderBtn: document.getElementById('settingsResetFolderBtn'),
     settingsConnectionText: document.getElementById('settingsConnectionText'),
+    joinRoomForm: document.getElementById('joinRoomForm'),
+    joinRoomInput: document.getElementById('joinRoomInput'),
     settingsReconnectBtn: document.getElementById('settingsReconnectBtn'),
     settingsNewRoomBtn: document.getElementById('settingsNewRoomBtn'),
     settingsDbText: document.getElementById('settingsDbText'),
@@ -113,6 +115,7 @@
   var state = {
     roomId: '',
     topic: '',
+    ntfyTopic: '',
     sessionExpiresAt: 0,
     deviceName: loadDeviceName(),
     latestRelease: {
@@ -123,6 +126,8 @@
     db: null,
     outputDirHandle: null,
     brokers: [],
+    ntfySource: null,
+    ntfyReady: false,
     bc: null,
     peers: new Map(),
     rtcSessions: new Map(),
@@ -316,10 +321,16 @@
     updateSessionTimerUi();
   }
 
-  function updateSessionTimerUi() {
-    var openBrokers = state.brokers.filter(function (b) {
+  function getOpenRelayCount() {
+    var openMqtt = state.brokers.filter(function (b) {
       return b.ready;
     }).length;
+    return openMqtt + (state.ntfyReady ? 1 : 0);
+  }
+
+  function updateSessionTimerUi() {
+    var openRelays = getOpenRelayCount();
+    var totalRelays = MQTT_BROKERS.length + 1;
     var remainingMs = Math.max(0, state.sessionExpiresAt - Date.now());
     var mins = Math.max(1, Math.ceil(remainingMs / 60000));
 
@@ -327,9 +338,9 @@
       'Room ' +
       state.roomId +
       ' · ' +
-      openBrokers +
+      openRelays +
       '/' +
-      MQTT_BROKERS.length +
+      totalRelays +
       ' relays · ' +
       state.peers.size +
       ' connected' +
@@ -839,9 +850,10 @@
     });
   }
 
-  /* ===================== MQTT + WEBRTC P2P + RELAY ENGINE ===================== */
-  function publishSignal(body) {
+  /* ===================== MQTT + HTTPS SSE + WEBRTC P2P + RELAY ENGINE ===================== */
+  function publishSignal(body, includeNtfy) {
     if (!state.topic) return;
+    var sendOverNtfy = includeNtfy !== false;
     var packet = JSON.stringify(
       Object.assign({}, body, {
         from: localClientId,
@@ -856,6 +868,15 @@
           b.ws.send(encoded);
         } catch (e) {}
       }
+    }
+    // Simple CORS POST to ntfy.sh (NO custom headers -> zero preflight, works over port 443)
+    if (sendOverNtfy && state.ntfyTopic && textEncoder.encode(packet).byteLength <= 3800) {
+      try {
+        fetch('https://ntfy.sh/' + state.ntfyTopic, {
+          method: 'POST',
+          body: packet,
+        }).catch(function () {});
+      } catch (e) {}
     }
   }
 
@@ -1271,10 +1292,62 @@
     });
   }
 
+  function connectNtfySse() {
+    if (state.ntfySource) {
+      try {
+        state.ntfySource.close();
+      } catch (e) {}
+      state.ntfySource = null;
+    }
+    state.ntfyReady = false;
+    if (!state.ntfyTopic || typeof EventSource === 'undefined') return;
+
+    try {
+      // ?since=60s immediately replays recent Android hello packets so neither side waits!
+      var es = new EventSource('https://ntfy.sh/' + state.ntfyTopic + '/sse?since=60s');
+      state.ntfySource = es;
+
+      es.onopen = function () {
+        if (state.ntfySource !== es) return;
+        state.ntfyReady = true;
+        renderSidebarAndHeader();
+        announceHello(null);
+        setTimeout(function () {
+          if (state.topic) announceHello(null);
+        }, 1200);
+      };
+
+      es.onmessage = function (ev) {
+        if (state.ntfySource !== es) return;
+        try {
+          var envelope = JSON.parse(String(ev.data || ''));
+          if (envelope && envelope.event === 'message' && typeof envelope.message === 'string') {
+            handleSignalPayload(envelope.message);
+          }
+        } catch (e) {}
+      };
+
+      es.onerror = function () {
+        if (state.ntfySource !== es) return;
+        state.ntfyReady = false;
+        renderSidebarAndHeader();
+      };
+    } catch (e) {
+      state.ntfyReady = false;
+    }
+  }
+
   function connectRoomBridge(roomId) {
     clearInterval(state.keepAliveTimer);
     clearInterval(state.pruneTimer);
     if (state.topic) publishSignal({ type: 'leave' });
+    if (state.ntfySource) {
+      try {
+        state.ntfySource.close();
+      } catch (e) {}
+      state.ntfySource = null;
+      state.ntfyReady = false;
+    }
     state.rtcSessions.forEach(function (_, id) {
       closeRtcSession(id);
     });
@@ -1287,11 +1360,13 @@
     }
     state.peers.clear();
     state.topic = 'lanbridge/v2/' + roomId;
+    state.ntfyTopic = 'lanbridge-v2-' + roomId;
     state.brokers = MQTT_BROKERS.map(function (spec) {
       return { spec: spec, ws: null, ready: false, buffer: new Uint8Array(0), reconnectTimer: null, pingTimer: null };
     });
 
     connectLocalBroadcastBridge(roomId);
+    connectNtfySse();
     for (var j = 0; j < state.brokers.length; j++) openBroker(state.brokers[j]);
 
     state.keepAliveTimer = setInterval(function () {
@@ -1324,9 +1399,8 @@
       state.selectedTargetId = null;
     }
 
-    var openBrokers = state.brokers.filter(function (b) {
-      return b.ready;
-    }).length;
+    var openRelays = getOpenRelayCount();
+    var totalRelays = MQTT_BROKERS.length + 1;
 
     el.peerCountMeta.textContent = count + (count === 1 ? ' detected' : ' detected');
     el.allCountLabel.textContent = count + ' online';
@@ -1347,8 +1421,8 @@
       requestScreenWakeLock();
     } else {
       el.statusText.textContent =
-        openBrokers > 0
-          ? 'Room ' + state.roomId + ' · Ready (' + openBrokers + '/' + MQTT_BROKERS.length + ')'
+        openRelays > 0
+          ? 'Room ' + state.roomId + ' · Ready (' + openRelays + '/' + totalRelays + ')'
           : 'Connecting signaling...';
       el.statusText.className = 'wa-status';
       el.emptyDevicesHint.hidden = false;
@@ -1768,7 +1842,11 @@
         publishSignal({ type: 'file-meta', target: p.id, meta: metaPayload });
       });
 
-      var chunkSize = relayTargets.length > 0 ? 24 * 1024 : 64 * 1024;
+      var hasMqttBroker = state.brokers.some(function (b) {
+        return b.ready;
+      });
+      var useHttpsChunkFallback = relayTargets.length > 0 && !hasMqttBroker;
+      var chunkSize = useHttpsChunkFallback ? 2048 : relayTargets.length > 0 ? 24 * 1024 : 64 * 1024;
       var startedAt = performance.now();
       var offset = 0;
       while (offset < item.file.size) {
@@ -1793,10 +1871,10 @@
         if (relayTargets.length > 0) {
           var b64 = bytesToBase64(chunk);
           relayTargets.forEach(function (p) {
-            publishSignal({ type: 'file-chunk', target: p.id, id: item.id, b64: b64 });
+            publishSignal({ type: 'file-chunk', target: p.id, id: item.id, b64: b64 }, useHttpsChunkFallback);
           });
           await new Promise(function (r) {
-            setTimeout(r, 18);
+            setTimeout(r, useHttpsChunkFallback ? 45 : 18);
           });
         }
 
@@ -1932,7 +2010,22 @@
       setSettingsOpen(false);
       showToast('New QR room generated');
     });
+    el.joinRoomForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var cleaned = sanitizeRoomCode(el.joinRoomInput.value);
+      if (cleaned.length < 4) {
+        showToast('Enter at least 4 characters for the room code');
+        return;
+      }
+      el.joinRoomInput.value = '';
+      setRoom(cleaned, true);
+      setSettingsOpen(false);
+      showToast('Joined room ' + cleaned);
+    });
     el.settingsReconnectBtn.addEventListener('click', function () {
+      if (!state.ntfySource || state.ntfySource.readyState === 2) {
+        connectNtfySse();
+      }
       for (var i = 0; i < state.brokers.length; i++) {
         if (!state.brokers[i].ready) openBroker(state.brokers[i]);
       }
@@ -2050,6 +2143,9 @@
       }
     });
     window.addEventListener('online', function () {
+      if (!state.ntfySource || state.ntfySource.readyState === 2) {
+        connectNtfySse();
+      }
       for (var i = 0; i < state.brokers.length; i++) {
         if (!state.brokers[i].ready) openBroker(state.brokers[i]);
       }

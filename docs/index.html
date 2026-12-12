@@ -14,7 +14,7 @@
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="./style.css?v=20261212" />
     <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
   </head>
   <body>
@@ -355,6 +355,17 @@
           <section class="settings-card">
             <div class="wa-field-label">Connection &amp; 1-Hour Keep-Alive</div>
             <p id="settingsConnectionText" class="settings-value mono">Connecting signaling...</p>
+            <form id="joinRoomForm" class="wa-device-name-form">
+              <input
+                id="joinRoomInput"
+                type="text"
+                maxlength="16"
+                class="wa-name-input mono"
+                placeholder="Join room code..."
+                autocomplete="off"
+              />
+              <button type="submit" class="btn btn--cyan btn--sm">Join</button>
+            </form>
             <div class="settings-btn-row">
               <button id="settingsReconnectBtn" type="button" class="btn btn--cyan btn--sm">
                 Reconnect Now
@@ -363,6 +374,7 @@
                 New QR Room
               </button>
             </div>
+            <p class="settings-hint mono">Bridge v2.2 · MQTT WSS + HTTPS SSE replay</p>
           </section>
 
           <!-- Local Database -->
@@ -396,6 +408,6 @@
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <script src="./app.js"></script>
+    <script src="./app.js?v=20261212"></script>
   </body>
 </html>

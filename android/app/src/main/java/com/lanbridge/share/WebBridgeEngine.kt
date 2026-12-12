@@ -17,8 +17,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -26,7 +30,10 @@ import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStreamReader
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -49,11 +56,14 @@ private data class MqttBrokerSpec(
 )
 
 /**
- * 100% Native Kotlin OkHttp WebSocket + MQTT 3.1.1 Bridge Engine (ZERO WebView!).
- * - Runs natively on Dispatchers.IO so it NEVER suspends when detached, switching apps, or screen locked
- * - Connects simultaneously to 3 verified WSS brokers (including standard Port 443 shiftr.io for firewall bypass)
- * - Gates presence announcements on MQTT SUBACK with an instant burst (0ms / 1.1s / 3.1s) + 8s keep-alive
- * - Streams incoming and outgoing files natively via Kotlin streams directly to SocketTransferManager
+ * 100% Native Kotlin OkHttp Multi-Channel Bridge Engine (ZERO WebView!):
+ * - Runs natively on Dispatchers.IO so it NEVER suspends when switching apps or locking screen
+ * - Parallel Transports (4 total relays):
+ *   1) HTTPS SSE Relay (https://ntfy.sh/lanbridge-v2-<ROOM>/json?since=60s) -> Port 443 plain HTTPS with 60s instant replay!
+ *   2) MQTT-WSS Port 443 (wss://public.cloud.shiftr.io)
+ *   3) MQTT-WSS Port 8084 (wss://broker.emqx.io:8084/mqtt)
+ *   4) MQTT-WSS Port 8884 (wss://broker.hivemq.com:8884/mqtt)
+ * - Strictly ordered single-thread incoming file writer prevents chunk races on multi-file transfers
  */
 class WebBridgeEngine(
     context: Context,
@@ -63,7 +73,9 @@ class WebBridgeEngine(
 ) {
     companion object {
         private const val TAG = "WebBridgeEngine"
-        private const val OUTGOING_CHUNK_BYTES = 24 * 1024
+        private const val MQTT_CHUNK_BYTES = 24 * 1024
+        private const val HTTPS_FALLBACK_CHUNK_BYTES = 2048
+        private val PLAIN_TEXT = "text/plain; charset=utf-8".toMediaType()
 
         // Identical broker list shared with docs/app.js and src/utils/lanBridgeTransport.ts
         private val BROKER_SPECS = listOf(
@@ -103,11 +115,21 @@ class WebBridgeEngine(
     @Volatile
     private var activeTopic: String? = null
 
+    @Volatile
+    private var activeNtfyTopic: String? = null
+
+    @Volatile
+    private var ntfyConnected: Boolean = false
+
+    @Volatile
+    private var activeNtfyCall: Call? = null
+
     private val brokerConnections = mutableListOf<BrokerConnection>()
     private val peersMap = ConcurrentHashMap<String, WebPeerDevice>()
     private val incomingHandles = ConcurrentHashMap<String, SocketTransferManager.ExternalReceiveHandle>()
     private val seenMsgIds = Collections.synchronizedSet(LinkedHashSet<String>())
 
+    private var ntfyStreamJob: Job? = null
     private var heartbeatJob: Job? = null
     private var pruneJob: Job? = null
 
@@ -122,7 +144,7 @@ class WebBridgeEngine(
         val cleanRoom = roomId.trim().uppercase()
         if (cleanRoom.isBlank()) return
 
-        if (!forceReconnect && activeRoomId == cleanRoom && brokerConnections.isNotEmpty()) {
+        if (!forceReconnect && activeRoomId == cleanRoom && (brokerConnections.isNotEmpty() || ntfyStreamJob != null)) {
             reconnectActiveRoom()
             return
         }
@@ -131,10 +153,16 @@ class WebBridgeEngine(
 
         activeRoomId = cleanRoom
         activeTopic = "lanbridge/v2/$cleanRoom"
+        activeNtfyTopic = "lanbridge-v2-$cleanRoom"
+        ntfyConnected = false
         peersMap.clear()
         _webPeers.value = emptyList()
         _connectionState.value = "Room $cleanRoom · Connecting to relays..."
 
+        // 1. Start HTTPS SSE relay with 60-second instant replay (works through every firewall/proxy!)
+        startNtfyStream(cleanRoom)
+
+        // 2. Start 3 MQTT-over-WSS relays in parallel
         BROKER_SPECS.forEach { spec ->
             val conn = BrokerConnection(spec)
             brokerConnections.add(conn)
@@ -169,9 +197,12 @@ class WebBridgeEngine(
     @Synchronized
     fun reconnectActiveRoom() {
         val room = activeRoomId ?: return
-        if (brokerConnections.isEmpty()) {
+        if (brokerConnections.isEmpty() && ntfyStreamJob == null) {
             connectToRoom(room, forceReconnect = true)
             return
+        }
+        if (ntfyStreamJob?.isActive != true) {
+            startNtfyStream(room)
         }
         brokerConnections.forEach { conn ->
             if (!conn.subscribed || conn.ws == null) {
@@ -192,6 +223,8 @@ class WebBridgeEngine(
         teardownConnectionsLocked(sendLeave = true)
         activeRoomId = null
         activeTopic = null
+        activeNtfyTopic = null
+        ntfyConnected = false
         peersMap.clear()
         _webPeers.value = emptyList()
         _connectionState.value = "Idle"
@@ -208,7 +241,7 @@ class WebBridgeEngine(
 
         ioScope.launch {
             for (uri in uris) {
-                streamUriOverMqtt(targetPeerId, peerLabel, uri)
+                streamUriOverBridge(targetPeerId, peerLabel, uri)
             }
         }
     }
@@ -222,6 +255,8 @@ class WebBridgeEngine(
             teardownConnectionsLocked(sendLeave = true)
             activeRoomId = null
             activeTopic = null
+            activeNtfyTopic = null
+            ntfyConnected = false
         }
         ioScope.cancel()
         incomingWriteScope.cancel()
@@ -232,30 +267,118 @@ class WebBridgeEngine(
 
     private fun teardownConnectionsLocked(sendLeave: Boolean) {
         if (sendLeave && activeTopic != null) {
-            runCatching { publishSignal(JSONObject().put("type", "leave")) }
+            runCatching { publishSignal(JSONObject().put("type", "leave"), includeNtfy = true) }
         }
         heartbeatJob?.cancel()
         heartbeatJob = null
         pruneJob?.cancel()
         pruneJob = null
+        ntfyStreamJob?.cancel()
+        ntfyStreamJob = null
+        runCatching { activeNtfyCall?.cancel() }
+        activeNtfyCall = null
+        ntfyConnected = false
 
         brokerConnections.forEach { conn ->
-            conn.reconnectJob?.cancel()
-            conn.pingJob?.cancel()
-            conn.subscribed = false
-            runCatching { conn.ws?.close(1000, "disconnect") }
-            conn.ws = null
+            synchronized(conn) {
+                conn.reconnectJob?.cancel()
+                conn.pingJob?.cancel()
+                conn.subscribed = false
+                runCatching { conn.ws?.close(1000, "disconnect") }
+                conn.ws = null
+            }
         }
         brokerConnections.clear()
     }
 
+    /* ===================== HTTPS SSE STREAM (NTFY.SH WITH 60S REPLAY) ===================== */
+    private fun startNtfyStream(room: String) {
+        ntfyStreamJob?.cancel()
+        runCatching { activeNtfyCall?.cancel() }
+        val expectedNtfyTopic = "lanbridge-v2-$room"
+
+        ntfyStreamJob = ioScope.launch {
+            while (isActive && activeNtfyTopic == expectedNtfyTopic) {
+                try {
+                    val req = Request.Builder()
+                        .url("https://ntfy.sh/$expectedNtfyTopic/json?since=60s")
+                        .header("Accept", "application/x-ndjson")
+                        .build()
+                    val call = httpClient.newCall(req)
+                    activeNtfyCall = call
+                    call.execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            throw IOException("ntfy HTTP ${resp.code}")
+                        }
+                        val body = resp.body ?: throw IOException("Empty ntfy body")
+                        ntfyConnected = true
+                        emitPeersAndStatus()
+
+                        // Immediately announce presence over HTTPS + MQTT
+                        ioScope.launch {
+                            announceHello(null)
+                            delay(1_200)
+                            if (activeNtfyTopic == expectedNtfyTopic) announceHello(null)
+                        }
+
+                        BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
+                            while (isActive && activeNtfyTopic == expectedNtfyTopic) {
+                                val line = reader.readLine() ?: break
+                                if (line.isBlank()) continue
+                                val envelope = runCatching { JSONObject(line) }.getOrNull() ?: continue
+                                if (envelope.optString("event") == "message") {
+                                    val inner = envelope.optString("message", "")
+                                    if (inner.isNotBlank()) {
+                                        handleSignalJson(inner)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (isActive && activeNtfyTopic == expectedNtfyTopic) {
+                        Log.w(TAG, "HTTPS SSE stream reconnect: ${e.message}")
+                    }
+                } finally {
+                    ntfyConnected = false
+                    emitPeersAndStatus()
+                }
+                if (isActive && activeNtfyTopic == expectedNtfyTopic) {
+                    delay(2_500)
+                }
+            }
+        }
+    }
+
+    private fun postToNtfy(jsonPayload: String) {
+        val topic = activeNtfyTopic ?: return
+        // ntfy.sh plain message limit is 4096 bytes
+        if (jsonPayload.toByteArray(Charsets.UTF_8).size > 3800) return
+        val req = Request.Builder()
+            .url("https://ntfy.sh/$topic")
+            .post(jsonPayload.toRequestBody(PLAIN_TEXT))
+            .build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                // Silent; MQTT relays run in parallel
+            }
+            override fun onResponse(call: Call, response: Response) {
+                response.close()
+            }
+        })
+    }
+
+    /* ===================== MQTT-OVER-WSS BROKERS ===================== */
     private fun openBroker(conn: BrokerConnection) {
         val topicAtStart = activeTopic ?: return
-        conn.reconnectJob?.cancel()
-        conn.pingJob?.cancel()
-        conn.subscribed = false
-        conn.recvBuffer = ByteArray(0)
-        runCatching { conn.ws?.close(1000, "reopen") }
+        synchronized(conn) {
+            conn.reconnectJob?.cancel()
+            conn.pingJob?.cancel()
+            conn.subscribed = false
+            conn.recvBuffer = ByteArray(0)
+            runCatching { conn.ws?.close(1000, "reopen") }
+            conn.ws = null
+        }
 
         val request = Request.Builder()
             .url(conn.spec.url)
@@ -264,20 +387,26 @@ class WebBridgeEngine(
 
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (conn.ws !== webSocket || activeTopic != topicAtStart) {
+                val valid = synchronized(conn) {
+                    (conn.ws == null || conn.ws === webSocket) && activeTopic == topicAtStart
+                }
+                if (!valid) {
                     webSocket.close(1000, "stale")
                     return
                 }
+                synchronized(conn) { conn.ws = webSocket }
                 val mqttClientId = "lba-${clientId.takeLast(8)}-${UUID.randomUUID().toString().take(4)}"
                 val connectPacket = buildMqttConnect(mqttClientId, conn.spec.username, conn.spec.password)
                 webSocket.send(connectPacket.toByteString())
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (conn.ws !== webSocket || activeTopic != topicAtStart) return
-                val incoming = bytes.toByteArray()
-                conn.recvBuffer = concatBytes(conn.recvBuffer, incoming)
-                conn.recvBuffer = parseMqttBuffer(conn, webSocket, topicAtStart, conn.recvBuffer)
+                synchronized(conn) {
+                    if (conn.ws !== webSocket || activeTopic != topicAtStart) return
+                    val incoming = bytes.toByteArray()
+                    conn.recvBuffer = concatBytes(conn.recvBuffer, incoming)
+                    conn.recvBuffer = parseMqttBuffer(conn, webSocket, topicAtStart, conn.recvBuffer)
+                }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -294,14 +423,18 @@ class WebBridgeEngine(
             }
         }
 
-        conn.ws = httpClient.newWebSocket(request, listener)
+        synchronized(conn) {
+            conn.ws = httpClient.newWebSocket(request, listener)
+        }
     }
 
     private fun handleBrokerClosed(conn: BrokerConnection, webSocket: WebSocket, expectedTopic: String) {
-        if (conn.ws !== webSocket) return
-        conn.ws = null
-        conn.subscribed = false
-        conn.pingJob?.cancel()
+        synchronized(conn) {
+            if (conn.ws !== webSocket) return
+            conn.ws = null
+            conn.subscribed = false
+            conn.pingJob?.cancel()
+        }
         emitPeersAndStatus()
 
         if (activeTopic == expectedTopic) {
@@ -347,7 +480,6 @@ class WebBridgeEngine(
 
             when (type) {
                 2 -> {
-                    // CONNACK: verify return code == 0 before subscribing
                     val rc = if (idx + 1 < end) buf[idx + 1].toInt() and 0xFF else 1
                     if (rc != 0) {
                         Log.w(TAG, "Broker ${conn.spec.name} rejected CONNACK rc=$rc")
@@ -364,7 +496,6 @@ class WebBridgeEngine(
                     }
                 }
                 9 -> {
-                    // SUBACK: broker subscription is live -> burst hello immediately!
                     conn.subscribed = true
                     emitPeersAndStatus()
                     ioScope.launch {
@@ -376,7 +507,6 @@ class WebBridgeEngine(
                     }
                 }
                 3 -> {
-                    // PUBLISH
                     if (idx + 2 <= end) {
                         val tLen = ((buf[idx].toInt() and 0xFF) shl 8) or (buf[idx + 1].toInt() and 0xFF)
                         var pStart = idx + 2 + tLen
@@ -399,8 +529,8 @@ class WebBridgeEngine(
         val peerId = msg.optString("from", "")
         if (peerId.isBlank() || peerId == clientId) return
 
-        val target = msg.optString("target", "")
-        if (target.isNotBlank() && target != "null" && target != clientId) return
+        val target = if (!msg.isNull("target")) msg.optString("target", "") else ""
+        if (target.isNotBlank() && target != clientId) return
 
         val mid = msg.optString("mid", "")
         if (mid.isNotBlank() && isDuplicateMsg(mid)) return
@@ -504,7 +634,7 @@ class WebBridgeEngine(
         synchronized(seenMsgIds) {
             if (seenMsgIds.contains(mid)) return true
             seenMsgIds.add(mid)
-            if (seenMsgIds.size > 800) {
+            if (seenMsgIds.size > 1000) {
                 val it = seenMsgIds.iterator()
                 if (it.hasNext()) {
                     it.next()
@@ -515,17 +645,25 @@ class WebBridgeEngine(
         }
     }
 
-    private fun publishSignal(body: JSONObject) {
+    private fun hasReadyMqttRelay(): Boolean {
+        return synchronized(this) { brokerConnections.any { it.subscribed } }
+    }
+
+    private fun publishSignal(body: JSONObject, includeNtfy: Boolean = true) {
         val topic = activeTopic ?: return
         body.put("from", clientId)
         body.put("mid", "${clientId.takeLast(5)}-${System.currentTimeMillis().toString(36)}-${UUID.randomUUID().toString().take(4)}")
-        val packet = buildMqttPublish(topic, body.toString()).toByteString()
+        val jsonText = body.toString()
+        val packet = buildMqttPublish(topic, jsonText).toByteString()
 
         val snapshot = synchronized(this) { brokerConnections.toList() }
         for (conn in snapshot) {
             if (conn.subscribed) {
                 conn.ws?.send(packet)
             }
+        }
+        if (includeNtfy) {
+            postToNtfy(jsonText)
         }
     }
 
@@ -538,14 +676,16 @@ class WebBridgeEngine(
             put("versionCode", BuildConfig.VERSION_CODE)
             put("versionName", BuildConfig.VERSION_NAME)
         }
-        publishSignal(payload)
+        publishSignal(payload, includeNtfy = true)
     }
 
     private fun emitPeersAndStatus() {
         val list = peersMap.values.sortedBy { it.name.lowercase() }
         _webPeers.value = list
 
-        val readyRelays = synchronized(this) { brokerConnections.count { it.subscribed } }
+        val readyMqtt = synchronized(this) { brokerConnections.count { it.subscribed } }
+        val totalRelays = BROKER_SPECS.size + 1
+        val readyRelays = readyMqtt + if (ntfyConnected) 1 else 0
         val room = activeRoomId ?: ""
 
         _connectionState.value = when {
@@ -553,7 +693,7 @@ class WebBridgeEngine(
                 "Connected · ${list.size} ${if (list.size == 1) "browser" else "browsers"} paired"
             }
             readyRelays > 0 -> {
-                "Room $room · Relay ready ($readyRelays/${BROKER_SPECS.size}) · Waiting for browser..."
+                "Room $room · Relay ready ($readyRelays/$totalRelays) · Waiting for browser..."
             }
             room.isNotBlank() -> {
                 "Room $room · Connecting to relays..."
@@ -562,7 +702,7 @@ class WebBridgeEngine(
         }
     }
 
-    private suspend fun streamUriOverMqtt(targetPeerId: String?, peerLabel: String, uri: Uri) {
+    private suspend fun streamUriOverBridge(targetPeerId: String?, peerLabel: String, uri: Uri) {
         var fileName = "file_${System.currentTimeMillis()}"
         var fileSize = 0L
         val mimeType = appContext.contentResolver.getType(uri) ?: "application/octet-stream"
@@ -589,6 +729,9 @@ class WebBridgeEngine(
             val targets = if (targetPeerId != null) listOf(targetPeerId) else peersMap.keys.toList()
             if (targets.isEmpty()) throw IllegalStateException("No connected browser")
 
+            val useHttpsFallbackOnly = !hasReadyMqttRelay()
+            val chunkBytesSize = if (useHttpsFallbackOnly) HTTPS_FALLBACK_CHUNK_BYTES else MQTT_CHUNK_BYTES
+
             val metaObj = JSONObject().apply {
                 put("id", transferId)
                 put("name", fileName)
@@ -597,32 +740,38 @@ class WebBridgeEngine(
                 put("senderName", localDeviceName)
             }
             targets.forEach { tid ->
-                publishSignal(JSONObject().apply {
-                    put("type", "file-meta")
-                    put("target", tid)
-                    put("meta", metaObj)
-                })
+                publishSignal(
+                    JSONObject().apply {
+                        put("type", "file-meta")
+                        put("target", tid)
+                        put("meta", metaObj)
+                    },
+                    includeNtfy = true
+                )
             }
 
             val inputStream = appContext.contentResolver.openInputStream(uri)
                 ?: throw IllegalStateException("Cannot open selected file")
 
-            val buffer = ByteArray(OUTGOING_CHUNK_BYTES)
+            val buffer = ByteArray(chunkBytesSize)
             var sentBytes = 0L
             val startedNanos = System.nanoTime()
 
-            BufferedInputStream(inputStream, OUTGOING_CHUNK_BYTES).use { stream ->
+            BufferedInputStream(inputStream, chunkBytesSize).use { stream ->
                 while (true) {
                     val read = stream.read(buffer)
                     if (read == -1) break
                     val b64 = Base64.encodeToString(buffer, 0, read, Base64.NO_WRAP)
                     targets.forEach { tid ->
-                        publishSignal(JSONObject().apply {
-                            put("type", "file-chunk")
-                            put("target", tid)
-                            put("id", transferId)
-                            put("b64", b64)
-                        })
+                        publishSignal(
+                            JSONObject().apply {
+                                put("type", "file-chunk")
+                                put("target", tid)
+                                put("id", transferId)
+                                put("b64", b64)
+                            },
+                            includeNtfy = useHttpsFallbackOnly
+                        )
                     }
 
                     sentBytes += read
@@ -631,16 +780,19 @@ class WebBridgeEngine(
                     val pct = if (fileSize > 0L) ((sentBytes * 100) / fileSize).toInt().coerceIn(0, 100) else 100
                     transferManager.recordExternalOutgoingProgress(transferId, pct, speedMbps)
 
-                    delay(18)
+                    delay(if (useHttpsFallbackOnly) 45 else 18)
                 }
             }
 
             targets.forEach { tid ->
-                publishSignal(JSONObject().apply {
-                    put("type", "file-done")
-                    put("target", tid)
-                    put("id", transferId)
-                })
+                publishSignal(
+                    JSONObject().apply {
+                        put("type", "file-done")
+                        put("target", tid)
+                        put("id", transferId)
+                    },
+                    includeNtfy = true
+                )
             }
 
             val elapsedSec = ((System.nanoTime() - startedNanos) / 1_000_000_000.0).coerceAtLeast(0.05)

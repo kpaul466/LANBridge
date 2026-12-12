@@ -1,8 +1,9 @@
 /**
- * LANBridge Dual-Transport P2P Engine:
- * - Zero-dependency MQTT 3.1.1 over WSS (dual public brokers for instant <300ms peer detection)
+ * LANBridge Multi-Channel P2P Engine (4 Parallel Relays):
+ * - Plain HTTPS SSE Relay (https://ntfy.sh/lanbridge-v2-<ROOM>/sse?since=60s) -> Port 443 with 60s instant replay!
+ * - Zero-dependency MQTT 3.1.1 over WSS (3 public brokers: shiftr.io:443, emqx:8084, hivemq:8884)
  * - Automatic Native WebRTC P2P upgrade (RTCPeerConnection + RTCDataChannel binary streaming)
- * - Seamless WSS relay fallback if NAT/firewall blocks UDP WebRTC
+ * - Seamless MQTT / HTTPS relay fallback if NAT/firewall blocks UDP WebRTC or WebSockets
  * - Same-origin BroadcastChannel for instant local browser tab testing
  */
 
@@ -179,12 +180,15 @@ export class LanBridgeTransport {
   public readonly clientId: string;
   private readonly roomId: string;
   private readonly topic: string;
+  private readonly ntfyTopic: string;
   private readonly callbacks: TransportCallbacks;
   private localName: string;
   private localPlatform: string;
   private destroyed = false;
 
   private brokers: BrokerLink[] = [];
+  private ntfySource: EventSource | null = null;
+  private ntfyReady = false;
   private bc: BroadcastChannel | null = null;
   private peers = new Map<string, BridgePeer>();
   private rtcSessions = new Map<string, RtcSession>();
@@ -202,11 +206,13 @@ export class LanBridgeTransport {
     this.clientId = `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     this.roomId = roomId.trim().toUpperCase();
     this.topic = `lanbridge/v2/${this.roomId}`;
+    this.ntfyTopic = `lanbridge-v2-${this.roomId}`;
     this.localName = localName;
     this.localPlatform = localPlatform;
     this.callbacks = callbacks;
 
     this.connectBroadcastChannel();
+    this.connectNtfySse();
     this.connectMqttBrokers();
 
     // 8s keep-alive heartbeat (maintains 1+ hour session & ensures instant re-discovery)
@@ -240,6 +246,9 @@ export class LanBridgeTransport {
 
   public reconnectNow(): void {
     if (this.destroyed) return;
+    if (!this.ntfySource || this.ntfySource.readyState === EventSource.CLOSED) {
+      this.connectNtfySse();
+    }
     for (const b of this.brokers) {
       if (!b.ready && (!b.ws || b.ws.readyState >= WebSocket.CLOSING)) {
         this.openBroker(b);
@@ -321,8 +330,10 @@ export class LanBridgeTransport {
       this.publishSignal({ type: 'file-meta', target: p.id, meta });
     }
 
-    // 2. Stream chunks (64 KB for P2P/local, 24 KB if any relay target is included)
-    const chunkSize = relayTargets.length > 0 ? 24 * 1024 : 64 * 1024;
+    // 2. Stream chunks (64 KB for P2P/local, 24 KB over MQTT, 2 KB emergency HTTPS fallback if all WSS blocked)
+    const hasMqttBroker = this.brokers.some((b) => b.ready);
+    const useHttpsChunkFallback = relayTargets.length > 0 && !hasMqttBroker;
+    const chunkSize = useHttpsChunkFallback ? 2048 : relayTargets.length > 0 ? 24 * 1024 : 64 * 1024;
     const startedAt = performance.now();
     let offset = 0;
     let latestSpeed = 0;
@@ -357,10 +368,13 @@ export class LanBridgeTransport {
       if (relayTargets.length > 0) {
         const b64 = bytesToBase64(chunkBytes);
         for (const p of relayTargets) {
-          this.publishSignal({ type: 'file-chunk', target: p.id, id: transferId, b64 });
+          this.publishSignal(
+            { type: 'file-chunk', target: p.id, id: transferId, b64 },
+            useHttpsChunkFallback
+          );
         }
-        // Smooth pacing over public MQTT broker
-        await new Promise((r) => setTimeout(r, 18));
+        // Smooth pacing over public relay
+        await new Promise((r) => setTimeout(r, useHttpsChunkFallback ? 45 : 18));
       }
 
       offset += chunkBytes.byteLength;
@@ -404,6 +418,16 @@ export class LanBridgeTransport {
       this.bc = null;
     }
 
+    if (this.ntfySource) {
+      try {
+        this.ntfySource.close();
+      } catch {
+        // ignore
+      }
+      this.ntfySource = null;
+      this.ntfyReady = false;
+    }
+
     for (const id of Array.from(this.rtcSessions.keys())) {
       this.closeRtcSession(id);
     }
@@ -423,7 +447,7 @@ export class LanBridgeTransport {
     this.peers.clear();
   }
 
-  /* ===================== INTERNAL MQTT + BC + WEBRTC ===================== */
+  /* ===================== INTERNAL MQTT + HTTPS SSE + BC + WEBRTC ===================== */
   private waitForDcDrain(dc: RTCDataChannel): Promise<void> {
     if (dc.bufferedAmount < 512 * 1024) return Promise.resolve();
     return new Promise((resolve) => {
@@ -443,8 +467,8 @@ export class LanBridgeTransport {
   }
 
   private emitBrokerCount(): void {
-    const open = this.brokers.filter((b) => b.ready).length;
-    this.callbacks.onBrokerStatusChange?.(open);
+    const openMqtt = this.brokers.filter((b) => b.ready).length;
+    this.callbacks.onBrokerStatusChange?.(openMqtt + (this.ntfyReady ? 1 : 0));
   }
 
   private markSeen(mid: string): boolean {
@@ -509,6 +533,55 @@ export class LanBridgeTransport {
       name: this.localName,
       platform: this.localPlatform,
     });
+  }
+
+  private connectNtfySse(): void {
+    if (this.destroyed || typeof EventSource === 'undefined') return;
+    if (this.ntfySource) {
+      try {
+        this.ntfySource.close();
+      } catch {
+        // ignore
+      }
+      this.ntfySource = null;
+    }
+    this.ntfyReady = false;
+
+    try {
+      // ?since=60s immediately replays recent Android hello packets so neither side waits!
+      const es = new EventSource(`https://ntfy.sh/${this.ntfyTopic}/sse?since=60s`);
+      this.ntfySource = es;
+
+      es.onopen = () => {
+        if (this.destroyed || this.ntfySource !== es) return;
+        this.ntfyReady = true;
+        this.emitBrokerCount();
+        this.announceHello();
+        window.setTimeout(() => {
+          if (!this.destroyed) this.announceHello();
+        }, 1200);
+      };
+
+      es.onmessage = (ev) => {
+        if (this.destroyed || this.ntfySource !== es) return;
+        try {
+          const envelope = JSON.parse(String(ev.data || '')) as { event?: string; message?: string };
+          if (envelope.event === 'message' && typeof envelope.message === 'string') {
+            this.handleSignalPayload(envelope.message);
+          }
+        } catch {
+          // ignore keepalive frames
+        }
+      };
+
+      es.onerror = () => {
+        if (this.ntfySource !== es) return;
+        this.ntfyReady = false;
+        this.emitBrokerCount();
+      };
+    } catch {
+      this.ntfyReady = false;
+    }
   }
 
   private connectMqttBrokers(): void {
@@ -657,7 +730,7 @@ export class LanBridgeTransport {
     return buf.subarray(off);
   }
 
-  private publishSignal(body: Record<string, unknown>): void {
+  private publishSignal(body: Record<string, unknown>, includeNtfy = true): void {
     const packet = JSON.stringify({
       ...body,
       from: this.clientId,
@@ -672,6 +745,13 @@ export class LanBridgeTransport {
           // ignore
         }
       }
+    }
+    // Simple CORS POST to ntfy.sh (NO custom headers -> zero preflight, works over port 443)
+    if (includeNtfy && textEncoder.encode(packet).byteLength <= 3800) {
+      fetch(`https://ntfy.sh/${this.ntfyTopic}`, {
+        method: 'POST',
+        body: packet,
+      }).catch(() => {});
     }
   }
 
