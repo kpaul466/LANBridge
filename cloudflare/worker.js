@@ -11,11 +11,15 @@
  * Deploy with: npx wrangler deploy
  */
 
+import { DETECTED_GITHUB_REPO } from './build-config.js';
+
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, HEAD, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Upgrade, Connection',
 };
+
+const PLACEHOLDER_REPO = 'lanbridge-dev/lanbridge-share';
 
 function sanitizeRoomId(raw) {
   return String(raw || '')
@@ -23,6 +27,44 @@ function sanitizeRoomId(raw) {
     .toUpperCase()
     .replace(/[^A-Z0-9_-]/g, '')
     .slice(0, 32);
+}
+
+function normalizeValidRepo(raw) {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/^https?:\/\/(www\.)?github\.com\//i, '')
+    .replace(/\.git$/i, '')
+    .replace(/^\/+|\/+$/g, '');
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleaned)) return '';
+  if (cleaned === PLACEHOLDER_REPO) return '';
+  return cleaned;
+}
+
+function buildHtmlFallbackNotice(title, message, primaryHref, primaryLabel) {
+  const safeTitle = String(title).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+  const safeMsg = String(message).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+  const safeHref = String(primaryHref || '/').replace(/"/g, '&quot;');
+  const safeLabel = String(primaryLabel || 'Back to LANBridge').replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>${safeTitle}</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:#090d16;color:#f1f5f9;font-family:system-ui,-apple-system,sans-serif}.card{max-width:440px;width:100%;background:#111827;border:1px solid rgba(56,189,248,.3);border-radius:20px;padding:24px;text-align:center}h1{margin:0 0 10px;font-size:20px}p{margin:0 0 18px;font-size:14px;line-height:1.55;color:#94a3b8}a{display:inline-block;padding:11px 18px;border-radius:10px;background:linear-gradient(135deg,#6366f1,#06b6d4);color:#fff;font-weight:700;font-size:13px;text-decoration:none}</style></head><body><div class="card"><h1>${safeTitle}</h1><p>${safeMsg}</p><a href="${safeHref}">${safeLabel}</a></div></body></html>`;
+}
+
+async function fetchApkAssetUrlFromGitHubApi(repo) {
+  try {
+    const apiRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+      headers: {
+        'User-Agent': 'LANBridge-Cloudflare-Worker/1.0',
+        Accept: 'application/vnd.github+json',
+      },
+    });
+    if (!apiRes.ok) return null;
+    const data = await apiRes.json();
+    const apkAsset = Array.isArray(data.assets)
+      ? data.assets.find((a) => a && typeof a.name === 'string' && a.name.toLowerCase().endsWith('.apk') && a.browser_download_url)
+      : null;
+    return apkAsset ? { url: apkAsset.browser_download_url, name: apkAsset.name } : null;
+  } catch {
+    return null;
+  }
 }
 
 export default {
@@ -34,10 +76,9 @@ export default {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
-    const envRepo = String((env && env.GITHUB_REPO) || '').trim();
-    const validEnvRepo = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(envRepo) && envRepo !== 'lanbridge-dev/lanbridge-share'
-      ? envRepo
-      : '';
+    const validEnvRepo =
+      normalizeValidRepo(env && env.GITHUB_REPO) ||
+      normalizeValidRepo(DETECTED_GITHUB_REPO);
 
     // Health check used by PC web portal & Android app to auto-detect Cloudflare Worker relay & GitHub APK repo
     if (path === '/api/health' || path === '/health') {
@@ -62,10 +103,10 @@ export default {
       );
     }
 
-    // GitHub Release metadata proxy: GET /api/release?repo=owner/repo (defaults to env.GITHUB_REPO)
+    // GitHub Release metadata proxy: GET /api/release?repo=owner/repo (defaults to env.GITHUB_REPO or build-detected repo)
     if (path === '/api/release') {
-      const repo = String(url.searchParams.get('repo') || validEnvRepo).trim();
-      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || repo === 'lanbridge-dev/lanbridge-share') {
+      const repo = normalizeValidRepo(url.searchParams.get('repo')) || validEnvRepo;
+      if (!repo) {
         return new Response(JSON.stringify({ ok: false, error: 'Missing or invalid GitHub repo (set GITHUB_REPO or pass ?repo=owner/repo)' }), {
           status: 400,
           headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS },
@@ -126,7 +167,7 @@ export default {
           } catch (_e) {}
         }
         const apkAsset = Array.isArray(data.assets)
-          ? data.assets.find((a) => a && typeof a.name === 'string' && a.name.endsWith('.apk'))
+          ? data.assets.find((a) => a && typeof a.name === 'string' && a.name.toLowerCase().endsWith('.apk'))
           : null;
         return new Response(
           JSON.stringify({
@@ -157,8 +198,23 @@ export default {
 
     // GitHub Actions APK download stream proxy: GET/HEAD /api/apk?repo=owner/repo or /download/app-release.apk
     if (path === '/api/apk' || path === '/download/app-release.apk') {
-      const repo = String(url.searchParams.get('repo') || validEnvRepo).trim();
-      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || repo === 'lanbridge-dev/lanbridge-share') {
+      const wantsHtml = (request.headers.get('Accept') || '').includes('text/html');
+      const repo = normalizeValidRepo(url.searchParams.get('repo')) || validEnvRepo;
+      if (!repo) {
+        if (wantsHtml && request.method === 'GET') {
+          return new Response(
+            buildHtmlFallbackNotice(
+              'GitHub APK Source Not Configured Yet',
+              'Set GITHUB_REPO="your-user/your-repo" in Cloudflare Worker Settings -> Variables, or enter your GitHub repository inside LANBridge Settings to download the GitHub Actions APK.',
+              '/',
+              'Open LANBridge Settings'
+            ),
+            {
+              status: 400,
+              headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+            }
+          );
+        }
         return new Response(
           JSON.stringify({ ok: false, error: 'Missing or invalid GitHub repo (set GITHUB_REPO or pass ?repo=owner/repo)' }),
           {
@@ -168,23 +224,55 @@ export default {
         );
       }
       try {
-        const upstream = await fetch(
+        const fetchMethod = request.method === 'HEAD' ? 'HEAD' : 'GET';
+        let downloadName = 'LANBridge-app-release.apk';
+        let upstream = await fetch(
           `https://github.com/${repo}/releases/latest/download/app-release.apk`,
           {
-            method: request.method === 'HEAD' ? 'HEAD' : 'GET',
+            method: fetchMethod,
             redirect: 'follow',
             headers: { 'User-Agent': 'LANBridge-Cloudflare-Worker/1.0' },
           }
         );
+
+        // Fallback: if app-release.apk is named differently in the latest GitHub Release, discover the .apk asset via GitHub API
         if (!upstream.ok) {
-          return new Response(JSON.stringify({ ok: false, error: `Upstream HTTP ${upstream.status}` }), {
+          const discovered = await fetchApkAssetUrlFromGitHubApi(repo);
+          if (discovered && discovered.url) {
+            downloadName = discovered.name || downloadName;
+            upstream = await fetch(discovered.url, {
+              method: fetchMethod,
+              redirect: 'follow',
+              headers: { 'User-Agent': 'LANBridge-Cloudflare-Worker/1.0' },
+            });
+          }
+        }
+
+        if (!upstream.ok) {
+          if (wantsHtml && request.method === 'GET') {
+            return new Response(
+              buildHtmlFallbackNotice(
+                'No GitHub Actions APK Release Found Yet',
+                `Could not find an APK in the latest GitHub Release of ${repo} (HTTP ${upstream.status}). Make sure your GitHub Actions "Build Android APK" workflow has succeeded and published a public Release.`,
+                `https://github.com/${repo}/releases`,
+                `Open ${repo} Releases`
+              ),
+              {
+                status: 502,
+                headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+              }
+            );
+          }
+          return new Response(JSON.stringify({ ok: false, error: `Upstream HTTP ${upstream.status} for ${repo}` }), {
             status: 502,
             headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS },
           });
         }
+
         const headers = new Headers(CORS_HEADERS);
         headers.set('Content-Type', 'application/vnd.android.package-archive');
-        headers.set('Content-Disposition', 'attachment; filename="LANBridge-app-release.apk"');
+        headers.set('Content-Disposition', `attachment; filename="${downloadName.replace(/"/g, '')}"`);
+        headers.set('X-Content-Type-Options', 'nosniff');
         headers.set('Cache-Control', 'no-store');
         const contentLen = upstream.headers.get('Content-Length');
         if (contentLen) headers.set('Content-Length', contentLen);

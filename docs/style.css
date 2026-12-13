@@ -1232,6 +1232,24 @@ body {
   gap: 4px;
 }
 
+.android-pair-status {
+  font-size: 11px;
+  color: var(--cyan);
+  line-height: 1.4;
+}
+
+.android-pair-status--warn {
+  color: var(--amber);
+}
+
+.android-pair-repo-form {
+  width: 100%;
+}
+
+.android-pair-repo-form[hidden] {
+  display: none;
+}
+
 .android-pair-actions {
   width: 100%;
   display: flex;

@@ -240,7 +240,10 @@ function dbPutTransfer(db: IDBDatabase | null, record: HistoryItem): Promise<voi
       const tx = db.transaction('transfers', 'readwrite');
       tx.objectStore('transfers').put({
         id: record.id,
+        kind: record.kind || 'file',
         name: record.name,
+        text: record.text || '',
+        caption: record.caption || '',
         size: record.size,
         direction: record.direction,
         peerId: record.peerId || null,
@@ -515,13 +518,19 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     return () => window.clearInterval(id);
   }, []);
 
-  // Auto-detect same-origin Cloudflare Worker (/api/health -> relay: 'durable-objects-ws' + githubRepo)
+  // Auto-detect same-origin Cloudflare Worker (/api/health -> relay: 'durable-objects-ws' + githubRepo) and static repo-config.json
   useEffect(() => {
     let cancelled = false;
-    fetch('./api/health', { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (cancelled || !data || data.relay !== 'durable-objects-ws') return;
+    Promise.all([
+      fetch('./api/health', { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null),
+      fetch('./repo-config.json', { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
+        .catch(() => null),
+    ]).then(([healthData, staticConfig]) => {
+      if (cancelled) return;
+      if (healthData && healthData.relay === 'durable-objects-ws') {
         setCfHttpOrigin(window.location.origin);
         if (!cfRelayUrlRef.current) {
           const autoUrl = `${window.location.protocol === 'https:' ? 'wss://' : 'ws://'}${window.location.host}/ws`;
@@ -533,14 +542,18 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
             // ignore
           }
         }
-        if (typeof data.githubRepo === 'string' && data.githubRepo.includes('/') && isPlaceholderRepo) {
-          const [u, r] = data.githubRepo.split('/');
-          if (u && r && !(u === 'lanbridge-dev' && r === 'lanbridge-share')) {
-            onUpdateRepoConfig(u.trim(), r.trim());
-          }
+      }
+      const detectedRepo =
+        (typeof healthData?.githubRepo === 'string' && healthData.githubRepo) ||
+        (typeof staticConfig?.githubRepo === 'string' && staticConfig.githubRepo) ||
+        '';
+      if (detectedRepo.includes('/') && isPlaceholderRepo) {
+        const [u, r] = detectedRepo.split('/');
+        if (u && r && !(u === 'lanbridge-dev' && r === 'lanbridge-share')) {
+          onUpdateRepoConfig(u.trim(), r.trim());
         }
-      })
-      .catch(() => {});
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -652,20 +665,18 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     return `intent://pair?${params.toString()}#Intent;scheme=lanbridge;package=${ANDROID_PACKAGE_ID};S.browser_fallback_url=${encodeURIComponent(fallbackUrl)};end`;
   })();
 
+  const isSameOriginWorker = Boolean(resolvedCfHttpOrigin && resolvedCfHttpOrigin === window.location.origin);
+
   const pairingUrl = (() => {
     const url = new URL(window.location.href);
+    url.search = '';
+    url.hash = '';
     url.searchParams.set('room', roomId);
-    url.searchParams.delete('pair');
-    url.searchParams.delete('apkUrl');
     if (!isPlaceholderRepo) {
       url.searchParams.set('gh', `${githubUser}/${githubRepo}`);
-    } else {
-      url.searchParams.delete('gh');
     }
-    if (cfRelayUrl) {
+    if (cfRelayUrl && !isSameOriginWorker) {
       url.searchParams.set('relay', cfRelayUrl);
-    } else {
-      url.searchParams.delete('relay');
     }
     return url.toString();
   })();
@@ -674,11 +685,9 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     const url = new URL(pairingUrl);
     url.searchParams.set('pair', '1');
     url.searchParams.set('v', String(latestRelease.versionCode));
-    url.searchParams.set('latestName', latestRelease.versionName);
-    if (!isPlaceholderRepo && resolvedCfHttpOrigin) {
-      url.searchParams.set('apkUrl', effectiveApkDownloadUrl);
+    if (latestRelease.versionName) {
+      url.searchParams.set('latestName', latestRelease.versionName);
     }
-    if (cfRelayUrl) url.searchParams.set('relay', cfRelayUrl);
     return url.toString();
   })();
 

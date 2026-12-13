@@ -1,6 +1,11 @@
 name = "lanbridge-share"
 main = "cloudflare/worker.js"
 compatibility_date = "2025-02-01"
+keep_vars = true
+
+# Automatically detect owner/repo from git remote or CI env vars during Cloudflare Workers Builds
+[build]
+command = "node scripts/inject-github-repo.mjs"
 
 # Serve the entire installable PC PWA (/docs) directly from Cloudflare Workers Static Assets
 [assets]
@@ -18,8 +23,6 @@ class_name = "RoomRelay"
 tag = "v1"
 new_sqlite_classes = ["RoomRelay"]
 
-# GitHub repository ("owner/repo") where GitHub Actions publishes app-release.apk & version.json.
-# Set this here or in Cloudflare Dashboard -> Workers -> Settings -> Variables (GITHUB_REPO).
-[vars]
-GITHUB_REPO = ""
-
+# Optional manual override if deploying outside GitHub:
+# Set GITHUB_REPO = "owner/repo" in Cloudflare Dashboard -> Workers -> Settings -> Variables
+# (keep_vars = true above ensures Dashboard variables are never wiped on deploy).

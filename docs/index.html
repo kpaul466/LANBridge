@@ -16,7 +16,7 @@
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
-    <link rel="stylesheet" href="./style.css?v=20261213b" />
+    <link rel="stylesheet" href="./style.css?v=20261213c" />
     <script src="./qrcode-local.js"></script>
   </head>
   <body>
@@ -230,6 +230,17 @@
           </div>
           <button id="offlineOpenSettingsBtn" type="button" class="btn btn--amber btn--sm">
             Offline LAN Connect
+          </button>
+        </div>
+
+        <!-- GitHub Actions APK Source Setup Notice (only shown if Worker has no GITHUB_REPO yet) -->
+        <div id="apkConfigBanner" class="wa-offline-banner" hidden>
+          <div class="wa-offline-banner__left">
+            <span class="wa-offline-dot" aria-hidden="true"></span>
+            <span>QR APK download needs your GitHub Actions repository (owner/repo) once.</span>
+          </div>
+          <button id="apkConfigOpenBtn" type="button" class="btn btn--amber btn--sm">
+            Link GitHub Repo
           </button>
         </div>
 
@@ -500,7 +511,7 @@
               <a
                 id="apkLink"
                 class="btn btn--primary btn--sm"
-                href="https://github.com/lanbridge-dev/lanbridge-share/releases/latest/download/app-release.apk"
+                href="#"
                 download
               >
                 Download APK <span id="apkVersionLabel" class="mono">v1.1.0</span>
@@ -528,6 +539,17 @@
           <span class="wa-room-label">ROOM CODE</span>
           <strong id="androidPairRoomCode" class="wa-hero-room-code mono">--------</strong>
         </div>
+        <p id="androidPairSourceStatus" class="android-pair-status mono"></p>
+        <form id="androidPairRepoForm" class="wa-device-name-form android-pair-repo-form" hidden>
+          <input
+            id="androidPairRepoInput"
+            type="text"
+            class="wa-name-input mono"
+            placeholder="GitHub repo: owner/repo"
+            autocomplete="off"
+          />
+          <button type="submit" class="btn btn--amber btn--sm">Link</button>
+        </form>
         <div class="android-pair-actions">
           <a id="androidPairOpenAppBtn" class="btn btn--primary android-pair-cta" href="#">
             Open LANBridge App &amp; Connect
@@ -547,6 +569,6 @@
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <script src="./app.js?v=20261213b"></script>
+    <script src="./app.js?v=20261213c"></script>
   </body>
 </html>

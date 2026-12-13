@@ -371,11 +371,27 @@ class MainActivity : ComponentActivity() {
                 val latestCode = dataUri.getQueryParameter("latestCode")?.toIntOrNull()
                     ?: dataUri.getQueryParameter("v")?.toIntOrNull()
                 val latestName = dataUri.getQueryParameter("latestName")?.takeIf { it.isNotBlank() }
+                val relay = dataUri.getQueryParameter("relay")?.trim()?.takeIf { it.isNotBlank() }
+                val inferredWorkerOrigin = relay?.let { r ->
+                    runCatching {
+                        val httpRelay = r
+                            .replaceFirst("wss://", "https://", ignoreCase = true)
+                            .replaceFirst("ws://", "http://", ignoreCase = true)
+                        val parsed = Uri.parse(httpRelay)
+                        val host = parsed.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
+                        val scheme = parsed.scheme ?: "https"
+                        val port = if (parsed.port > 0) ":${parsed.port}" else ""
+                        "$scheme://$host$port"
+                    }.getOrNull()
+                }
                 val apkUrl = dataUri.getQueryParameter("apkUrl")?.trim()?.takeIf {
                     (it.startsWith("https://") || it.startsWith("http://")) &&
                         !it.contains("lanbridge-dev/lanbridge-share")
-                } ?: gh?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
-                val relay = dataUri.getQueryParameter("relay")?.trim()?.takeIf { it.isNotBlank() }
+                } ?: if (inferredWorkerOrigin != null && gh != null) {
+                    "$inferredWorkerOrigin/api/apk?repo=${Uri.encode(gh)}"
+                } else {
+                    gh?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
+                }
                 activatePairedSession(
                     ScannedPairingPayload(
                         roomCode = room.uppercase(),

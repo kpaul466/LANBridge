@@ -86,6 +86,9 @@
     androidDirectApkBtn: document.getElementById('androidDirectApkBtn'),
     androidPairOverlay: document.getElementById('androidPairOverlay'),
     androidPairRoomCode: document.getElementById('androidPairRoomCode'),
+    androidPairSourceStatus: document.getElementById('androidPairSourceStatus'),
+    androidPairRepoForm: document.getElementById('androidPairRepoForm'),
+    androidPairRepoInput: document.getElementById('androidPairRepoInput'),
     androidPairOpenAppBtn: document.getElementById('androidPairOpenAppBtn'),
     androidPairApkBtn: document.getElementById('androidPairApkBtn'),
     androidPairApkVersion: document.getElementById('androidPairApkVersion'),
@@ -125,6 +128,8 @@
     installPwaBtn: document.getElementById('installPwaBtn'),
     offlineBanner: document.getElementById('offlineBanner'),
     offlineOpenSettingsBtn: document.getElementById('offlineOpenSettingsBtn'),
+    apkConfigBanner: document.getElementById('apkConfigBanner'),
+    apkConfigOpenBtn: document.getElementById('apkConfigOpenBtn'),
     settingsPopupStatus: document.getElementById('settingsPopupStatus'),
     settingsDesktopNotifBtn: document.getElementById('settingsDesktopNotifBtn'),
     settingsSoundToggle: document.getElementById('settingsSoundToggle'),
@@ -163,6 +168,7 @@
     cfRelayUrl: loadSavedCfRelayUrl(),
     cfHttpOrigin: detectInitialCfHttpOrigin(),
     workerGithubRepo: '',
+    workerProbed: false,
     cfWs: null,
     cfReady: false,
     cfPingTimer: null,
@@ -468,12 +474,32 @@
   }
 
   function refreshApkLinksAndQr() {
-    var apkUrl = getEffectiveApkDownloadUrl();
+    var repo = detectGitHubRepo();
+    var hasRealRepo = !isPlaceholderRepo(repo);
+    var apkUrl = hasRealRepo ? getEffectiveApkDownloadUrl() : '#';
     if (el.apkLink) el.apkLink.href = apkUrl;
     if (el.apkVersionLabel) el.apkVersionLabel.textContent = 'v' + state.latestRelease.versionName;
     if (el.androidPairApkVersion) el.androidPairApkVersion.textContent = 'v' + state.latestRelease.versionName;
     if (el.androidDirectApkBtn) el.androidDirectApkBtn.href = apkUrl;
     if (el.androidPairApkBtn) el.androidPairApkBtn.href = apkUrl;
+
+    if (el.apkConfigBanner) {
+      el.apkConfigBanner.hidden = hasRealRepo || !state.workerProbed;
+    }
+    if (el.androidPairSourceStatus) {
+      if (hasRealRepo) {
+        var viaLabel = getCfHttpOrigin() ? ' via Cloudflare Edge' : ' via GitHub Releases';
+        el.androidPairSourceStatus.textContent = 'APK ready · ' + repo.user + '/' + repo.repo + viaLabel;
+        el.androidPairSourceStatus.className = 'android-pair-status mono';
+      } else {
+        el.androidPairSourceStatus.textContent = 'Link your GitHub Actions repo (owner/repo) once to enable direct APK download';
+        el.androidPairSourceStatus.className = 'android-pair-status android-pair-status--warn mono';
+      }
+    }
+    if (el.androidPairRepoForm) {
+      el.androidPairRepoForm.hidden = hasRealRepo;
+    }
+
     if (state.roomId) {
       drawAllQrCanvases(buildQrScanUrl(state.roomId));
       var updatedIntent = buildAndroidIntentUri(state.roomId);
@@ -494,7 +520,7 @@
     }
     if (el.githubRepoHint) {
       if (isPlaceholderRepo(repo)) {
-        el.githubRepoHint.textContent = 'Set your GitHub repo (user/repo) or GITHUB_REPO in wrangler.toml';
+        el.githubRepoHint.textContent = 'Set your GitHub repo (user/repo) or GITHUB_REPO in Cloudflare Variables';
       } else {
         var viaCf = getCfHttpOrigin() ? ' · Cloudflare Edge Proxy ON' : ' · GitHub Releases';
         el.githubRepoHint.textContent = repo.user + '/' + repo.repo + viaCf;
@@ -547,34 +573,59 @@
   }
 
   function probeSameOriginCloudflareWorker() {
-    try {
-      fetch('./api/health', { cache: 'no-store' })
-        .then(function (res) {
-          if (!res.ok) return null;
-          return res.json();
-        })
-        .then(function (data) {
-          if (!data || data.relay !== 'durable-objects-ws') return;
-          state.cfHttpOrigin = window.location.origin;
-          if (!state.cfRelayUrl) {
-            var wsProto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-            saveCfRelayUrl(wsProto + window.location.host + '/ws', true);
-          }
-          if (data.githubRepo) {
-            var parsed = parseRepoSlug(data.githubRepo);
-            if (parsed && !isPlaceholderRepo(parsed)) {
-              state.workerGithubRepo = parsed.user + '/' + parsed.repo;
-            }
-          }
-          updateGitHubRepoUi();
-          refreshApkLinksAndQr();
-          fetchLatestReleaseInfo();
-          if (state.roomId && state.androidPairDeferred && !state.androidAutoLaunchAttempted) {
-            maybeAutoLaunchAndroidIntent(state.roomId);
-          }
-        })
-        .catch(function () {});
-    } catch (e) {}
+    var healthCheck = fetch('./api/health', { cache: 'no-store' })
+      .then(function (res) {
+        return res.ok ? res.json() : null;
+      })
+      .catch(function () {
+        return null;
+      });
+
+    var repoConfigCheck = fetch('./repo-config.json', { cache: 'no-store' })
+      .then(function (res) {
+        return res.ok ? res.json() : null;
+      })
+      .catch(function () {
+        return null;
+      });
+
+    var work = Promise.all([healthCheck, repoConfigCheck]).then(function (results) {
+      var healthData = results[0];
+      var staticConfig = results[1];
+
+      if (healthData && healthData.relay === 'durable-objects-ws') {
+        state.cfHttpOrigin = window.location.origin;
+        if (!state.cfRelayUrl) {
+          var wsProto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+          state.cfRelayUrl = wsProto + window.location.host + '/ws';
+          try {
+            localStorage.setItem(CF_RELAY_STORAGE_KEY, state.cfRelayUrl);
+          } catch (e) {}
+        }
+      }
+
+      var candidateRepo = (healthData && healthData.githubRepo) || (staticConfig && staticConfig.githubRepo) || '';
+      if (candidateRepo) {
+        var parsed = parseRepoSlug(candidateRepo);
+        if (parsed && !isPlaceholderRepo(parsed)) {
+          state.workerGithubRepo = parsed.user + '/' + parsed.repo;
+        }
+      }
+
+      state.workerProbed = true;
+      updateCfRelayUi();
+      updateGitHubRepoUi();
+      refreshApkLinksAndQr();
+      fetchLatestReleaseInfo();
+      if (state.roomId && state.androidPairDeferred && !state.androidAutoLaunchAttempted) {
+        maybeAutoLaunchAndroidIntent(state.roomId);
+      }
+    });
+
+    var timeout = new Promise(function (resolve) {
+      setTimeout(resolve, 1800);
+    });
+    return Promise.race([work, timeout]);
   }
 
   function playNotificationChime() {
@@ -905,7 +956,10 @@
         var tx = state.db.transaction('transfers', 'readwrite');
         tx.objectStore('transfers').put({
           id: record.id,
+          kind: record.kind || 'file',
           name: record.name,
+          text: record.text || '',
+          caption: record.caption || '',
           size: record.size,
           direction: record.direction,
           peerId: record.peerId || null,
@@ -1267,40 +1321,42 @@
     );
   }
 
+  function isSameOriginCfRelay() {
+    if (!state.cfRelayUrl) return false;
+    var relayOrigin = cfRelayToHttpOrigin(state.cfRelayUrl);
+    return Boolean(relayOrigin && relayOrigin === window.location.origin);
+  }
+
   function buildQrScanUrl(roomId) {
     var repo = detectGitHubRepo();
     var hasRealRepo = !isPlaceholderRepo(repo);
     var url = new URL(window.location.href);
+    url.search = '';
+    url.hash = '';
     url.searchParams.set('room', roomId);
     url.searchParams.set('pair', '1');
     if (hasRealRepo) {
       url.searchParams.set('gh', repo.user + '/' + repo.repo);
-      if (getCfHttpOrigin()) {
-        url.searchParams.set('apkUrl', getEffectiveApkDownloadUrl());
-      } else {
-        url.searchParams.delete('apkUrl');
-      }
-    } else {
-      url.searchParams.delete('gh');
-      url.searchParams.delete('apkUrl');
     }
     url.searchParams.set('v', String(state.latestRelease.versionCode));
-    url.searchParams.set('latestName', state.latestRelease.versionName);
-    if (state.cfRelayUrl) url.searchParams.set('relay', state.cfRelayUrl);
-    else url.searchParams.delete('relay');
+    if (state.latestRelease.versionName) {
+      url.searchParams.set('latestName', state.latestRelease.versionName);
+    }
+    // Keep QR crisp & compact: omit redundant same-origin relay/apkUrl when page itself IS the Cloudflare Worker
+    if (state.cfRelayUrl && !isSameOriginCfRelay()) {
+      url.searchParams.set('relay', state.cfRelayUrl);
+    }
     return url.toString();
   }
 
   function buildCleanPairingUrl(roomId) {
     var repo = detectGitHubRepo();
     var url = new URL(window.location.href);
+    url.search = '';
+    url.hash = '';
     url.searchParams.set('room', roomId);
-    url.searchParams.delete('pair');
-    url.searchParams.delete('apkUrl');
     if (!isPlaceholderRepo(repo)) url.searchParams.set('gh', repo.user + '/' + repo.repo);
-    else url.searchParams.delete('gh');
-    if (state.cfRelayUrl) url.searchParams.set('relay', state.cfRelayUrl);
-    else url.searchParams.delete('relay');
+    if (state.cfRelayUrl && !isSameOriginCfRelay()) url.searchParams.set('relay', state.cfRelayUrl);
     return url.toString();
   }
 
@@ -1348,11 +1404,12 @@
     }, 3000);
   }
 
-  function drawQrOnSingleCanvas(canvas, payload) {
+  function drawQrOnSingleCanvas(canvas, payload, targetSize) {
     if (!canvas) return;
+    var size = Number(targetSize) || 220;
     if (window.LANBridgeQR && typeof window.LANBridgeQR.toCanvas === 'function') {
       window.LANBridgeQR.toCanvas(canvas, payload, {
-        width: canvas.width,
+        width: size,
         margin: 2,
         errorCorrectionLevel: 'M',
         color: { dark: '#090D16', light: '#FFFFFF' },
@@ -1363,11 +1420,12 @@
     if (!ctx) return;
 
     if (typeof window.qrcode === 'function') {
+      canvas.width = size;
+      canvas.height = size;
       var qr = window.qrcode(0, 'M');
       qr.addData(payload);
       qr.make();
       var count = qr.getModuleCount();
-      var size = canvas.width;
       var quiet = 10;
       var cell = (size - quiet * 2) / count;
       ctx.fillStyle = '#FFFFFF';
@@ -1390,8 +1448,8 @@
   }
 
   function drawAllQrCanvases(payload) {
-    drawQrOnSingleCanvas(el.qrCanvasSidebar, payload);
-    drawQrOnSingleCanvas(el.qrCanvasHero, payload);
+    drawQrOnSingleCanvas(el.qrCanvasSidebar, payload, 210);
+    drawQrOnSingleCanvas(el.qrCanvasHero, payload, 280);
   }
 
   function maybeAutoLaunchAndroidIntent(roomId) {
@@ -1402,21 +1460,23 @@
       try {
         window.location.href = buildAndroidIntentUri(roomId);
       } catch (e) {}
-    }, 400);
+    }, 450);
   }
 
   function handleAndroidHandoff(roomId) {
     var params = new URLSearchParams(window.location.search);
     var isAndroid = /Android/i.test(navigator.userAgent);
     var isPairScan = params.get('pair') === '1';
+    var hasRealRepo = !isPlaceholderRepo(detectGitHubRepo());
     var intentUri = buildAndroidIntentUri(roomId);
-    var apkUrl = getEffectiveApkDownloadUrl();
+    var apkUrl = hasRealRepo ? getEffectiveApkDownloadUrl() : '#';
     el.androidIntentBtn.href = intentUri;
     el.androidDirectApkBtn.href = apkUrl;
     el.androidPairRoomCode.textContent = roomId;
     el.androidPairOpenAppBtn.href = intentUri;
     el.androidPairApkBtn.href = apkUrl;
     el.androidPairApkVersion.textContent = 'v' + state.latestRelease.versionName;
+    refreshApkLinksAndQr();
 
     if (isAndroid) {
       el.androidHandoff.hidden = false;
@@ -3029,6 +3089,44 @@
         saveManualGitHubRepo('', false);
       });
     }
+    if (el.apkConfigOpenBtn) {
+      el.apkConfigOpenBtn.addEventListener('click', function () {
+        setSettingsOpen(true);
+        setTimeout(function () {
+          el.githubRepoInput && el.githubRepoInput.focus();
+        }, 80);
+      });
+    }
+    if (el.androidPairRepoForm) {
+      el.androidPairRepoForm.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var raw = el.androidPairRepoInput ? el.androidPairRepoInput.value : '';
+        var parsed = parseRepoSlug(raw);
+        if (!parsed || isPlaceholderRepo(parsed)) {
+          showToast('Enter a valid GitHub repo like username/repo');
+          return;
+        }
+        saveManualGitHubRepo(parsed.user + '/' + parsed.repo, false);
+      });
+    }
+    function guardApkDownloadClick(e) {
+      if (isPlaceholderRepo(detectGitHubRepo())) {
+        e.preventDefault();
+        if (el.androidPairOverlay && !el.androidPairOverlay.hidden && el.androidPairRepoInput) {
+          el.androidPairRepoInput.focus();
+          showToast('Enter your GitHub repo (owner/repo) above to download the APK');
+        } else {
+          setSettingsOpen(true);
+          setTimeout(function () {
+            el.githubRepoInput && el.githubRepoInput.focus();
+          }, 80);
+          showToast('Link your GitHub Actions repo (owner/repo) in Settings to download the APK');
+        }
+      }
+    }
+    if (el.apkLink) el.apkLink.addEventListener('click', guardApkDownloadClick);
+    if (el.androidDirectApkBtn) el.androidDirectApkBtn.addEventListener('click', guardApkDownloadClick);
+    if (el.androidPairApkBtn) el.androidPairApkBtn.addEventListener('click', guardApkDownloadClick);
 
     el.copyLinkBtn.addEventListener('click', copyPairingLink);
     el.heroCopyBtn.addEventListener('click', copyPairingLink);
@@ -3204,7 +3302,6 @@
     updateDesktopNotifUi();
     updateOnlineOfflineUi();
     updateCfRelayUi();
-    probeSameOriginCloudflareWorker();
     window.addEventListener('offline', updateOnlineOfflineUi);
 
     window.addEventListener('online', function () {
@@ -3231,6 +3328,9 @@
     });
 
     state.sessionClockTimer = setInterval(updateSessionTimerUi, 30000);
+
+    // Wait briefly for same-origin Cloudflare Worker /api/health & repo-config.json before drawing initial QR / Android handoff
+    await probeSameOriginCloudflareWorker();
 
     var fromUrl = sanitizeRoomCode(new URLSearchParams(window.location.search).get('room'));
     var savedSession = loadValidSavedSession();

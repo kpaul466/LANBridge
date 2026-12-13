@@ -297,7 +297,21 @@ fun parseQrPairingPayload(raw: String): ScannedPairingPayload? {
         val explicitRelay = uri.getQueryParameter("relay")?.trim()?.takeIf {
             it.startsWith("wss://") || it.startsWith("ws://") || it.startsWith("https://") || it.startsWith("http://")
         }
-        val inferredCfRelay = uri.host?.lowercase()?.takeIf { it.endsWith(".workers.dev") }?.let { "wss://$it/ws" }
+        val uriHost = uri.host?.lowercase()?.takeIf { it.isNotBlank() }
+        val isHttpsWorkerLikeHost = uriHost != null && (
+            uriHost.endsWith(".workers.dev") ||
+                (uri.scheme.equals("https", ignoreCase = true) &&
+                    uri.getQueryParameter("pair") == "1" &&
+                    !uriHost.endsWith(".github.io") &&
+                    uriHost != "localhost")
+            )
+        val uriPortSuffix = if (uri.port > 0) ":${uri.port}" else ""
+        val inferredCfRelay = if (isHttpsWorkerLikeHost && uriHost != null) {
+            val wsScheme = if (uri.scheme.equals("http", ignoreCase = true)) "ws" else "wss"
+            "$wsScheme://$uriHost$uriPortSuffix/ws"
+        } else {
+            null
+        }
         val resolvedRelay = explicitRelay ?: inferredCfRelay
         val explicitApkUrl = uri.getQueryParameter("apkUrl")?.trim()?.takeIf {
             (it.startsWith("https://") || it.startsWith("http://")) &&
