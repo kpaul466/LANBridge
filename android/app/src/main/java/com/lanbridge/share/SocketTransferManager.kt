@@ -32,7 +32,9 @@ import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 enum class TransferDirection {
     SENT,
@@ -61,7 +63,10 @@ data class TransferRecord(
     val isMessage: Boolean = false,
     val messageText: String? = null,
     val fileUri: String? = null,
-    val targetPeerId: String? = null
+    val targetPeerId: String? = null,
+    val replyToSender: String? = null,
+    val replyToText: String? = null,
+    val isForwarded: Boolean = false
 )
 
 class SocketTransferManager(
@@ -88,6 +93,8 @@ class SocketTransferManager(
     private var localDeviceName: String = initialDeviceName
 
     private var serverSocket: ServerSocket? = null
+    private val activeSockets = ConcurrentHashMap<String, Socket>()
+    private val cancelledIds = Collections.synchronizedSet(HashSet<String>())
 
     private val _listeningPort = MutableStateFlow(0)
     val listeningPort: StateFlow<Int> = _listeningPort.asStateFlow()
@@ -142,6 +149,140 @@ class SocketTransferManager(
     fun clearCompletedHistory() {
         historyDb.clearSettledTransfers()
         _transfers.update { list -> list.filter { it.status == TransferStatus.IN_PROGRESS } }
+    }
+
+    fun cancelTransfer(id: String) {
+        cancelledIds.add(id)
+        activeSockets.remove(id)?.let { sock ->
+            runCatching { sock.close() }
+        }
+        val current = _transfers.value.firstOrNull { it.id == id }
+        if (current != null && current.status == TransferStatus.IN_PROGRESS) {
+            markFailed(id, "Cancelled")
+        }
+    }
+
+    fun deleteTransfer(id: String) {
+        cancelTransfer(id)
+        runCatching { historyDb.deleteTransfer(id) }
+        _transfers.update { list -> list.filterNot { it.id == id } }
+        onTransferStateChanged?.invoke()
+    }
+
+    fun renameTransfer(id: String, rawNewName: String): Boolean {
+        val cleaned = rawNewName.trim()
+        if (cleaned.isEmpty()) return false
+        val existing = _transfers.value.firstOrNull { it.id == id } ?: return false
+
+        val updated = if (existing.isMessage) {
+            existing.copy(
+                fileName = cleaned.take(60),
+                messageText = cleaned,
+                fileSize = cleaned.toByteArray(Charsets.UTF_8).size.toLong()
+            )
+        } else {
+            val safeName = sanitizeFileName(cleaned)
+            var nextSavedLocation = existing.savedLocation
+            // Best-effort rename on disk / SAF / MediaStore if we own the saved file
+            existing.fileUri?.let { uriStr ->
+                runCatching {
+                    val uri = Uri.parse(uriStr)
+                    if (uri.scheme == "content") {
+                        val doc = DocumentFile.fromSingleUri(appContext, uri)
+                        if (doc != null && doc.renameTo(safeName)) {
+                            nextSavedLocation = nextSavedLocation?.substringBeforeLast('/')?.let { "$it/$safeName" } ?: safeName
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val cv = ContentValues().apply {
+                                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                            }
+                            if (appContext.contentResolver.update(uri, cv, null, null) > 0) {
+                                nextSavedLocation = "Downloads/$SUBDIR_NAME/$safeName"
+                            }
+                        }
+                    } else if (uri.scheme == "file" && uri.path != null) {
+                        val oldFile = File(uri.path!!)
+                        val newFile = File(oldFile.parentFile, safeName)
+                        if (oldFile.exists() && !newFile.exists() && oldFile.renameTo(newFile)) {
+                            nextSavedLocation = newFile.absolutePath
+                        }
+                    }
+                }
+            }
+            existing.copy(
+                fileName = safeName,
+                savedLocation = nextSavedLocation
+            )
+        }
+
+        _transfers.update { list -> list.map { if (it.id == id) updated else it } }
+        persistRecord(updated)
+        return true
+    }
+
+    fun saveTransferCopy(record: TransferRecord, resolvedSourceUri: Uri? = null): String? {
+        return try {
+            if (record.isMessage) {
+                val textBody = record.messageText ?: record.fileName
+                val baseName = sanitizeFileName(record.fileName.take(36)).removeSuffix(".txt")
+                val fileName = "$baseName.txt"
+                val sink = openDownloadSink(fileName, "text/plain")
+                try {
+                    BufferedOutputStream(sink.outputStream, CHUNK_SIZE_BYTES).use { out ->
+                        out.write(textBody.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                    sink.onComplete()
+                    sink.displayPath
+                } catch (e: Exception) {
+                    runCatching { sink.onAbort() }
+                    throw e
+                }
+            } else {
+                val uri = resolvedSourceUri
+                    ?: record.fileUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                    ?: return null
+                val inputStream = appContext.contentResolver.openInputStream(uri) ?: return null
+                val safeName = sanitizeFileName(record.fileName)
+                val safeMime = record.mimeType.ifBlank { "application/octet-stream" }
+                val sink = openDownloadSink(safeName, safeMime)
+                try {
+                    inputStream.use { input ->
+                        BufferedOutputStream(sink.outputStream, CHUNK_SIZE_BYTES).use { out ->
+                            val buf = ByteArray(CHUNK_SIZE_BYTES)
+                            while (true) {
+                                val r = input.read(buf)
+                                if (r == -1) break
+                                out.write(buf, 0, r)
+                            }
+                            out.flush()
+                        }
+                    }
+                    sink.onComplete()
+                    // Update record savedLocation & fileUri so opening/resending uses the saved copy
+                    _transfers.update { list ->
+                        list.map {
+                            if (it.id == record.id) {
+                                val updated = it.copy(
+                                    savedLocation = sink.displayPath,
+                                    fileUri = sink.savedUri ?: it.fileUri
+                                )
+                                persistRecord(updated)
+                                updated
+                            } else {
+                                it
+                            }
+                        }
+                    }
+                    sink.displayPath
+                } catch (e: Exception) {
+                    runCatching { sink.onAbort() }
+                    throw e
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed saving copy of ${record.fileName}", e)
+            null
+        }
     }
 
     fun startServer(onPortReady: (Int) -> Unit) {
@@ -208,7 +349,11 @@ class SocketTransferManager(
         id: String,
         text: String,
         peerName: String,
-        direction: TransferDirection
+        direction: TransferDirection,
+        replyToSender: String? = null,
+        replyToText: String? = null,
+        isForwarded: Boolean = false,
+        targetPeerId: String? = null
     ) {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return
@@ -224,7 +369,11 @@ class SocketTransferManager(
             status = TransferStatus.COMPLETED,
             savedLocation = if (direction == TransferDirection.RECEIVED) "Local DB" else "Sent",
             isMessage = true,
-            messageText = cleaned
+            messageText = cleaned,
+            targetPeerId = targetPeerId,
+            replyToSender = replyToSender?.trim()?.takeIf { it.isNotEmpty() },
+            replyToText = replyToText?.trim()?.takeIf { it.isNotEmpty() },
+            isForwarded = isForwarded
         )
         addOrUpdateRecord(record)
         historyDb.upsertTransfer(record)
@@ -240,7 +389,10 @@ class SocketTransferManager(
         mimeType: String,
         peerName: String,
         caption: String? = null,
-        targetPeerId: String? = null
+        targetPeerId: String? = null,
+        replyToSender: String? = null,
+        replyToText: String? = null,
+        isForwarded: Boolean = false
     ): ExternalReceiveHandle? {
         return try {
             val safeName = sanitizeFileName(rawFileName)
@@ -257,7 +409,10 @@ class SocketTransferManager(
                     speedMbps = 0.0,
                     status = TransferStatus.IN_PROGRESS,
                     messageText = caption?.trim()?.takeIf { it.isNotEmpty() },
-                    targetPeerId = targetPeerId
+                    targetPeerId = targetPeerId,
+                    replyToSender = replyToSender?.trim()?.takeIf { it.isNotEmpty() },
+                    replyToText = replyToText?.trim()?.takeIf { it.isNotEmpty() },
+                    isForwarded = isForwarded
                 )
             )
             onTransferStateChanged?.invoke()
@@ -337,7 +492,10 @@ class SocketTransferManager(
         peerName: String,
         caption: String? = null,
         sourceUri: String? = null,
-        targetPeerId: String? = null
+        targetPeerId: String? = null,
+        replyToSender: String? = null,
+        replyToText: String? = null,
+        isForwarded: Boolean = false
     ) {
         addOrUpdateRecord(
             TransferRecord(
@@ -352,7 +510,10 @@ class SocketTransferManager(
                 status = TransferStatus.IN_PROGRESS,
                 messageText = caption?.trim()?.takeIf { it.isNotEmpty() },
                 fileUri = sourceUri,
-                targetPeerId = targetPeerId
+                targetPeerId = targetPeerId,
+                replyToSender = replyToSender?.trim()?.takeIf { it.isNotEmpty() },
+                replyToText = replyToText?.trim()?.takeIf { it.isNotEmpty() },
+                isForwarded = isForwarded
             )
         )
         onTransferStateChanged?.invoke()
@@ -408,6 +569,7 @@ class SocketTransferManager(
 
         try {
             Socket().use { socket ->
+                activeSockets[transferId] = socket
                 socket.tcpNoDelay = true
                 socket.connect(InetSocketAddress(target.hostAddress, target.port), CONNECT_TIMEOUT_MS)
 
@@ -434,6 +596,9 @@ class SocketTransferManager(
 
                 BufferedInputStream(inputStream, CHUNK_SIZE_BYTES).use { bufferedIn ->
                     while (true) {
+                        if (cancelledIds.contains(transferId)) {
+                            throw IllegalStateException("Cancelled")
+                        }
                         val read = bufferedIn.read(buffer)
                         if (read == -1) break
                         dataOut.write(buffer, 0, read)
@@ -460,8 +625,12 @@ class SocketTransferManager(
                 markCompleted(transferId, finalSpeed, "Sent to ${target.displayName}")
             }
         } catch (e: Exception) {
+            val cancelled = cancelledIds.remove(transferId)
             Log.e(TAG, "Failed sending ${meta.fileName} to ${target.hostAddress}:${target.port}", e)
-            markFailed(transferId, e.message ?: "Socket transfer failed")
+            markFailed(transferId, if (cancelled) "Cancelled" else (e.message ?: "Socket transfer failed"))
+        } finally {
+            activeSockets.remove(transferId)
+            cancelledIds.remove(transferId)
         }
     }
 
@@ -488,6 +657,7 @@ class SocketTransferManager(
 
                 val id = UUID.randomUUID().toString()
                 transferId = id
+                activeSockets[id] = socket
 
                 addOrUpdateRecord(
                     TransferRecord(
@@ -513,6 +683,9 @@ class SocketTransferManager(
                 try {
                     BufferedOutputStream(sink.outputStream, CHUNK_SIZE_BYTES).use { out ->
                         while (fileSize == 0L || totalReceived < fileSize) {
+                            if (cancelledIds.contains(id)) {
+                                throw IllegalStateException("Cancelled")
+                            }
                             val toRead = if (fileSize > 0L) {
                                 minOf(buffer.size.toLong(), fileSize - totalReceived).toInt()
                             } else {
@@ -553,7 +726,15 @@ class SocketTransferManager(
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error receiving incoming file stream", e)
-            transferId?.let { markFailed(it, e.message ?: "Receive failed") }
+            transferId?.let { tid ->
+                val cancelled = cancelledIds.remove(tid)
+                markFailed(tid, if (cancelled) "Cancelled" else (e.message ?: "Receive failed"))
+            }
+        } finally {
+            transferId?.let { tid ->
+                activeSockets.remove(tid)
+                cancelledIds.remove(tid)
+            }
         }
     }
 

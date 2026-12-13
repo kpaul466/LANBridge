@@ -16,7 +16,7 @@
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
-    <link rel="stylesheet" href="./style.css?v=20261213b" />
+    <link rel="stylesheet" href="./style.css?v=20261213c" />
     <script src="./qrcode-local.js"></script>
   </head>
   <body>
@@ -292,6 +292,15 @@
           <ul id="queueList" class="wa-staged-chips"></ul>
         </section>
 
+        <!-- WhatsApp / Telegram Reply Preview Strip -->
+        <section id="replyPreviewBar" class="wa-reply-bar" hidden>
+          <div class="wa-reply-bar__content">
+            <div id="replyPreviewSender" class="wa-reply-bar__sender">Replying</div>
+            <div id="replyPreviewText" class="wa-reply-bar__text"></div>
+          </div>
+          <button id="cancelReplyBtn" type="button" class="icon-btn wa-reply-bar__close" aria-label="Cancel reply">✕</button>
+        </section>
+
         <!-- Bottom Composer Bar (Real-time Messages + Unrestricted Any File Picker + Media Picker + Send) -->
         <footer class="wa-composer">
           <input id="fileInput" type="file" multiple hidden />
@@ -525,11 +534,45 @@
     </div>
     <input id="resendFileInput" type="file" hidden />
 
+    <!-- FORWARD TO DEVICE MODAL -->
+    <div id="forwardModalBackdrop" class="file-modal-backdrop" hidden>
+      <div class="action-modal" role="dialog" aria-modal="true" aria-label="Forward to device">
+        <div class="file-modal__header">
+          <div class="file-modal__heading">
+            <h3 class="file-modal__title">Forward to…</h3>
+            <p id="forwardModalPreview" class="file-modal__meta"></p>
+          </div>
+          <button id="closeForwardModalBtn" type="button" class="icon-btn" aria-label="Close forward modal">✕</button>
+        </div>
+        <div id="forwardTargetList" class="action-modal__body"></div>
+      </div>
+    </div>
+
+    <!-- RENAME FILE OR MESSAGE MODAL -->
+    <div id="renameModalBackdrop" class="file-modal-backdrop" hidden>
+      <form id="renameModalForm" class="action-modal" role="dialog" aria-modal="true" aria-label="Rename item">
+        <div class="file-modal__header">
+          <div class="file-modal__heading">
+            <h3 id="renameModalTitle" class="file-modal__title">Rename</h3>
+          </div>
+          <button id="closeRenameModalBtn" type="button" class="icon-btn" aria-label="Close rename modal">✕</button>
+        </div>
+        <div class="action-modal__body">
+          <label id="renameModalLabel" for="renameModalInput" class="wa-field-label">New name</label>
+          <input id="renameModalInput" type="text" class="rename-modal__input" autocomplete="off" />
+        </div>
+        <div class="file-modal__footer">
+          <button id="cancelRenameModalBtn" type="button" class="btn btn--ghost btn--sm">Cancel</button>
+          <button type="submit" class="btn btn--primary btn--sm">Save Name</button>
+        </div>
+      </form>
+    </div>
+
     <!-- REAL-TIME FLOATING HEADS-UP POPUP NOTIFICATIONS (PC / Mobile Web) -->
     <div id="realtimePopupStack" class="popup-stack" aria-live="assertive"></div>
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <script src="./app.js?v=20261213b"></script>
+    <script src="./app.js?v=20261213c"></script>
   </body>
 </html>

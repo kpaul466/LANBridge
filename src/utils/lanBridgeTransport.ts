@@ -49,6 +49,9 @@ export interface IncomingFileMeta {
   caption?: string;
   chunkSize?: number;
   totalChunks?: number;
+  replyToSender?: string;
+  replyToText?: string;
+  forwarded?: boolean;
 }
 
 export interface IncomingChatMessage {
@@ -57,6 +60,16 @@ export interface IncomingChatMessage {
   senderName?: string;
   attachedFiles?: string[];
   timestamp?: number;
+  replyToSender?: string;
+  replyToText?: string;
+  forwarded?: boolean;
+}
+
+export interface SendOptions {
+  replyToSender?: string;
+  replyToText?: string;
+  forwarded?: boolean;
+  overrideFileName?: string;
 }
 
 export interface TransportCallbacks {
@@ -262,6 +275,8 @@ export class LanBridgeTransport {
   private activeOutgoingCount = 0;
   private incomingSessions = new Map<string, IncomingFileSession>();
   private outgoingTransfers = new Map<string, OutgoingTransferState>();
+  private outgoingTargets = new Map<string, string[]>();
+  private cancelledTransfers = new Set<string>();
 
   constructor(
     roomId: string,
@@ -375,7 +390,8 @@ export class LanBridgeTransport {
   public sendMessage(
     text: string,
     targetPeerId: string | null,
-    attachedFiles: string[] = []
+    attachedFiles: string[] = [],
+    options?: SendOptions
   ): { id: string; timestamp: number } | null {
     const cleaned = text.trim();
     if (!cleaned) return null;
@@ -386,6 +402,10 @@ export class LanBridgeTransport {
 
     const id = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const timestamp = Date.now();
+    const replyMeta: Record<string, unknown> = {};
+    if (options?.replyToSender?.trim()) replyMeta.replyToSender = options.replyToSender.trim();
+    if (options?.replyToText?.trim()) replyMeta.replyToText = options.replyToText.trim();
+    if (options?.forwarded) replyMeta.forwarded = true;
 
     for (const peer of targets) {
       if (peer.transport === 'local') {
@@ -398,6 +418,7 @@ export class LanBridgeTransport {
           text: cleaned,
           attachedFiles,
           timestamp,
+          ...replyMeta,
         });
       } else {
         const rtc = this.rtcSessions.get(peer.id);
@@ -411,6 +432,7 @@ export class LanBridgeTransport {
                 text: cleaned,
                 attachedFiles,
                 timestamp,
+                ...replyMeta,
               })
             );
           } catch {
@@ -426,6 +448,7 @@ export class LanBridgeTransport {
             text: cleaned,
             attachedFiles,
             timestamp,
+            ...replyMeta,
           },
           true,
           false
@@ -433,6 +456,87 @@ export class LanBridgeTransport {
       }
     }
     return { id, timestamp };
+  }
+
+  public cancelTransfer(transferId: string, reason = 'Cancelled'): boolean {
+    if (!transferId) return false;
+    this.cancelledTransfers.add(transferId);
+    let affected = false;
+
+    const outState = this.outgoingTransfers.get(transferId);
+    if (outState) {
+      affected = true;
+      for (const ps of outState.peers.values()) {
+        ps.error = reason;
+      }
+      this.notifyAckWaiters(outState);
+    }
+
+    const trackedPeerIds = this.outgoingTargets.get(transferId);
+    if (trackedPeerIds && trackedPeerIds.length > 0) {
+      affected = true;
+      for (const pid of trackedPeerIds) {
+        const peer = this.peers.get(pid);
+        if (peer?.transport === 'local') {
+          this.bc?.postMessage({
+            type: 'file-cancel',
+            from: this.clientId,
+            target: pid,
+            id: transferId,
+            reason,
+          });
+        } else {
+          const dc = this.rtcSessions.get(pid)?.dc;
+          if (dc?.readyState === 'open') {
+            try {
+              dc.send(JSON.stringify({ t: 'file-cancel', id: transferId, reason }));
+            } catch {
+              // fall through
+            }
+          }
+          this.publishSignal(
+            { type: 'file-cancel', target: pid, id: transferId, reason },
+            true,
+            false
+          );
+        }
+      }
+    }
+
+    const inSession = this.incomingSessions.get(transferId);
+    if (inSession) {
+      affected = true;
+      inSession.finalized = true;
+      if (inSession.idleTimer !== null) window.clearTimeout(inSession.idleTimer);
+      this.incomingSessions.delete(transferId);
+      const peer = this.peers.get(inSession.peerId);
+      if (peer?.transport === 'local') {
+        this.bc?.postMessage({
+          type: 'file-cancel',
+          from: this.clientId,
+          target: inSession.peerId,
+          id: transferId,
+          reason,
+        });
+      } else {
+        const dc = this.rtcSessions.get(inSession.peerId)?.dc;
+        if (dc?.readyState === 'open') {
+          try {
+            dc.send(JSON.stringify({ t: 'file-cancel', id: transferId, reason }));
+          } catch {
+            // fall through
+          }
+        }
+        this.publishSignal(
+          { type: 'file-cancel', target: inSession.peerId, id: transferId, reason },
+          true,
+          false
+        );
+      }
+      this.callbacks.onIncomingFileFail?.(transferId, reason);
+    }
+
+    return affected;
   }
 
   public hasActiveTransfers(): boolean {
@@ -444,7 +548,8 @@ export class LanBridgeTransport {
     transferId: string,
     targetPeerId: string | null,
     onProgress: (progressPct: number, speedMbps: number) => void,
-    caption?: string
+    caption?: string,
+    options?: SendOptions
   ): Promise<{ finalSpeedMbps: number; ok: boolean; error?: string }> {
     const targets = targetPeerId
       ? ([this.peers.get(targetPeerId)].filter(Boolean) as BridgePeer[])
@@ -476,16 +581,20 @@ export class LanBridgeTransport {
         ? MQTT_CHUNK_BYTES
         : P2P_CHUNK_BYTES;
     const totalChunks = file.size > 0 ? Math.ceil(file.size / chunkSize) : 0;
+    const effectiveName = options?.overrideFileName?.trim() || file.name;
 
     const meta: IncomingFileMeta = {
       id: transferId,
-      name: file.name,
+      name: effectiveName,
       size: file.size,
       mime: file.type || 'application/octet-stream',
       senderName: this.localName,
       caption: caption?.trim() || undefined,
       chunkSize,
       totalChunks,
+      ...(options?.replyToSender?.trim() ? { replyToSender: options.replyToSender.trim() } : {}),
+      ...(options?.replyToText?.trim() ? { replyToText: options.replyToText.trim() } : {}),
+      ...(options?.forwarded ? { forwarded: true } : {}),
     };
 
     const outgoingState: OutgoingTransferState | null =
@@ -513,11 +622,19 @@ export class LanBridgeTransport {
     if (outgoingState) {
       this.outgoingTransfers.set(transferId, outgoingState);
     }
+    this.outgoingTargets.set(
+      transferId,
+      targets.map((t) => t.id)
+    );
 
     this.activeOutgoingCount += 1;
     let latestSpeed = 0;
 
     try {
+      if (this.cancelledTransfers.has(transferId)) {
+        return { finalSpeedMbps: 0, ok: false, error: 'Cancelled' };
+      }
+
       // 1. Send metadata
       for (const p of p2pTargets) {
         const dc = this.rtcSessions.get(p.id)?.dc;
@@ -544,6 +661,9 @@ export class LanBridgeTransport {
       for (let seq = 0; seq < totalChunks; seq++) {
         if (this.destroyed) {
           return { finalSpeedMbps: latestSpeed, ok: false, error: 'Connection closed' };
+        }
+        if (this.cancelledTransfers.has(transferId)) {
+          return { finalSpeedMbps: latestSpeed, ok: false, error: 'Cancelled' };
         }
         const start = seq * chunkSize;
         const end = Math.min(start + chunkSize, file.size);
@@ -639,6 +759,10 @@ export class LanBridgeTransport {
         }
       }
 
+      if (this.cancelledTransfers.has(transferId)) {
+        return { finalSpeedMbps: latestSpeed, ok: false, error: 'Cancelled' };
+      }
+
       onProgress(100, latestSpeed);
       return { finalSpeedMbps: latestSpeed, ok: true };
     } finally {
@@ -646,6 +770,8 @@ export class LanBridgeTransport {
       if (outgoingState) {
         this.outgoingTransfers.delete(transferId);
       }
+      this.outgoingTargets.delete(transferId);
+      this.cancelledTransfers.delete(transferId);
     }
   }
 
@@ -843,10 +969,11 @@ export class LanBridgeTransport {
   ): Promise<{ ok: boolean; error?: string }> {
     for (let round = 0; round < MAX_RECOVERY_ROUNDS; round++) {
       if (this.destroyed) return { ok: false, error: 'Connection closed' };
+      if (this.cancelledTransfers.has(transferId)) return { ok: false, error: 'Cancelled' };
 
       // Wait up to 3.5s for ACKs or missing-chunk requests from receivers
       const waitDeadline = Date.now() + (round === 0 ? 3500 : 4000);
-      while (!this.destroyed && Date.now() < waitDeadline) {
+      while (!this.destroyed && !this.cancelledTransfers.has(transferId) && Date.now() < waitDeadline) {
         const peerStates = Array.from(state.peers.values());
         const anyError = peerStates.find((ps) => ps.error);
         if (anyError) return { ok: false, error: anyError.error || 'Receiver reported transfer error' };
@@ -1193,6 +1320,8 @@ export class LanBridgeTransport {
         this.callbacks.onIncomingFileChunk(msg.id, bytes);
       } else if (msg.type === 'file-done') {
         this.callbacks.onIncomingFileDone(msg.id);
+      } else if (msg.type === 'file-cancel' && typeof msg.id === 'string') {
+        this.handleRemoteFileCancel(msg.id, typeof msg.reason === 'string' ? msg.reason : 'Cancelled by peer');
       } else if (msg.type === 'chat-msg' && typeof msg.text === 'string') {
         const p = this.peers.get(msg.from);
         this.callbacks.onIncomingMessage?.(
@@ -1202,6 +1331,9 @@ export class LanBridgeTransport {
             senderName: msg.senderName || p?.name,
             attachedFiles: Array.isArray(msg.attachedFiles) ? msg.attachedFiles : undefined,
             timestamp: Number(msg.timestamp) || Date.now(),
+            replyToSender: typeof msg.replyToSender === 'string' ? msg.replyToSender : undefined,
+            replyToText: typeof msg.replyToText === 'string' ? msg.replyToText : undefined,
+            forwarded: msg.forwarded === true,
           },
           msg.from,
           p?.name || 'Browser Tab'
@@ -1648,6 +1780,11 @@ export class LanBridgeTransport {
       return;
     }
 
+    if (msgType === 'file-cancel' && typeof msg.id === 'string') {
+      this.handleRemoteFileCancel(msg.id, typeof msg.reason === 'string' ? msg.reason : 'Cancelled by peer');
+      return;
+    }
+
     if (msgType === 'chat-msg' && typeof msg.text === 'string') {
       const peer = this.peers.get(peerId);
       if (peer) peer.lastSeen = Date.now();
@@ -1658,6 +1795,9 @@ export class LanBridgeTransport {
           senderName: typeof msg.senderName === 'string' ? msg.senderName : peer?.name,
           attachedFiles: Array.isArray(msg.attachedFiles) ? (msg.attachedFiles as string[]) : undefined,
           timestamp: typeof msg.timestamp === 'number' ? msg.timestamp : Date.now(),
+          replyToSender: typeof msg.replyToSender === 'string' ? msg.replyToSender : undefined,
+          replyToText: typeof msg.replyToText === 'string' ? msg.replyToText : undefined,
+          forwarded: msg.forwarded === true,
         },
         peerId,
         peer?.name || 'Connected Device'
@@ -1670,6 +1810,24 @@ export class LanBridgeTransport {
         msg.payload as { versionCode: number; versionName: string; apkUrl: string }
       );
     }
+  }
+
+  private handleRemoteFileCancel(transferId: string, reason: string): void {
+    this.cancelledTransfers.add(transferId);
+    const outState = this.outgoingTransfers.get(transferId);
+    if (outState) {
+      for (const ps of outState.peers.values()) {
+        ps.error = reason;
+      }
+      this.notifyAckWaiters(outState);
+    }
+    const inSession = this.incomingSessions.get(transferId);
+    if (inSession) {
+      inSession.finalized = true;
+      if (inSession.idleTimer !== null) window.clearTimeout(inSession.idleTimer);
+      this.incomingSessions.delete(transferId);
+    }
+    this.callbacks.onIncomingFileFail?.(transferId, reason);
   }
 
   private createRtcSession(peerId: string): RtcSession {
@@ -1733,6 +1891,8 @@ export class LanBridgeTransport {
             this.callbacks.onIncomingFileMeta(msg.meta, peerId, peer?.name || 'Connected Device');
           } else if (msg.t === 'file-done' && msg.id) {
             this.callbacks.onIncomingFileDone(String(msg.id));
+          } else if (msg.t === 'file-cancel' && msg.id) {
+            this.handleRemoteFileCancel(String(msg.id), typeof msg.reason === 'string' ? msg.reason : 'Cancelled by peer');
           } else if (msg.t === 'chat-msg' && typeof msg.text === 'string') {
             this.callbacks.onIncomingMessage?.(
               {
@@ -1741,6 +1901,9 @@ export class LanBridgeTransport {
                 senderName: typeof msg.senderName === 'string' ? msg.senderName : peer?.name,
                 attachedFiles: Array.isArray(msg.attachedFiles) ? msg.attachedFiles : undefined,
                 timestamp: Number(msg.timestamp) || Date.now(),
+                replyToSender: typeof msg.replyToSender === 'string' ? msg.replyToSender : undefined,
+                replyToText: typeof msg.replyToText === 'string' ? msg.replyToText : undefined,
+                forwarded: msg.forwarded === true,
               },
               peerId,
               peer?.name || 'Connected Device'

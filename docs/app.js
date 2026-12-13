@@ -140,6 +140,21 @@
     closeFileModalBtn: document.getElementById('closeFileModalBtn'),
     fileModalCloseFootBtn: document.getElementById('fileModalCloseFootBtn'),
     resendFileInput: document.getElementById('resendFileInput'),
+    replyPreviewBar: document.getElementById('replyPreviewBar'),
+    replyPreviewSender: document.getElementById('replyPreviewSender'),
+    replyPreviewText: document.getElementById('replyPreviewText'),
+    cancelReplyBtn: document.getElementById('cancelReplyBtn'),
+    forwardModalBackdrop: document.getElementById('forwardModalBackdrop'),
+    closeForwardModalBtn: document.getElementById('closeForwardModalBtn'),
+    forwardModalPreview: document.getElementById('forwardModalPreview'),
+    forwardTargetList: document.getElementById('forwardTargetList'),
+    renameModalBackdrop: document.getElementById('renameModalBackdrop'),
+    renameModalForm: document.getElementById('renameModalForm'),
+    renameModalTitle: document.getElementById('renameModalTitle'),
+    renameModalLabel: document.getElementById('renameModalLabel'),
+    renameModalInput: document.getElementById('renameModalInput'),
+    closeRenameModalBtn: document.getElementById('closeRenameModalBtn'),
+    cancelRenameModalBtn: document.getElementById('cancelRenameModalBtn'),
     toast: document.getElementById('toast'),
   };
 
@@ -188,11 +203,17 @@
     incomingBuffers: new Map(),
     incomingSessions: new Map(),
     outgoingTransfers: new Map(),
+    outgoingTargets: new Map(),
+    cancelledTransfers: new Set(),
     fileStore: new Map(),
     preferredBrokerIndex: 0,
     activeOutgoingCount: 0,
     activeFileModalRecord: null,
-    resendTargetRecord: null,
+    resendPickerContext: null,
+    openMenuId: null,
+    replyingTo: null,
+    forwardModalRecord: null,
+    renameModalRecord: null,
     toastTimer: null,
     keepAliveTimer: null,
     pruneTimer: null,
@@ -702,8 +723,29 @@
           progress: record.status === 'failed' ? Number(record.progress) || 0 : 100,
           status: record.status === 'failed' ? 'failed' : 'completed',
           errorMessage: record.errorMessage || undefined,
+          replyToSender: record.replyToSender || undefined,
+          replyToText: record.replyToText || undefined,
+          forwarded: record.forwarded ? true : undefined,
           timestamp: record.timestamp || Date.now(),
         });
+        tx.oncomplete = function () {
+          resolve();
+        };
+        tx.onerror = function () {
+          resolve();
+        };
+      } catch (e) {
+        resolve();
+      }
+    });
+  }
+
+  function dbDeleteTransfer(id) {
+    if (!state.db || !id) return Promise.resolve();
+    return new Promise(function (resolve) {
+      try {
+        var tx = state.db.transaction('transfers', 'readwrite');
+        tx.objectStore('transfers').delete(id);
         tx.oncomplete = function () {
           resolve();
         };
@@ -1290,9 +1332,87 @@
       if (state.queue[i].status === 'sending') return true;
     }
     for (var j = 0; j < state.history.length; j++) {
-      if (state.history[j].status === 'receiving') return true;
+      if (state.history[j].status === 'receiving' || state.history[j].status === 'sending') return true;
     }
     return false;
+  }
+
+  function handleRemoteFileCancel(transferId, reason) {
+    if (!transferId) return;
+    state.cancelledTransfers.add(transferId);
+    var outState = state.outgoingTransfers.get(transferId);
+    if (outState) {
+      outState.peers.forEach(function (ps) {
+        ps.error = reason || 'Cancelled by peer';
+      });
+      notifyAckWaiters(outState);
+    }
+    var inSession = state.incomingSessions.get(transferId);
+    if (inSession) {
+      inSession.finalized = true;
+      if (inSession.idleTimer) clearTimeout(inSession.idleTimer);
+      state.incomingSessions.delete(transferId);
+    }
+    failIncomingFile(transferId, reason || 'Cancelled by peer');
+  }
+
+  function cancelTransferById(transferId, reason) {
+    if (!transferId) return;
+    var r = reason || 'Cancelled by user';
+    state.cancelledTransfers.add(transferId);
+
+    var outState = state.outgoingTransfers.get(transferId);
+    if (outState) {
+      outState.peers.forEach(function (ps) {
+        ps.error = r;
+      });
+      notifyAckWaiters(outState);
+    }
+
+    var trackedPeers = state.outgoingTargets.get(transferId);
+    if (trackedPeers && trackedPeers.length > 0) {
+      trackedPeers.forEach(function (pid) {
+        var peer = state.peers.get(pid);
+        if (peer && peer.transport === 'local') {
+          state.bc &&
+            state.bc.postMessage({ type: 'file-cancel', from: localClientId, target: pid, id: transferId, reason: r });
+        } else {
+          var rtc = state.rtcSessions.get(pid);
+          if (rtc && rtc.dc && rtc.dc.readyState === 'open') {
+            try {
+              rtc.dc.send(JSON.stringify({ t: 'file-cancel', id: transferId, reason: r }));
+            } catch (e) {}
+          }
+          publishSignal({ type: 'file-cancel', target: pid, id: transferId, reason: r }, true, false);
+        }
+      });
+    }
+
+    var inSession = state.incomingSessions.get(transferId);
+    if (inSession) {
+      inSession.finalized = true;
+      if (inSession.idleTimer) clearTimeout(inSession.idleTimer);
+      state.incomingSessions.delete(transferId);
+      var p = state.peers.get(inSession.peerId);
+      if (p && p.transport === 'local') {
+        state.bc &&
+          state.bc.postMessage({
+            type: 'file-cancel',
+            from: localClientId,
+            target: inSession.peerId,
+            id: transferId,
+            reason: r,
+          });
+      } else {
+        var rtcIn = state.rtcSessions.get(inSession.peerId);
+        if (rtcIn && rtcIn.dc && rtcIn.dc.readyState === 'open') {
+          try {
+            rtcIn.dc.send(JSON.stringify({ t: 'file-cancel', id: transferId, reason: r }));
+          } catch (e2) {}
+        }
+        publishSignal({ type: 'file-cancel', target: inSession.peerId, id: transferId, reason: r }, true, false);
+      }
+    }
   }
 
   function announceHello(targetId) {
@@ -1375,6 +1495,8 @@
             registerIncomingFileMeta(m.meta, peerId, peer ? peer.name : 'Connected Device');
           } else if (m.t === 'file-done' && m.id) {
             registerIncomingFileDone(String(m.id));
+          } else if (m.t === 'file-cancel' && m.id) {
+            handleRemoteFileCancel(String(m.id), m.reason ? String(m.reason) : 'Cancelled by peer');
           } else if (m.t === 'chat-msg' && m.text) {
             registerIncomingMessage(m, peerId, peer ? peer.name : 'Connected Device');
           }
@@ -1597,6 +1719,8 @@
       var pAck = state.peers.get(peerId);
       if (pAck) pAck.lastSeen = Date.now();
       handleIncomingFileAck(peerId, msg);
+    } else if (t === 'file-cancel' && msg.id) {
+      handleRemoteFileCancel(String(msg.id), msg.reason ? String(msg.reason) : 'Cancelled by peer');
     } else if (t === 'chat-msg' && msg.text) {
       var p3 = state.peers.get(peerId);
       if (p3) p3.lastSeen = Date.now();
@@ -1771,6 +1895,8 @@
         registerIncomingFileChunk(msg.id, msg.chunk);
       } else if (msg.type === 'file-done') {
         registerIncomingFileDone(msg.id);
+      } else if (msg.type === 'file-cancel' && msg.id) {
+        handleRemoteFileCancel(String(msg.id), msg.reason ? String(msg.reason) : 'Cancelled by peer');
       } else if (msg.type === 'chat-msg' && msg.text) {
         var peerMsg = state.peers.get(msg.from);
         registerIncomingMessage(msg, msg.from, peerMsg ? peerMsg.name : 'Browser Tab');
@@ -2109,6 +2235,7 @@
 
     var chronological = filtered.slice().reverse();
     chronological.forEach(function (item) {
+      var isInProgress = item.status === 'sending' || item.status === 'receiving';
       var li = document.createElement('li');
       li.className =
         item.direction === 'sent'
@@ -2118,13 +2245,149 @@
       var bubble = document.createElement('div');
       bubble.className = item.kind === 'message' ? 'wa-bubble wa-bubble--message' : 'wa-bubble';
 
+      /* Header row: Forwarded tag + Sender/Recipient + WhatsApp/Telegram Dropdown Symbol */
+      var headRow = document.createElement('div');
+      headRow.className = 'wa-bubble__head';
+
+      var headLeft = document.createElement('div');
+      headLeft.className = 'wa-bubble__head-left';
+
+      if (item.forwarded) {
+        var fwdTag = document.createElement('div');
+        fwdTag.className = 'wa-bubble__forwarded';
+        fwdTag.textContent = '↪ Forwarded';
+        headLeft.appendChild(fwdTag);
+      }
+
       var peerHeader = document.createElement('div');
       peerHeader.className = 'wa-bubble__peer';
       peerHeader.textContent =
         item.direction === 'received'
           ? 'From: ' + (item.peerName || 'Connected Device')
           : 'Sent to: ' + (item.peerName || 'Connected Device');
-      bubble.appendChild(peerHeader);
+      headLeft.appendChild(peerHeader);
+      headRow.appendChild(headLeft);
+
+      var menuWrap = document.createElement('div');
+      menuWrap.className = 'wa-bubble__menu-wrap';
+      menuWrap.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+      });
+
+      var isMenuOpen = state.openMenuId === item.id;
+      var menuBtn = document.createElement('button');
+      menuBtn.type = 'button';
+      menuBtn.className = isMenuOpen ? 'wa-bubble__menu-btn wa-bubble__menu-btn--open' : 'wa-bubble__menu-btn';
+      menuBtn.textContent = '▾';
+      menuBtn.setAttribute('aria-label', 'Message and file options');
+      menuBtn.setAttribute('aria-expanded', isMenuOpen ? 'true' : 'false');
+      menuBtn.title = 'Options (Reply, Forward, Resend, Cancel, Rename, Save, Delete)';
+      menuBtn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        state.openMenuId = state.openMenuId === item.id ? null : item.id;
+        renderHistoryList();
+      });
+      menuWrap.appendChild(menuBtn);
+
+      if (isMenuOpen) {
+        var dropdown = document.createElement('div');
+        dropdown.className = 'wa-bubble__dropdown';
+        dropdown.setAttribute('role', 'menu');
+
+        var actions = [
+          {
+            label: '↩  Reply',
+            cls: '',
+            onClick: function () {
+              startReplyToRecord(item);
+            },
+          },
+          {
+            label: '↪  Forward',
+            cls: '',
+            onClick: function () {
+              openForwardModal(item);
+            },
+          },
+          {
+            label: '↻  Resend',
+            cls: '',
+            onClick: function () {
+              state.openMenuId = null;
+              renderHistoryList();
+              sendExistingRecordToTarget(item, undefined, {});
+            },
+          },
+          {
+            label: isInProgress ? '⊘  Cancel Transfer' : '⊘  Cancel',
+            cls: isInProgress ? 'wa-bubble__dropdown-item--amber' : '',
+            onClick: function () {
+              cancelRecordTransfer(item);
+            },
+          },
+          {
+            label: '✎  Rename',
+            cls: '',
+            onClick: function () {
+              openRenameModal(item);
+            },
+          },
+          {
+            label: '⬇  Save',
+            cls: '',
+            onClick: function () {
+              saveRecordCopy(item);
+            },
+          },
+          { sep: true },
+          {
+            label: '🗑  Delete',
+            cls: 'wa-bubble__dropdown-item--danger',
+            onClick: function () {
+              deleteRecordItem(item);
+            },
+          },
+        ];
+
+        actions.forEach(function (act) {
+          if (act.sep) {
+            var sep = document.createElement('div');
+            sep.className = 'wa-bubble__dropdown-sep';
+            dropdown.appendChild(sep);
+            return;
+          }
+          var optBtn = document.createElement('button');
+          optBtn.type = 'button';
+          optBtn.setAttribute('role', 'menuitem');
+          optBtn.className = 'wa-bubble__dropdown-item' + (act.cls ? ' ' + act.cls : '');
+          optBtn.textContent = act.label;
+          optBtn.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            act.onClick();
+          });
+          dropdown.appendChild(optBtn);
+        });
+
+        menuWrap.appendChild(dropdown);
+      }
+
+      headRow.appendChild(menuWrap);
+      bubble.appendChild(headRow);
+
+      /* Quoted Reply Box */
+      if (item.replyToText) {
+        var replyBox = document.createElement('div');
+        replyBox.className = 'wa-bubble__reply-quote';
+        var replySender = document.createElement('div');
+        replySender.className = 'wa-bubble__reply-sender';
+        replySender.textContent = item.replyToSender || 'Reply';
+        var replyText = document.createElement('div');
+        replyText.className = 'wa-bubble__reply-text';
+        replyText.textContent = item.replyToText;
+        replyBox.appendChild(replySender);
+        replyBox.appendChild(replyText);
+        bubble.appendChild(replyBox);
+      }
 
       if (item.kind === 'message') {
         var msgBody = document.createElement('div');
@@ -2150,7 +2413,7 @@
       } else {
         var main = document.createElement('div');
         main.className = 'wa-bubble__main';
-        if (item.status !== 'receiving') {
+        if (!isInProgress) {
           main.classList.add('wa-bubble__main--clickable');
           if (item.status === 'failed') main.classList.add('wa-bubble__main--failed');
           main.setAttribute('role', 'button');
@@ -2179,7 +2442,9 @@
           (item.status === 'completed'
             ? ' · ' + (item.speedMbps || 0).toFixed(2) + ' MB/s'
             : item.status === 'failed'
-            ? ' · Transfer incomplete'
+            ? item.errorMessage === 'Cancelled by user'
+              ? ' · Cancelled'
+              : ' · Transfer incomplete'
             : ' · ' + item.progress + '%');
         info.appendChild(name);
         info.appendChild(meta);
@@ -2197,6 +2462,12 @@
               ? 'Saved to ' + item.savedTo + ' · Tap to open or resend'
               : 'Tap to open or resend';
           info.appendChild(saved);
+        } else {
+          var activeHint = document.createElement('div');
+          activeHint.className = 'wa-bubble__hint';
+          activeHint.textContent =
+            item.status === 'sending' ? 'Sending... (use ▾ to Cancel)' : 'Receiving... (use ▾ to Cancel)';
+          info.appendChild(activeHint);
         }
         main.appendChild(info);
 
@@ -2221,7 +2492,7 @@
           bubble.appendChild(cap);
         }
 
-        if (item.status === 'receiving') {
+        if (isInProgress) {
           var track = document.createElement('div');
           track.className = 'progress-track';
           var fill = document.createElement('div');
@@ -2241,14 +2512,18 @@
         item.status === 'failed' ? 'wa-bubble__check wa-bubble__check--failed' : 'wa-bubble__check';
       statusSpan.textContent =
         item.status === 'failed'
-          ? '✕ Failed'
+          ? item.errorMessage === 'Cancelled by user'
+            ? '⊘ Cancelled'
+            : '✕ Failed'
           : item.status === 'completed'
           ? item.direction === 'sent'
             ? '✓✓ Sent'
             : item.kind === 'message'
             ? '✓ Received'
             : '✓ Saved in Local DB'
-          : 'Transferring...';
+          : item.status === 'sending'
+          ? 'Sending...'
+          : 'Receiving...';
       foot.appendChild(timeSpan);
       foot.appendChild(statusSpan);
       bubble.appendChild(foot);
@@ -2257,7 +2532,7 @@
       el.historyList.appendChild(li);
     });
 
-    if (filtered.length > 0) {
+    if (filtered.length > 0 && !state.openMenuId) {
       el.chatStream.scrollTop = el.chatStream.scrollHeight;
     }
   }
@@ -2283,6 +2558,9 @@
       speedMbps: 0,
       progress: 100,
       status: 'completed',
+      replyToSender: typeof msg.replyToSender === 'string' ? msg.replyToSender : undefined,
+      replyToText: typeof msg.replyToText === 'string' ? msg.replyToText : undefined,
+      forwarded: msg.forwarded === true,
       timestamp: Number(msg.timestamp) || Date.now(),
       blobUrl: null,
     };
@@ -2297,7 +2575,7 @@
     });
   }
 
-  function sendChatMessage(text, overrideTargetId, attachedFiles) {
+  function sendChatMessage(text, overrideTargetId, attachedFiles, opts) {
     var cleaned = String(text || '').trim();
     if (!cleaned || state.peers.size === 0) return;
     persistOneHourSession(state.roomId, true);
@@ -2308,10 +2586,14 @@
     var targetName = selectedPeer ? selectedPeer.name : 'All Connected (' + state.peers.size + ')';
     var msgId = 'msg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
     var ts = Date.now();
+    var extra = {};
+    if (opts && opts.replyToSender) extra.replyToSender = String(opts.replyToSender);
+    if (opts && opts.replyToText) extra.replyToText = String(opts.replyToText);
+    if (opts && opts.forwarded) extra.forwarded = true;
 
     targets.forEach(function (p) {
       if (p.transport === 'local') {
-        state.bc && state.bc.postMessage({
+        state.bc && state.bc.postMessage(Object.assign({
           type: 'chat-msg',
           id: msgId,
           from: localClientId,
@@ -2320,22 +2602,22 @@
           text: cleaned,
           attachedFiles: attachedFiles || [],
           timestamp: ts,
-        });
+        }, extra));
       } else {
         var rtc = state.rtcSessions.get(p.id);
         if (rtc && rtc.dc && rtc.dc.readyState === 'open') {
           try {
-            rtc.dc.send(JSON.stringify({
+            rtc.dc.send(JSON.stringify(Object.assign({
               t: 'chat-msg',
               id: msgId,
               senderName: state.deviceName,
               text: cleaned,
               attachedFiles: attachedFiles || [],
               timestamp: ts,
-            }));
+            }, extra)));
           } catch (e) {}
         }
-        publishSignal({
+        publishSignal(Object.assign({
           type: 'chat-msg',
           id: msgId,
           target: p.id,
@@ -2343,7 +2625,7 @@
           text: cleaned,
           attachedFiles: attachedFiles || [],
           timestamp: ts,
-        }, true, false);
+        }, extra), true, false);
       }
     });
 
@@ -2360,6 +2642,9 @@
       speedMbps: 0,
       progress: 100,
       status: 'completed',
+      replyToSender: extra.replyToSender,
+      replyToText: extra.replyToText,
+      forwarded: extra.forwarded === true,
       timestamp: ts,
       blobUrl: null,
     };
@@ -2400,6 +2685,9 @@
       speedMbps: 0,
       progress: 0,
       status: 'receiving',
+      replyToSender: typeof meta.replyToSender === 'string' ? meta.replyToSender : undefined,
+      replyToText: typeof meta.replyToText === 'string' ? meta.replyToText : undefined,
+      forwarded: meta.forwarded === true,
       timestamp: Date.now(),
       blobUrl: null,
     });
@@ -2708,8 +2996,9 @@
 
   async function verifyAndRecoverRelayTransfer(file, transferId, chunkSize, totalChunks, relayTargets, outState, useHttpsFallback) {
     for (var round = 0; round < MAX_RECOVERY_ROUNDS; round++) {
+      if (state.cancelledTransfers.has(transferId)) return { ok: false, error: 'Cancelled by user' };
       var waitDeadline = Date.now() + (round === 0 ? 3500 : 4000);
-      while (state.topic && Date.now() < waitDeadline) {
+      while (state.topic && !state.cancelledTransfers.has(transferId) && Date.now() < waitDeadline) {
         var vals = Array.from(outState.peers.values());
         var errState = vals.find(function (ps) { return Boolean(ps.error); });
         if (errState) return { ok: false, error: errState.error || 'Receiver reported transfer error' };
@@ -2888,7 +3177,7 @@
     });
   }
 
-  async function sendSingleFileReliable(item, targets, targetPeerId, targetName, itemCaption) {
+  async function sendSingleFileReliable(item, targets, targetPeerId, targetName, itemCaption, opts) {
     var p2pTargets = [];
     var localTargets = [];
     var relayTargets = [];
@@ -2913,17 +3202,18 @@
       : P2P_CHUNK_BYTES;
     var totalChunks = item.file.size > 0 ? Math.ceil(item.file.size / chunkSize) : 0;
     var fileMime = item.file.type || 'application/octet-stream';
+    var effectiveName = (opts && opts.overrideFileName) || item.file.name;
     var fileBlobUrl = URL.createObjectURL(item.file);
     state.fileStore.set(item.id, {
       blob: item.file,
       url: fileBlobUrl,
-      name: item.file.name,
+      name: effectiveName,
       mime: fileMime,
     });
 
     var metaPayload = {
       id: item.id,
-      name: item.file.name,
+      name: effectiveName,
       size: item.file.size,
       mime: fileMime,
       senderName: state.deviceName,
@@ -2931,6 +3221,35 @@
       chunkSize: chunkSize,
       totalChunks: totalChunks,
     };
+    if (opts && opts.replyToSender) metaPayload.replyToSender = String(opts.replyToSender);
+    if (opts && opts.replyToText) metaPayload.replyToText = String(opts.replyToText);
+    if (opts && opts.forwarded) metaPayload.forwarded = true;
+
+    var liveRecord = {
+      id: item.id,
+      kind: 'file',
+      name: effectiveName,
+      caption: itemCaption,
+      mime: fileMime,
+      size: item.file.size,
+      direction: 'sent',
+      peerId: targetPeerId,
+      peerName: targetName,
+      savedTo: 'Sending...',
+      speedMbps: 0,
+      progress: 0,
+      status: 'sending',
+      replyToSender: metaPayload.replyToSender,
+      replyToText: metaPayload.replyToText,
+      forwarded: metaPayload.forwarded === true,
+      timestamp: Date.now(),
+      blobUrl: fileBlobUrl,
+    };
+    state.history = state.history.filter(function (h) {
+      return h.id !== item.id;
+    });
+    state.history.unshift(liveRecord);
+    renderHistoryList();
 
     var outState = null;
     if (relayTargets.length > 0) {
@@ -2949,181 +3268,476 @@
       outState = { id: item.id, peers: peerMap, waiters: [] };
       state.outgoingTransfers.set(item.id, outState);
     }
+    state.outgoingTargets.set(
+      item.id,
+      targets.map(function (t) {
+        return t.id;
+      })
+    );
 
     state.activeOutgoingCount += 1;
     var ok = true;
     var errorMsg = '';
 
     try {
-      p2pTargets.forEach(function (p) {
-        var dc = state.rtcSessions.get(p.id).dc;
-        if (dc && dc.readyState === 'open') dc.send(JSON.stringify({ t: 'file-meta', meta: metaPayload }));
-      });
-      localTargets.forEach(function (p) {
-        state.bc && state.bc.postMessage({ type: 'file-meta', from: localClientId, target: p.id, meta: metaPayload });
-      });
-      relayTargets.forEach(function (p) {
-        publishSignal({ type: 'file-meta', target: p.id, meta: metaPayload }, true, false);
-      });
+      if (state.cancelledTransfers.has(item.id)) {
+        ok = false;
+        errorMsg = 'Cancelled by user';
+      } else {
+        p2pTargets.forEach(function (p) {
+          var dc = state.rtcSessions.get(p.id).dc;
+          if (dc && dc.readyState === 'open') dc.send(JSON.stringify({ t: 'file-meta', meta: metaPayload }));
+        });
+        localTargets.forEach(function (p) {
+          state.bc && state.bc.postMessage({ type: 'file-meta', from: localClientId, target: p.id, meta: metaPayload });
+        });
+        relayTargets.forEach(function (p) {
+          publishSignal({ type: 'file-meta', target: p.id, meta: metaPayload }, true, false);
+        });
 
-      if (relayTargets.length > 0) await sleepMs(80);
+        if (relayTargets.length > 0) await sleepMs(80);
 
-      var startedAt = performance.now();
-      var sentBytes = 0;
+        var startedAt = performance.now();
+        var sentBytes = 0;
 
-      for (var seq = 0; seq < totalChunks; seq++) {
-        var start = seq * chunkSize;
-        var end = Math.min(start + chunkSize, item.file.size);
-        var buf = await item.file.slice(start, end).arrayBuffer();
-        var chunk = new Uint8Array(buf);
+        for (var seq = 0; seq < totalChunks; seq++) {
+          if (state.cancelledTransfers.has(item.id)) {
+            ok = false;
+            errorMsg = 'Cancelled by user';
+            break;
+          }
+          var start = seq * chunkSize;
+          var end = Math.min(start + chunkSize, item.file.size);
+          var buf = await item.file.slice(start, end).arrayBuffer();
+          var chunk = new Uint8Array(buf);
 
-        if (p2pTargets.length > 0) {
-          var packed = packBinaryChunk(item.id, chunk);
-          for (var j = 0; j < p2pTargets.length; j++) {
-            var dc = state.rtcSessions.get(p2pTargets[j].id).dc;
-            if (dc && dc.readyState === 'open') {
-              await waitForDcDrain(dc);
-              dc.send(packed);
+          if (p2pTargets.length > 0) {
+            var packed = packBinaryChunk(item.id, chunk);
+            for (var j = 0; j < p2pTargets.length; j++) {
+              var dc = state.rtcSessions.get(p2pTargets[j].id).dc;
+              if (dc && dc.readyState === 'open') {
+                await waitForDcDrain(dc);
+                dc.send(packed);
+              }
             }
           }
-        }
-        if (localTargets.length > 0 && state.bc) {
-          localTargets.forEach(function (p) {
-            state.bc.postMessage({
-              type: 'file-chunk',
-              from: localClientId,
-              target: p.id,
-              id: item.id,
-              seq: seq,
-              total: totalChunks,
-              chunk: chunk,
+          if (localTargets.length > 0 && state.bc) {
+            localTargets.forEach(function (p) {
+              state.bc.postMessage({
+                type: 'file-chunk',
+                from: localClientId,
+                target: p.id,
+                id: item.id,
+                seq: seq,
+                total: totalChunks,
+                chunk: chunk,
+              });
             });
-          });
+          }
+          if (relayTargets.length > 0 && outState) {
+            await waitForWindowRoom(outState, seq);
+            if (state.cancelledTransfers.has(item.id)) {
+              ok = false;
+              errorMsg = 'Cancelled by user';
+              break;
+            }
+            var b64 = bytesToBase64(chunk);
+            for (var r = 0; r < relayTargets.length; r++) {
+              await publishChunkReliable(
+                { type: 'file-chunk', target: relayTargets[r].id, id: item.id, seq: seq, total: totalChunks, b64: b64 },
+                useHttpsChunkFallback
+              );
+            }
+            await sleepMs(useHttpsChunkFallback ? 42 : 8);
+          }
+
+          sentBytes += chunk.byteLength;
+          var elapsed = Math.max((performance.now() - startedAt) / 1000, 0.05);
+          item.speedMbps = sentBytes / (1024 * 1024) / elapsed;
+          var rawPct = item.file.size > 0 ? Math.round((sentBytes / item.file.size) * 100) : 100;
+          item.progress = relayTargets.length > 0 ? Math.min(99, rawPct) : Math.min(100, rawPct);
+          liveRecord.progress = item.progress;
+          liveRecord.speedMbps = item.speedMbps;
+          el.speedLabel.textContent = item.speedMbps.toFixed(2) + ' MB/s';
+          renderQueueList();
+          renderHistoryList();
         }
-        if (relayTargets.length > 0 && outState) {
-          await waitForWindowRoom(outState, seq);
-          var b64 = bytesToBase64(chunk);
-          for (var r = 0; r < relayTargets.length; r++) {
-            await publishChunkReliable(
-              { type: 'file-chunk', target: relayTargets[r].id, id: item.id, seq: seq, total: totalChunks, b64: b64 },
+
+        if (ok) {
+          for (var k = 0; k < p2pTargets.length; k++) {
+            var dcDone = state.rtcSessions.get(p2pTargets[k].id).dc;
+            if (dcDone && dcDone.readyState === 'open') {
+              await waitForDcDrain(dcDone);
+              dcDone.send(JSON.stringify({ t: 'file-done', id: item.id, totalChunks: totalChunks, size: item.file.size }));
+            }
+          }
+          localTargets.forEach(function (p) {
+            state.bc &&
+              state.bc.postMessage({
+                type: 'file-done',
+                from: localClientId,
+                target: p.id,
+                id: item.id,
+                totalChunks: totalChunks,
+                size: item.file.size,
+              });
+          });
+          relayTargets.forEach(function (p) {
+            publishSignal(
+              { type: 'file-done', target: p.id, id: item.id, totalChunks: totalChunks, size: item.file.size },
+              true,
+              false
+            );
+          });
+
+          if (relayTargets.length > 0 && outState) {
+            var verifyRes = await verifyAndRecoverRelayTransfer(
+              item.file,
+              item.id,
+              chunkSize,
+              totalChunks,
+              relayTargets,
+              outState,
               useHttpsChunkFallback
             );
+            if (!verifyRes.ok) {
+              ok = false;
+              errorMsg = verifyRes.error || 'Receiver did not confirm complete file';
+            }
           }
-          await sleepMs(useHttpsChunkFallback ? 42 : 8);
-        }
-
-        sentBytes += chunk.byteLength;
-        var elapsed = Math.max((performance.now() - startedAt) / 1000, 0.05);
-        item.speedMbps = sentBytes / (1024 * 1024) / elapsed;
-        var rawPct = item.file.size > 0 ? Math.round((sentBytes / item.file.size) * 100) : 100;
-        item.progress = relayTargets.length > 0 ? Math.min(99, rawPct) : Math.min(100, rawPct);
-        el.speedLabel.textContent = item.speedMbps.toFixed(2) + ' MB/s';
-        renderQueueList();
-      }
-
-      for (var k = 0; k < p2pTargets.length; k++) {
-        var dcDone = state.rtcSessions.get(p2pTargets[k].id).dc;
-        if (dcDone && dcDone.readyState === 'open') {
-          await waitForDcDrain(dcDone);
-          dcDone.send(JSON.stringify({ t: 'file-done', id: item.id, totalChunks: totalChunks, size: item.file.size }));
-        }
-      }
-      localTargets.forEach(function (p) {
-        state.bc &&
-          state.bc.postMessage({
-            type: 'file-done',
-            from: localClientId,
-            target: p.id,
-            id: item.id,
-            totalChunks: totalChunks,
-            size: item.file.size,
-          });
-      });
-      relayTargets.forEach(function (p) {
-        publishSignal(
-          { type: 'file-done', target: p.id, id: item.id, totalChunks: totalChunks, size: item.file.size },
-          true,
-          false
-        );
-      });
-
-      if (relayTargets.length > 0 && outState) {
-        var verifyRes = await verifyAndRecoverRelayTransfer(
-          item.file,
-          item.id,
-          chunkSize,
-          totalChunks,
-          relayTargets,
-          outState,
-          useHttpsChunkFallback
-        );
-        if (!verifyRes.ok) {
-          ok = false;
-          errorMsg = verifyRes.error || 'Receiver did not confirm complete file';
         }
       }
     } finally {
       state.activeOutgoingCount = Math.max(0, state.activeOutgoingCount - 1);
       if (outState) state.outgoingTransfers.delete(item.id);
+      state.outgoingTargets.delete(item.id);
+      state.cancelledTransfers.delete(item.id);
     }
 
     item.status = 'completed';
     item.progress = ok ? 100 : item.progress;
 
-    var sentRecord = {
-      id: item.id,
-      kind: 'file',
-      name: item.file.name,
-      caption: itemCaption,
-      mime: fileMime,
-      size: item.file.size,
-      direction: 'sent',
-      peerId: targetPeerId,
-      peerName: targetName,
-      savedTo: ok ? 'Sent' : 'Failed',
-      speedMbps: item.speedMbps,
-      progress: ok ? 100 : 0,
-      status: ok ? 'completed' : 'failed',
-      errorMessage: ok ? '' : errorMsg,
-      timestamp: Date.now(),
-      blobUrl: fileBlobUrl,
-    };
-    state.history.unshift(sentRecord);
-    await dbPutTransfer(sentRecord);
+    var existingIdx = state.history.findIndex(function (h) {
+      return h.id === item.id;
+    });
+    if (existingIdx !== -1) {
+      liveRecord.savedTo = ok ? 'Sent' : errorMsg === 'Cancelled by user' ? 'Cancelled' : 'Failed';
+      liveRecord.speedMbps = item.speedMbps;
+      liveRecord.progress = ok ? 100 : 0;
+      liveRecord.status = ok ? 'completed' : 'failed';
+      liveRecord.errorMessage = ok ? '' : errorMsg;
+      state.history[existingIdx] = liveRecord;
+      await dbPutTransfer(liveRecord);
+    }
     renderQueueList();
     renderHistoryList();
     return { ok: ok, error: errorMsg };
   }
 
-  async function resendHistoryFile(record, replacementFile) {
+  /* ===================== WHATSAPP / TELEGRAM BUBBLE ACTIONS ===================== */
+  function clearReplyBar() {
+    state.replyingTo = null;
+    if (el.replyPreviewBar) el.replyPreviewBar.hidden = true;
+  }
+
+  function startReplyToRecord(record) {
+    state.openMenuId = null;
+    var senderLabel = record.direction === 'sent' ? state.deviceName : record.peerName || 'Connected Device';
+    var preview =
+      record.kind === 'message'
+        ? String(record.text || record.name || '').slice(0, 120)
+        : '📎 ' + (record.name || 'file');
+    state.replyingTo = { id: record.id, senderName: senderLabel, preview: preview };
+    if (el.replyPreviewSender) el.replyPreviewSender.textContent = 'Replying to ' + senderLabel;
+    if (el.replyPreviewText) el.replyPreviewText.textContent = preview;
+    if (el.replyPreviewBar) el.replyPreviewBar.hidden = false;
+    renderHistoryList();
+    setTimeout(function () {
+      el.messageInput && el.messageInput.focus();
+    }, 40);
+  }
+
+  function closeForwardModal() {
+    state.forwardModalRecord = null;
+    if (el.forwardModalBackdrop) el.forwardModalBackdrop.hidden = true;
+  }
+
+  function openForwardModal(record) {
+    state.openMenuId = null;
+    renderHistoryList();
     if (state.peers.size === 0) {
-      showToast('Connect a device first to resend this file');
+      showToast('Connect a device first to forward');
       return;
     }
-    var stored = state.fileStore.get(record.id);
-    var fileToSend = replacementFile || null;
-    if (!fileToSend && stored && stored.blob) {
-      fileToSend =
-        stored.blob instanceof File
-          ? stored.blob
-          : new File([stored.blob], stored.name || record.name, {
-              type: stored.mime || record.mime || 'application/octet-stream',
-            });
+    state.forwardModalRecord = record;
+    if (el.forwardModalPreview) {
+      el.forwardModalPreview.textContent =
+        record.kind === 'message'
+          ? '"' + String(record.text || record.name || '').slice(0, 80) + '"'
+          : '📎 ' + record.name + ' (' + formatBytes(record.size) + ')';
     }
-    if (!fileToSend) {
-      state.resendTargetRecord = record;
-      if (el.resendFileInput) el.resendFileInput.click();
+    if (el.forwardTargetList) {
+      el.forwardTargetList.innerHTML = '';
+
+      var allBtn = document.createElement('button');
+      allBtn.type = 'button';
+      allBtn.className = 'forward-target-btn';
+      var allAv = document.createElement('span');
+      allAv.className = 'wa-avatar wa-avatar--all';
+      allAv.textContent = 'ALL';
+      var allBody = document.createElement('span');
+      allBody.className = 'wa-chat-row__body';
+      var allName = document.createElement('span');
+      allName.className = 'wa-chat-row__name';
+      allName.textContent = 'All Connected Devices';
+      var allSub = document.createElement('span');
+      allSub.className = 'wa-chat-row__sub';
+      allSub.textContent = 'Broadcast to all ' + state.peers.size + ' paired ' + (state.peers.size === 1 ? 'device' : 'devices');
+      allBody.appendChild(allName);
+      allBody.appendChild(allSub);
+      allBtn.appendChild(allAv);
+      allBtn.appendChild(allBody);
+      allBtn.addEventListener('click', function () {
+        var rec = state.forwardModalRecord;
+        closeForwardModal();
+        if (rec) sendExistingRecordToTarget(rec, null, { forwarded: true });
+      });
+      el.forwardTargetList.appendChild(allBtn);
+
+      state.peers.forEach(function (peer) {
+        var pBtn = document.createElement('button');
+        pBtn.type = 'button';
+        pBtn.className = 'forward-target-btn';
+        var av = document.createElement('span');
+        av.className = 'wa-avatar wa-avatar--device';
+        av.textContent = initials(peer.name);
+        var body = document.createElement('span');
+        body.className = 'wa-chat-row__body';
+        var nameEl = document.createElement('span');
+        nameEl.className = 'wa-chat-row__name';
+        nameEl.textContent = peer.name;
+        var subEl = document.createElement('span');
+        subEl.className = 'wa-chat-row__sub';
+        subEl.textContent = peer.platform + ' · ' + (peer.transport === 'p2p' ? 'P2P Direct' : 'Connected');
+        body.appendChild(nameEl);
+        body.appendChild(subEl);
+        pBtn.appendChild(av);
+        pBtn.appendChild(body);
+        pBtn.addEventListener('click', function () {
+          var rec = state.forwardModalRecord;
+          closeForwardModal();
+          if (rec) sendExistingRecordToTarget(rec, peer.id, { forwarded: true });
+        });
+        el.forwardTargetList.appendChild(pBtn);
+      });
+    }
+    if (el.forwardModalBackdrop) el.forwardModalBackdrop.hidden = false;
+  }
+
+  function closeRenameModal() {
+    state.renameModalRecord = null;
+    if (el.renameModalBackdrop) el.renameModalBackdrop.hidden = true;
+  }
+
+  function openRenameModal(record) {
+    state.openMenuId = null;
+    renderHistoryList();
+    state.renameModalRecord = record;
+    var isMsg = record.kind === 'message';
+    if (el.renameModalTitle) {
+      el.renameModalTitle.textContent = isMsg ? 'Rename / Edit Saved Message' : 'Rename File';
+    }
+    if (el.renameModalLabel) {
+      el.renameModalLabel.textContent = isMsg ? 'New message text' : 'New file name';
+    }
+    if (el.renameModalInput) {
+      el.renameModalInput.value = isMsg ? record.text || record.name || '' : record.name || '';
+    }
+    if (el.renameModalBackdrop) el.renameModalBackdrop.hidden = false;
+    setTimeout(function () {
+      if (el.renameModalInput) {
+        el.renameModalInput.focus();
+        el.renameModalInput.select();
+      }
+    }, 40);
+  }
+
+  async function confirmRenameModal() {
+    var record = state.renameModalRecord;
+    if (!record || !el.renameModalInput) return;
+    var cleaned = el.renameModalInput.value.trim();
+    if (!cleaned) {
+      showToast('Please enter a non-empty name');
+      return;
+    }
+    var isMsg = record.kind === 'message';
+    var safeName = isMsg ? cleaned.slice(0, 60) : cleaned.replace(/[\\/:*?"<>|]/g, '_');
+    for (var i = 0; i < state.history.length; i++) {
+      if (state.history[i].id === record.id) {
+        if (isMsg) {
+          state.history[i].text = cleaned;
+          state.history[i].name = safeName;
+          state.history[i].size = cleaned.length;
+        } else {
+          state.history[i].name = safeName;
+        }
+        await dbPutTransfer(state.history[i]);
+        break;
+      }
+    }
+    if (!isMsg) {
+      var stored = state.fileStore.get(record.id);
+      if (stored) stored.name = safeName;
+    }
+    closeRenameModal();
+    renderHistoryList();
+    showToast(isMsg ? 'Message renamed' : 'Renamed to "' + safeName + '"');
+  }
+
+  function cancelRecordTransfer(record) {
+    state.openMenuId = null;
+    if (record.status === 'sending' || record.status === 'receiving') {
+      cancelTransferById(record.id, 'Cancelled by user');
+      state.incomingBuffers.delete(record.id);
+      state.queue = state.queue.filter(function (row) {
+        return row.id !== record.id;
+      });
+      for (var i = 0; i < state.history.length; i++) {
+        if (state.history[i].id === record.id) {
+          state.history[i].status = 'failed';
+          state.history[i].savedTo = 'Cancelled';
+          state.history[i].errorMessage = 'Cancelled by user';
+          dbPutTransfer(state.history[i]);
+          break;
+        }
+      }
+      renderQueueList();
+      renderHistoryList();
+      showToast('Cancelled ' + record.name);
+    } else {
+      renderHistoryList();
+      showToast('No active transfer to cancel');
+    }
+  }
+
+  async function saveRecordCopy(record) {
+    state.openMenuId = null;
+    renderHistoryList();
+    if (record.kind === 'message') {
+      var body = record.text || record.name || '';
+      var blob = new Blob([record.peerName + ' (' + formatTime(record.timestamp) + ')\n\n' + body + '\n'], {
+        type: 'text/plain;charset=utf-8',
+      });
+      var url = URL.createObjectURL(blob);
+      var safeTitle =
+        String(record.name || 'message')
+          .replace(/[^a-zA-Z0-9._-]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 36) || 'message';
+      var savedTo = await saveBlobToPcDestination(blob, url, safeTitle + '.txt');
+      setTimeout(function () {
+        try {
+          URL.revokeObjectURL(url);
+        } catch (e) {}
+      }, 4000);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(body).catch(function () {});
+      }
+      showToast('Message saved (' + savedTo + ')');
+      return;
+    }
+
+    var stored = state.fileStore.get(record.id);
+    if (stored && stored.blob) {
+      var dest = await saveBlobToPcDestination(stored.blob, stored.url, record.name || stored.name);
+      showToast('Saved "' + record.name + '" to ' + dest);
+      return;
+    }
+    if (record.blobUrl) {
+      triggerAutoBrowserDownload(record.blobUrl, record.name);
+      showToast('Saving "' + record.name + '"...');
+      return;
+    }
+    showToast('File is from an earlier session — check your Downloads folder or tap Resend');
+  }
+
+  async function deleteRecordItem(record) {
+    state.openMenuId = null;
+    if (record.status === 'sending' || record.status === 'receiving') {
+      cancelTransferById(record.id, 'Deleted');
+    }
+    state.incomingBuffers.delete(record.id);
+    var stored = state.fileStore.get(record.id);
+    if (stored) {
+      try {
+        URL.revokeObjectURL(stored.url);
+      } catch (e) {}
+      state.fileStore.delete(record.id);
+    }
+    state.queue = state.queue.filter(function (row) {
+      return row.id !== record.id;
+    });
+    state.history = state.history.filter(function (h) {
+      return h.id !== record.id;
+    });
+    if (state.activeFileModalRecord && state.activeFileModalRecord.id === record.id) {
+      closeFileModal();
+    }
+    await dbDeleteTransfer(record.id);
+    renderQueueList();
+    renderHistoryList();
+    showToast(record.kind === 'message' ? 'Message deleted' : 'Deleted "' + record.name + '"');
+  }
+
+  async function sendExistingRecordToTarget(record, explicitTargetPeerId, opts) {
+    if (state.peers.size === 0) {
+      showToast('Connect a device first');
       return;
     }
 
     var matchedPeer =
-      (state.selectedTargetId ? state.peers.get(state.selectedTargetId) : null) ||
-      (record.peerId ? state.peers.get(record.peerId) : null) ||
-      null;
+      explicitTargetPeerId !== undefined
+        ? explicitTargetPeerId
+          ? state.peers.get(explicitTargetPeerId) || null
+          : null
+        : (state.selectedTargetId ? state.peers.get(state.selectedTargetId) : null) ||
+          (record.peerId ? state.peers.get(record.peerId) : null) ||
+          null;
     var targets = matchedPeer ? [matchedPeer] : Array.from(state.peers.values());
     var targetPeerId = matchedPeer ? matchedPeer.id : null;
     var targetName = matchedPeer ? matchedPeer.name : 'All Connected (' + state.peers.size + ')';
+    var isForward = Boolean(opts && opts.forwarded);
 
+    if (record.kind === 'message') {
+      var msgBody = String(record.text || record.name || '').trim();
+      if (!msgBody) return;
+      sendChatMessage(msgBody, targetPeerId, [], { forwarded: isForward });
+      showToast((isForward ? 'Forwarded' : 'Resent') + ' message to ' + targetName);
+      return;
+    }
+
+    var stored = state.fileStore.get(record.id);
+    var fileToSend = (opts && opts.replacementFile) || null;
+    if (!fileToSend && stored && stored.blob) {
+      var currentName = record.name || stored.name;
+      fileToSend =
+        stored.blob instanceof File && stored.blob.name === currentName
+          ? stored.blob
+          : new File([stored.blob], currentName, {
+              type: stored.mime || record.mime || 'application/octet-stream',
+            });
+    }
+    if (!fileToSend) {
+      state.resendPickerContext = {
+        record: record,
+        targetPeerId: explicitTargetPeerId,
+        forwarded: isForward,
+      };
+      if (el.resendFileInput) el.resendFileInput.click();
+      return;
+    }
+
+    var effectiveName = opts && opts.replacementFile ? opts.replacementFile.name : record.name || fileToSend.name;
     var resendItem = {
       id: Date.now() + '-' + Math.random().toString(36).slice(2, 7),
       file: fileToSend,
@@ -3133,14 +3747,25 @@
     };
     state.queue.push(resendItem);
     renderQueueList();
-    showToast('Resending ' + fileToSend.name + ' to ' + targetName + '...');
+    showToast((isForward ? 'Forwarding ' : 'Resending ') + effectiveName + ' to ' + targetName + '...');
 
-    var res = await sendSingleFileReliable(resendItem, targets, targetPeerId, targetName, record.caption || '');
+    var res = await sendSingleFileReliable(resendItem, targets, targetPeerId, targetName, record.caption || '', {
+      forwarded: isForward,
+      overrideFileName: effectiveName,
+    });
     state.queue = state.queue.filter(function (row) {
       return row.id !== resendItem.id;
     });
     renderQueueList();
-    showToast(res.ok ? 'Resent ' + fileToSend.name + ' to ' + targetName : 'Resend failed: ' + res.error);
+    showToast(
+      res.ok
+        ? (isForward ? 'Forwarded ' : 'Resent ') + effectiveName + ' to ' + targetName
+        : 'Transfer failed: ' + res.error
+    );
+  }
+
+  async function resendHistoryFile(record, replacementFile) {
+    await sendExistingRecordToTarget(record, undefined, { replacementFile: replacementFile });
   }
 
   async function sendQueuedFiles() {
@@ -3151,10 +3776,15 @@
     var pending = state.queue.filter(function (item) {
       return item.status === 'queued';
     });
+    var activeReply = state.replyingTo;
+    var replyOpts = activeReply
+      ? { replyToSender: activeReply.senderName, replyToText: activeReply.preview }
+      : {};
 
     if (pending.length === 0) {
       if (captionText) {
-        sendChatMessage(captionText, undefined, []);
+        clearReplyBar();
+        sendChatMessage(captionText, undefined, [], replyOpts);
         el.messageInput.value = '';
         renderQueueList();
       }
@@ -3162,6 +3792,7 @@
     }
 
     if (el.messageInput) el.messageInput.value = '';
+    clearReplyBar();
     var selectedPeer = state.selectedTargetId ? state.peers.get(state.selectedTargetId) : null;
     var targets = selectedPeer ? [selectedPeer] : Array.from(state.peers.values());
     var targetName = selectedPeer ? selectedPeer.name : 'All Connected (' + state.peers.size + ')';
@@ -3173,7 +3804,8 @@
       item.status = 'sending';
       renderQueueList();
       var itemCaption = i === 0 ? captionText : '';
-      var res = await sendSingleFileReliable(item, targets, targetPeerId, targetName, itemCaption);
+      var itemOpts = i === 0 ? replyOpts : {};
+      var res = await sendSingleFileReliable(item, targets, targetPeerId, targetName, itemCaption, itemOpts);
       if (!res.ok) allOk = false;
     }
 
@@ -3186,7 +3818,7 @@
         ? captionText
           ? 'Files + message sent to ' + targetName
           : 'Files sent to ' + targetName
-        : 'Some files failed to verify on ' + targetName + ' — tap the file to Resend'
+        : 'Some files did not finish on ' + targetName + ' — use the dropdown menu to Resend'
     );
   }
 
@@ -3270,16 +3902,51 @@
     if (el.resendFileInput) {
       el.resendFileInput.addEventListener('change', function () {
         var picked = el.resendFileInput.files && el.resendFileInput.files[0];
-        var target = state.resendTargetRecord;
-        state.resendTargetRecord = null;
+        var ctx = state.resendPickerContext;
+        state.resendPickerContext = null;
         el.resendFileInput.value = '';
-        if (picked && target) {
-          resendHistoryFile(target, picked);
+        if (picked && ctx && ctx.record) {
+          sendExistingRecordToTarget(ctx.record, ctx.targetPeerId, {
+            forwarded: ctx.forwarded,
+            replacementFile: picked,
+          });
         }
       });
     }
+    if (el.cancelReplyBtn) el.cancelReplyBtn.addEventListener('click', clearReplyBar);
+    if (el.closeForwardModalBtn) el.closeForwardModalBtn.addEventListener('click', closeForwardModal);
+    if (el.forwardModalBackdrop) {
+      el.forwardModalBackdrop.addEventListener('click', function (e) {
+        if (e.target === el.forwardModalBackdrop) closeForwardModal();
+      });
+    }
+    if (el.closeRenameModalBtn) el.closeRenameModalBtn.addEventListener('click', closeRenameModal);
+    if (el.cancelRenameModalBtn) el.cancelRenameModalBtn.addEventListener('click', closeRenameModal);
+    if (el.renameModalBackdrop) {
+      el.renameModalBackdrop.addEventListener('click', function (e) {
+        if (e.target === el.renameModalBackdrop) closeRenameModal();
+      });
+    }
+    if (el.renameModalForm) {
+      el.renameModalForm.addEventListener('submit', function (e) {
+        e.preventDefault();
+        confirmRenameModal();
+      });
+    }
+    window.addEventListener('click', function () {
+      if (state.openMenuId) {
+        state.openMenuId = null;
+        renderHistoryList();
+      }
+    });
     window.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') {
+        if (state.openMenuId) {
+          state.openMenuId = null;
+          renderHistoryList();
+        }
+        if (el.forwardModalBackdrop && !el.forwardModalBackdrop.hidden) closeForwardModal();
+        if (el.renameModalBackdrop && !el.renameModalBackdrop.hidden) closeRenameModal();
         if (el.fileModalBackdrop && !el.fileModalBackdrop.hidden) closeFileModal();
         if (el.settingsBackdrop && !el.settingsBackdrop.hidden) setSettingsOpen(false);
       }

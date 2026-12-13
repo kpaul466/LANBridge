@@ -186,6 +186,8 @@ class WebBridgeEngine(
     private val peersMap = ConcurrentHashMap<String, WebPeerDevice>()
     private val incomingSessions = ConcurrentHashMap<String, IncomingFileSession>()
     private val outgoingTransfers = ConcurrentHashMap<String, OutgoingTransferState>()
+    private val outgoingJobs = ConcurrentHashMap<String, Job>()
+    private val cancelledTransferIds = Collections.synchronizedSet(HashSet<String>())
     private val activeOutgoingCount = AtomicInteger(0)
     private val seenMsgIds = Collections.synchronizedSet(LinkedHashSet<String>())
 
@@ -194,6 +196,42 @@ class WebBridgeEngine(
 
     fun hasActiveTransfers(): Boolean {
         return activeOutgoingCount.get() > 0 || incomingSessions.isNotEmpty()
+    }
+
+    fun cancelTransfer(transferId: String) {
+        cancelledTransferIds.add(transferId)
+        outgoingJobs.remove(transferId)?.cancel()
+        val outState = outgoingTransfers.remove(transferId)
+        if (outState != null) {
+            outState.targets.forEach { tid ->
+                publishSignal(
+                    JSONObject().apply {
+                        put("type", "file-cancel")
+                        put("target", tid)
+                        put("id", transferId)
+                        put("reason", "Cancelled by sender")
+                    },
+                    includeNtfy = true
+                )
+            }
+            transferManager.recordExternalOutgoingFailed(transferId, "Cancelled")
+        }
+        incomingWriteScope.launch {
+            val session = incomingSessions[transferId]
+            if (session != null) {
+                publishSignal(
+                    JSONObject().apply {
+                        put("type", "file-cancel")
+                        put("target", session.peerId)
+                        put("id", transferId)
+                        put("reason", "Cancelled by receiver")
+                    },
+                    includeNtfy = true
+                )
+                abortIncomingSession(session, "Cancelled")
+            }
+        }
+        onTransferStateChanged?.invoke()
     }
 
     private var ntfyStreamJob: Job? = null
@@ -298,7 +336,13 @@ class WebBridgeEngine(
         LanBridgeSessionService.stopSession(appContext)
     }
 
-    fun sendMessageToWebPeer(targetPeerId: String?, text: String) {
+    fun sendMessageToWebPeer(
+        targetPeerId: String?,
+        text: String,
+        replyToSender: String? = null,
+        replyToText: String? = null,
+        isForwarded: Boolean = false
+    ) {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return
         val peerLabel = if (targetPeerId != null) {
@@ -319,17 +363,37 @@ class WebBridgeEngine(
                         put("senderName", localDeviceName)
                         put("text", cleaned)
                         put("timestamp", ts)
+                        if (!replyToSender.isNullOrBlank()) put("replyToSender", replyToSender)
+                        if (!replyToText.isNullOrBlank()) put("replyToText", replyToText)
+                        if (isForwarded) put("forwarded", true)
                     },
                     includeNtfy = true
                 )
             }
             if (targets.isNotEmpty()) {
-                transferManager.recordMessage(msgId, cleaned, peerLabel, TransferDirection.SENT)
+                transferManager.recordMessage(
+                    id = msgId,
+                    text = cleaned,
+                    peerName = peerLabel,
+                    direction = TransferDirection.SENT,
+                    replyToSender = replyToSender,
+                    replyToText = replyToText,
+                    isForwarded = isForwarded,
+                    targetPeerId = targetPeerId
+                )
             }
         }
     }
 
-    fun sendFilesToWebPeer(targetPeerId: String?, uris: List<Uri>, caption: String? = null) {
+    fun sendFilesToWebPeer(
+        targetPeerId: String?,
+        uris: List<Uri>,
+        caption: String? = null,
+        replyToSender: String? = null,
+        replyToText: String? = null,
+        isForwarded: Boolean = false,
+        overrideFileName: String? = null
+    ) {
         if (uris.isEmpty()) return
         val peerLabel = if (targetPeerId != null) {
             peersMap[targetPeerId]?.name ?: "PC Browser"
@@ -340,7 +404,17 @@ class WebBridgeEngine(
         ioScope.launch {
             uris.forEachIndexed { index, uri ->
                 val itemCaption = if (index == 0) caption?.trim()?.takeIf { it.isNotEmpty() } else null
-                streamUriOverBridge(targetPeerId, peerLabel, uri, itemCaption)
+                val customName = if (index == 0) overrideFileName?.trim()?.takeIf { it.isNotEmpty() } else null
+                streamUriOverBridge(
+                    targetPeerId = targetPeerId,
+                    peerLabel = peerLabel,
+                    uri = uri,
+                    caption = itemCaption,
+                    replyToSender = if (index == 0) replyToSender else null,
+                    replyToText = if (index == 0) replyToText else null,
+                    isForwarded = isForwarded,
+                    overrideFileName = customName
+                )
             }
         }
     }
@@ -701,8 +775,20 @@ class WebBridgeEngine(
                 }
                 val sender = msg.optString("senderName", "").trim()
                     .ifBlank { peersMap[peerId]?.name ?: "PC Browser" }
+                val replySender = msg.optString("replyToSender", "").trim().takeIf { it.isNotEmpty() }
+                val replyText = msg.optString("replyToText", "").trim().takeIf { it.isNotEmpty() }
+                val isForwarded = msg.optBoolean("forwarded", false)
                 touchPeer(peerId, sender)
-                transferManager.recordMessage(msgId, text, sender, TransferDirection.RECEIVED)
+                transferManager.recordMessage(
+                    id = msgId,
+                    text = text,
+                    peerName = sender,
+                    direction = TransferDirection.RECEIVED,
+                    replyToSender = replySender,
+                    replyToText = replyText,
+                    isForwarded = isForwarded,
+                    targetPeerId = peerId
+                )
                 onIncomingAlert(sender, "New Message", text, peerId)
             }
             "file-meta" -> {
@@ -714,6 +800,9 @@ class WebBridgeEngine(
                 val mime = meta.optString("mime", "application/octet-stream")
                 val totalChunks = meta.optInt("totalChunks", -1)
                 val caption = meta.optString("caption", "").trim().takeIf { it.isNotEmpty() }
+                val replySender = meta.optString("replyToSender", "").trim().takeIf { it.isNotEmpty() }
+                val replyText = meta.optString("replyToText", "").trim().takeIf { it.isNotEmpty() }
+                val isForwarded = meta.optBoolean("forwarded", false)
                 val sender = meta.optString("senderName", "").trim()
                     .ifBlank { peersMap[peerId]?.name ?: "PC Browser" }
                 touchPeer(peerId, sender)
@@ -727,7 +816,10 @@ class WebBridgeEngine(
                         mimeType = mime,
                         peerName = sender,
                         caption = caption,
-                        targetPeerId = peerId
+                        targetPeerId = peerId,
+                        replyToSender = replySender,
+                        replyToText = replyText,
+                        isForwarded = isForwarded
                     )
                     if (handle != null) {
                         val session = IncomingFileSession(
@@ -841,6 +933,23 @@ class WebBridgeEngine(
                 if (errMsg != null) peerAck.failedReason = errMsg
                 peerAck.lastAckMs = System.currentTimeMillis()
                 peerAck.ackSignalCounter++
+            }
+            "file-cancel" -> {
+                val id = msg.optString("id", "")
+                if (id.isBlank()) return
+                val reason = msg.optString("reason", "Cancelled").ifBlank { "Cancelled" }
+                cancelledTransferIds.add(id)
+                outgoingTransfers[id]?.peerAcks?.get(peerId)?.let { ack ->
+                    ack.failedReason = reason
+                    ack.ackSignalCounter++
+                }
+                outgoingJobs.remove(id)?.cancel()
+                incomingWriteScope.launch {
+                    val session = incomingSessions[id]
+                    if (session != null) {
+                        abortIncomingSession(session, reason)
+                    }
+                }
             }
             "app-update" -> {
                 val payload = msg.optJSONObject("payload") ?: return
@@ -1164,7 +1273,11 @@ class WebBridgeEngine(
         targetPeerId: String?,
         peerLabel: String,
         uri: Uri,
-        caption: String? = null
+        caption: String? = null,
+        replyToSender: String? = null,
+        replyToText: String? = null,
+        isForwarded: Boolean = false,
+        overrideFileName: String? = null
     ) {
         var fileName = "file_${System.currentTimeMillis()}"
         var fileSize = 0L
@@ -1184,6 +1297,9 @@ class WebBridgeEngine(
                 if (sIdx >= 0 && !cursor.isNull(sIdx)) fileSize = cursor.getLong(sIdx)
             }
         }
+        if (!overrideFileName.isNullOrBlank()) {
+            fileName = overrideFileName.trim()
+        }
         if (fileSize <= 0L) {
             runCatching {
                 appContext.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
@@ -1194,6 +1310,7 @@ class WebBridgeEngine(
 
         val transferId = UUID.randomUUID().toString()
         activeOutgoingCount.incrementAndGet()
+        kotlinx.coroutines.currentCoroutineContext()[Job]?.let { outgoingJobs[transferId] = it }
         transferManager.recordExternalOutgoingStart(
             transferId = transferId,
             fileName = fileName,
@@ -1202,7 +1319,10 @@ class WebBridgeEngine(
             peerName = peerLabel,
             caption = caption,
             sourceUri = uri.toString(),
-            targetPeerId = targetPeerId
+            targetPeerId = targetPeerId,
+            replyToSender = replyToSender,
+            replyToText = replyToText,
+            isForwarded = isForwarded
         )
 
         var outState: OutgoingTransferState? = null
@@ -1230,6 +1350,9 @@ class WebBridgeEngine(
                 if (totalChunks > 0) put("totalChunks", totalChunks)
                 put("senderName", localDeviceName)
                 if (!caption.isNullOrBlank()) put("caption", caption)
+                if (!replyToSender.isNullOrBlank()) put("replyToSender", replyToSender)
+                if (!replyToText.isNullOrBlank()) put("replyToText", replyToText)
+                if (isForwarded) put("forwarded", true)
             }
             targets.forEach { tid ->
                 publishSignal(
@@ -1255,6 +1378,9 @@ class WebBridgeEngine(
 
             BufferedInputStream(inputStream, chunkBytesSize).use { stream ->
                 while (true) {
+                    if (cancelledTransferIds.contains(transferId)) {
+                        throw IllegalStateException("Cancelled")
+                    }
                     var readTotal = 0
                     while (readTotal < chunkBytesSize) {
                         val r = stream.read(buffer, readTotal, chunkBytesSize - readTotal)
@@ -1352,11 +1478,17 @@ class WebBridgeEngine(
             // Verify receiver completion & automatically retransmit any dropped chunks!
             var round = 0
             while (round < MAX_RECOVERY_ROUNDS) {
+                if (cancelledTransferIds.contains(transferId)) {
+                    throw IllegalStateException("Cancelled")
+                }
                 val waitStart = System.currentTimeMillis()
                 val snapshotCounters = outState.peerAcks.mapValues { it.value.ackSignalCounter }
                 val waitBudgetMs = if (outState.peerAcks.values.any { it.receivedAnyAck }) 5_000L else 2_600L
 
                 while (System.currentTimeMillis() - waitStart < waitBudgetMs) {
+                    if (cancelledTransferIds.contains(transferId)) {
+                        throw IllegalStateException("Cancelled")
+                    }
                     if (outState.peerAcks.values.all { it.done }) break
                     val hasMissingNow = outState.peerAcks.values.any { !it.done && it.missingSeqs.isNotEmpty() }
                     val anyFailed = outState.peerAcks.values.any { it.failedReason != null }
@@ -1385,6 +1517,9 @@ class WebBridgeEngine(
                     for ((tid, missingList) in missingByPeer) {
                         outState.peerAcks[tid]?.missingSeqs = emptyList()
                         for (mSeq in missingList) {
+                            if (cancelledTransferIds.contains(transferId)) {
+                                throw IllegalStateException("Cancelled")
+                            }
                             val chunkBytes = readChunkAtSeq(uri, mSeq, chunkBytesSize) ?: continue
                             val b64 = Base64.encodeToString(chunkBytes, Base64.NO_WRAP)
                             waitForBrokerQueueDrain(brokerIndex)
@@ -1428,10 +1563,16 @@ class WebBridgeEngine(
             val finalSpeed = (sentBytes / (1024.0 * 1024.0)) / elapsedSec
             transferManager.recordExternalOutgoingComplete(transferId, finalSpeed, peerLabel)
         } catch (e: Exception) {
+            val wasCancelled = cancelledTransferIds.contains(transferId) || e is kotlinx.coroutines.CancellationException
             Log.e(TAG, "Native bridge file send failed for $fileName", e)
-            transferManager.recordExternalOutgoingFailed(transferId, e.message ?: "Transfer failed — tap to resend")
+            transferManager.recordExternalOutgoingFailed(
+                transferId,
+                if (wasCancelled) "Cancelled" else (e.message ?: "Transfer failed — tap to resend")
+            )
         } finally {
+            outgoingJobs.remove(transferId)
             outgoingTransfers.remove(transferId)
+            cancelledTransferIds.remove(transferId)
             activeOutgoingCount.decrementAndGet()
             onTransferStateChanged?.invoke()
         }

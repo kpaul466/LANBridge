@@ -18,7 +18,7 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
 ) {
     companion object {
         private const val DATABASE_NAME = "lanbridge_history.db"
-        private const val DATABASE_VERSION = 3
+        private const val DATABASE_VERSION = 4
         private const val TABLE_TRANSFERS = "transfer_history"
 
         private const val COL_ID = "id"
@@ -37,6 +37,9 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
         private const val COL_MESSAGE_TEXT = "message_text"
         private const val COL_FILE_URI = "file_uri"
         private const val COL_TARGET_PEER_ID = "target_peer_id"
+        private const val COL_REPLY_TO_SENDER = "reply_to_sender"
+        private const val COL_REPLY_TO_TEXT = "reply_to_text"
+        private const val COL_IS_FORWARDED = "is_forwarded"
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -58,7 +61,10 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
                 $COL_IS_MESSAGE INTEGER NOT NULL DEFAULT 0,
                 $COL_MESSAGE_TEXT TEXT,
                 $COL_FILE_URI TEXT,
-                $COL_TARGET_PEER_ID TEXT
+                $COL_TARGET_PEER_ID TEXT,
+                $COL_REPLY_TO_SENDER TEXT,
+                $COL_REPLY_TO_TEXT TEXT,
+                $COL_IS_FORWARDED INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
@@ -84,6 +90,17 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
                 db.execSQL("ALTER TABLE $TABLE_TRANSFERS ADD COLUMN $COL_TARGET_PEER_ID TEXT")
             }
         }
+        if (oldVersion < 4) {
+            runCatching {
+                db.execSQL("ALTER TABLE $TABLE_TRANSFERS ADD COLUMN $COL_REPLY_TO_SENDER TEXT")
+            }
+            runCatching {
+                db.execSQL("ALTER TABLE $TABLE_TRANSFERS ADD COLUMN $COL_REPLY_TO_TEXT TEXT")
+            }
+            runCatching {
+                db.execSQL("ALTER TABLE $TABLE_TRANSFERS ADD COLUMN $COL_IS_FORWARDED INTEGER NOT NULL DEFAULT 0")
+            }
+        }
     }
 
     fun upsertTransfer(record: TransferRecord) {
@@ -104,6 +121,9 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
             put(COL_MESSAGE_TEXT, record.messageText)
             put(COL_FILE_URI, record.fileUri)
             put(COL_TARGET_PEER_ID, record.targetPeerId)
+            put(COL_REPLY_TO_SENDER, record.replyToSender)
+            put(COL_REPLY_TO_TEXT, record.replyToText)
+            put(COL_IS_FORWARDED, if (record.isForwarded) 1 else 0)
         }
         writableDatabase.insertWithOnConflict(
             TABLE_TRANSFERS,
@@ -111,6 +131,10 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
             values,
             SQLiteDatabase.CONFLICT_REPLACE
         )
+    }
+
+    fun deleteTransfer(id: String) {
+        writableDatabase.delete(TABLE_TRANSFERS, "$COL_ID = ?", arrayOf(id))
     }
 
     fun loadAllTransfers(limit: Int = 250): List<TransferRecord> {
@@ -129,6 +153,9 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
             val idxMsgText = cursor.getColumnIndex(COL_MESSAGE_TEXT)
             val idxFileUri = cursor.getColumnIndex(COL_FILE_URI)
             val idxTargetPeerId = cursor.getColumnIndex(COL_TARGET_PEER_ID)
+            val idxReplySender = cursor.getColumnIndex(COL_REPLY_TO_SENDER)
+            val idxReplyText = cursor.getColumnIndex(COL_REPLY_TO_TEXT)
+            val idxForwarded = cursor.getColumnIndex(COL_IS_FORWARDED)
             while (cursor.moveToNext()) {
                 val direction = runCatching {
                     TransferDirection.valueOf(cursor.getString(cursor.getColumnIndexOrThrow(COL_DIRECTION)))
@@ -154,7 +181,10 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
                         isMessage = idxIsMsg >= 0 && cursor.getInt(idxIsMsg) == 1,
                         messageText = if (idxMsgText >= 0) cursor.getString(idxMsgText) else null,
                         fileUri = if (idxFileUri >= 0) cursor.getString(idxFileUri) else null,
-                        targetPeerId = if (idxTargetPeerId >= 0) cursor.getString(idxTargetPeerId) else null
+                        targetPeerId = if (idxTargetPeerId >= 0) cursor.getString(idxTargetPeerId) else null,
+                        replyToSender = if (idxReplySender >= 0) cursor.getString(idxReplySender) else null,
+                        replyToText = if (idxReplyText >= 0) cursor.getString(idxReplyText) else null,
+                        isForwarded = idxForwarded >= 0 && cursor.getInt(idxForwarded) == 1
                     )
                 )
             }

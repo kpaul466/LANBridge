@@ -54,6 +54,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -67,14 +68,17 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Forward
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PermMedia
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Reply
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
@@ -85,6 +89,8 @@ import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -120,6 +126,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -364,6 +371,10 @@ private fun LanBridgeMessagingApp(
     var activeTab by remember { mutableStateOf(MainTab.CHATS) }
     var activeChatId by remember { mutableStateOf<String?>(null) }
     var selectedFileRecord by remember { mutableStateOf<TransferRecord?>(null) }
+    var replyingToRecord by remember { mutableStateOf<TransferRecord?>(null) }
+    var forwardRecord by remember { mutableStateOf<TransferRecord?>(null) }
+    var renameRecord by remember { mutableStateOf<TransferRecord?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
     var showQrScanner by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showRoomCodeDialog by remember { mutableStateOf(false) }
@@ -376,6 +387,9 @@ private fun LanBridgeMessagingApp(
     // Sync active chat window state to LanBridgeRuntime so popups/notifications are suppressed when chat is open
     LaunchedEffect(activeChatId) {
         LanBridgeRuntime.setActiveChatId(activeChatId)
+        if (activeChatId == null) {
+            replyingToRecord = null
+        }
     }
 
     val requiredPermissions = remember { buildRequiredRuntimePermissions() }
@@ -484,57 +498,212 @@ private fun LanBridgeMessagingApp(
         allTargets.firstOrNull { it.id == activeChatId }
     }
 
-    val resendFileRecord: (TransferRecord) -> Unit = { record ->
-        val fileUri = resolveTransferFileUri(context, record)
-        if (fileUri == null) {
-            Toast.makeText(
-                context,
-                "Original file is no longer accessible on disk. Please attach it again.",
-                Toast.LENGTH_SHORT
-            ).show()
-        } else {
-            val target = activeChatTarget
-                ?: allTargets.firstOrNull { t ->
-                    when (t.kind) {
-                        ChatTargetKind.WEB_PEER ->
-                            (!record.targetPeerId.isNullOrBlank() && t.webPeer?.peerId == record.targetPeerId) ||
-                                t.title.equals(record.peerName, ignoreCase = true)
-                        ChatTargetKind.OFFLINE_LAN ->
-                            record.targetPeerId == "offline-lan" ||
-                                record.peerName.contains("Offline", ignoreCase = true)
-                        ChatTargetKind.NEARBY_LAN ->
-                            (!record.targetPeerId.isNullOrBlank() && t.lanDevice?.serviceName == record.targetPeerId) ||
-                                t.title.equals(record.peerName, ignoreCase = true)
+    val sendRecordToTarget: (TransferRecord, ChatTarget, Boolean) -> Unit = { record, target, asForwarded ->
+        if (record.isMessage) {
+            val textBody = (record.messageText ?: record.fileName).trim()
+            if (textBody.isNotEmpty()) {
+                when (target.kind) {
+                    ChatTargetKind.WEB_PEER -> {
+                        val peer = target.webPeer
+                        if (peer != null) {
+                            webBridgeEngine.sendMessageToWebPeer(
+                                targetPeerId = peer.peerId,
+                                text = textBody,
+                                isForwarded = asForwarded
+                            )
+                            Toast.makeText(
+                                context,
+                                if (asForwarded) "Forwarded message to ${peer.name}" else "Resent message to ${peer.name}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                    ChatTargetKind.OFFLINE_LAN -> {
+                        val msgId = "lan-out-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(5)}"
+                        lanHttpServer.broadcastMessage(
+                            msgId = msgId,
+                            text = textBody,
+                            recordInDb = true,
+                            isForwarded = asForwarded
+                        )
+                        Toast.makeText(
+                            context,
+                            if (asForwarded) "Forwarded message over Offline Wi-Fi" else "Resent message over Offline Wi-Fi",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    ChatTargetKind.NEARBY_LAN -> {
+                        val dev = target.lanDevice
+                        if (dev != null) {
+                            val msgId = "lan-note-${System.currentTimeMillis()}"
+                            transferManager.recordMessage(
+                                id = msgId,
+                                text = textBody,
+                                peerName = dev.displayName,
+                                direction = TransferDirection.SENT,
+                                isForwarded = asForwarded,
+                                targetPeerId = dev.serviceName
+                            )
+                            Toast.makeText(
+                                context,
+                                if (asForwarded) "Forwarded message to ${dev.displayName}" else "Resent message to ${dev.displayName}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }
                 }
-                ?: allTargets.firstOrNull { it.isOnline }
-                ?: allTargets.firstOrNull()
-
-            if (target == null) {
-                Toast.makeText(context, "No connected device available to resend to.", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            val fileUri = resolveTransferFileUri(context, record)
+            if (fileUri == null) {
+                Toast.makeText(
+                    context,
+                    "Original file is no longer accessible on disk. Please attach it again.",
+                    Toast.LENGTH_SHORT
+                ).show()
             } else {
                 val caption = record.messageText?.takeIf { it.isNotBlank() }
                 when (target.kind) {
                     ChatTargetKind.WEB_PEER -> {
                         val peer = target.webPeer
                         if (peer != null) {
-                            webBridgeEngine.sendFilesToWebPeer(peer.peerId, listOf(fileUri), caption)
-                            Toast.makeText(context, "Resending ${record.fileName} to ${peer.name}", Toast.LENGTH_SHORT).show()
+                            webBridgeEngine.sendFilesToWebPeer(
+                                targetPeerId = peer.peerId,
+                                uris = listOf(fileUri),
+                                caption = caption,
+                                isForwarded = asForwarded,
+                                overrideFileName = record.fileName
+                            )
+                            Toast.makeText(
+                                context,
+                                "${if (asForwarded) "Forwarding" else "Resending"} ${record.fileName} to ${peer.name}",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
                     }
                     ChatTargetKind.OFFLINE_LAN -> {
-                        lanHttpServer.shareUrisToOfflinePcs(listOf(fileUri), caption, recordInDb = true)
-                        Toast.makeText(context, "Resending ${record.fileName} over Offline Wi-Fi", Toast.LENGTH_SHORT).show()
+                        lanHttpServer.shareUrisToOfflinePcs(
+                            uris = listOf(fileUri),
+                            caption = caption,
+                            recordInDb = true,
+                            isForwarded = asForwarded,
+                            overrideFileName = record.fileName
+                        )
+                        Toast.makeText(
+                            context,
+                            "${if (asForwarded) "Forwarding" else "Resending"} ${record.fileName} over Offline Wi-Fi",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                     ChatTargetKind.NEARBY_LAN -> {
                         val dev = target.lanDevice
                         if (dev != null) {
                             transferManager.sendFiles(dev, listOf(fileUri))
-                            Toast.makeText(context, "Resending ${record.fileName} to ${dev.displayName}", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                context,
+                                "${if (asForwarded) "Forwarding" else "Resending"} ${record.fileName} to ${dev.displayName}",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
                     }
                 }
             }
+        }
+    }
+
+    val resendRecord: (TransferRecord) -> Unit = { record ->
+        val target = activeChatTarget
+            ?: allTargets.firstOrNull { t ->
+                when (t.kind) {
+                    ChatTargetKind.WEB_PEER ->
+                        (!record.targetPeerId.isNullOrBlank() && t.webPeer?.peerId == record.targetPeerId) ||
+                            t.title.equals(record.peerName, ignoreCase = true)
+                    ChatTargetKind.OFFLINE_LAN ->
+                        record.targetPeerId == "offline-lan" ||
+                            record.peerName.contains("Offline", ignoreCase = true)
+                    ChatTargetKind.NEARBY_LAN ->
+                        (!record.targetPeerId.isNullOrBlank() && t.lanDevice?.serviceName == record.targetPeerId) ||
+                            t.title.equals(record.peerName, ignoreCase = true)
+                }
+            }
+            ?: allTargets.firstOrNull { it.isOnline }
+            ?: allTargets.firstOrNull()
+
+        if (target == null) {
+            Toast.makeText(context, "No connected device available to resend to.", Toast.LENGTH_SHORT).show()
+        } else {
+            sendRecordToTarget(record, target, false)
+        }
+    }
+
+    val cancelRecordAction: (TransferRecord) -> Unit = { record ->
+        if (record.status == TransferStatus.IN_PROGRESS) {
+            webBridgeEngine.cancelTransfer(record.id)
+            transferManager.cancelTransfer(record.id)
+            Toast.makeText(context, "Cancelled ${record.fileName}", Toast.LENGTH_SHORT).show()
+        } else {
+            if (replyingToRecord?.id == record.id) replyingToRecord = null
+            Toast.makeText(context, "No active transfer to cancel", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val deleteRecordAction: (TransferRecord) -> Unit = { record ->
+        if (record.status == TransferStatus.IN_PROGRESS) {
+            webBridgeEngine.cancelTransfer(record.id)
+        }
+        transferManager.deleteTransfer(record.id)
+        if (replyingToRecord?.id == record.id) replyingToRecord = null
+        Toast.makeText(
+            context,
+            if (record.isMessage) "Message deleted" else "Deleted ${record.fileName}",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    val replyRecordAction: (TransferRecord) -> Unit = { record ->
+        if (activeChatTarget == null) {
+            val match = allTargets.firstOrNull { t ->
+                when (t.kind) {
+                    ChatTargetKind.WEB_PEER ->
+                        (!record.targetPeerId.isNullOrBlank() && t.webPeer?.peerId == record.targetPeerId) ||
+                            t.title.equals(record.peerName, ignoreCase = true)
+                    ChatTargetKind.OFFLINE_LAN ->
+                        record.targetPeerId == "offline-lan" ||
+                            record.peerName.contains("Offline", ignoreCase = true)
+                    ChatTargetKind.NEARBY_LAN ->
+                        (!record.targetPeerId.isNullOrBlank() && t.lanDevice?.serviceName == record.targetPeerId) ||
+                            t.title.equals(record.peerName, ignoreCase = true)
+                }
+            } ?: allTargets.firstOrNull()
+            if (match != null) {
+                activeChatId = match.id
+            } else {
+                Toast.makeText(context, "Connect a device to reply", Toast.LENGTH_SHORT).show()
+            }
+        }
+        replyingToRecord = record
+    }
+
+    val renameRecordAction: (TransferRecord) -> Unit = { record ->
+        renameRecord = record
+        renameDraft = if (record.isMessage) (record.messageText ?: record.fileName) else record.fileName
+    }
+
+    val saveRecordAction: (TransferRecord) -> Unit = { record ->
+        val resolvedUri = if (record.isMessage) null else resolveTransferFileUri(context, record)
+        val savedPath = transferManager.saveTransferCopy(record, resolvedUri)
+        if (savedPath != null) {
+            Toast.makeText(context, "Saved to $savedPath", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(context, "Could not access file to save", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val forwardRecordAction: (TransferRecord) -> Unit = { record ->
+        if (allTargets.isEmpty()) {
+            Toast.makeText(context, "No connected devices available to forward to.", Toast.LENGTH_SHORT).show()
+        } else {
+            forwardRecord = record
         }
     }
 
@@ -570,6 +739,8 @@ private fun LanBridgeMessagingApp(
                 target = activeChatTarget,
                 transfers = transfers,
                 stagedUris = stagedUris,
+                replyingTo = replyingToRecord,
+                onCancelReply = { replyingToRecord = null },
                 resolveDisplayName = { uri -> queryDisplayName(context, uri) },
                 onBack = { activeChatId = null },
                 onPickMedia = { filePickerLauncher.launch(arrayOf("image/*", "video/*")) },
@@ -578,25 +749,65 @@ private fun LanBridgeMessagingApp(
                 onRemoveStagedUri = onRemoveStagedUri,
                 onCopyText = { txt -> clipboard.setText(AnnotatedString(txt)) },
                 onFileClick = { rec -> if (!rec.isMessage) selectedFileRecord = rec },
+                onCancelRecord = cancelRecordAction,
+                onResendRecord = resendRecord,
+                onForwardRecord = forwardRecordAction,
+                onDeleteRecord = deleteRecordAction,
+                onReplyRecord = replyRecordAction,
+                onRenameRecord = renameRecordAction,
+                onSaveRecord = saveRecordAction,
                 onSendMessageOrFiles = { captionText ->
                     val cleanedCaption = captionText.trim().takeIf { it.isNotEmpty() }
+                    val replyRec = replyingToRecord
+                    val replySender = replyRec?.let {
+                        if (it.direction == TransferDirection.SENT) deviceName else it.peerName
+                    }
+                    val replySnippet = replyRec?.let {
+                        if (it.isMessage) (it.messageText ?: it.fileName).take(120)
+                        else "File: ${it.fileName}"
+                    }
+                    replyingToRecord = null
+
                     when (activeChatTarget.kind) {
                         ChatTargetKind.WEB_PEER -> {
                             val peer = activeChatTarget.webPeer ?: return@WhatsAppChatConversationScreen
                             if (stagedUris.isNotEmpty()) {
-                                webBridgeEngine.sendFilesToWebPeer(peer.peerId, stagedUris, cleanedCaption)
+                                webBridgeEngine.sendFilesToWebPeer(
+                                    targetPeerId = peer.peerId,
+                                    uris = stagedUris,
+                                    caption = cleanedCaption,
+                                    replyToSender = replySender,
+                                    replyToText = replySnippet
+                                )
                                 onClearStagedUris()
                             } else if (cleanedCaption != null) {
-                                webBridgeEngine.sendMessageToWebPeer(peer.peerId, cleanedCaption)
+                                webBridgeEngine.sendMessageToWebPeer(
+                                    targetPeerId = peer.peerId,
+                                    text = cleanedCaption,
+                                    replyToSender = replySender,
+                                    replyToText = replySnippet
+                                )
                             }
                         }
                         ChatTargetKind.OFFLINE_LAN -> {
                             if (stagedUris.isNotEmpty()) {
-                                lanHttpServer.shareUrisToOfflinePcs(stagedUris, cleanedCaption, recordInDb = true)
+                                lanHttpServer.shareUrisToOfflinePcs(
+                                    uris = stagedUris,
+                                    caption = cleanedCaption,
+                                    recordInDb = true,
+                                    replyToSender = replySender,
+                                    replyToText = replySnippet
+                                )
                                 onClearStagedUris()
                             } else if (cleanedCaption != null) {
                                 val msgId = "lan-out-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(5)}"
-                                lanHttpServer.broadcastMessage(msgId, cleanedCaption, recordInDb = true)
+                                lanHttpServer.broadcastMessage(
+                                    msgId = msgId,
+                                    text = cleanedCaption,
+                                    recordInDb = true,
+                                    replyToSender = replySender,
+                                    replyToText = replySnippet
+                                )
                             }
                         }
                         ChatTargetKind.NEARBY_LAN -> {
@@ -606,7 +817,15 @@ private fun LanBridgeMessagingApp(
                                 onClearStagedUris()
                             } else if (cleanedCaption != null) {
                                 val msgId = "lan-note-${System.currentTimeMillis()}"
-                                transferManager.recordMessage(msgId, cleanedCaption, dev.displayName, TransferDirection.SENT)
+                                transferManager.recordMessage(
+                                    id = msgId,
+                                    text = cleanedCaption,
+                                    peerName = dev.displayName,
+                                    direction = TransferDirection.SENT,
+                                    replyToSender = replySender,
+                                    replyToText = replySnippet,
+                                    targetPeerId = dev.serviceName
+                                )
                             }
                         }
                     }
@@ -935,7 +1154,14 @@ private fun LanBridgeMessagingApp(
                                     HistoryArchiveRow(
                                         record = record,
                                         onCopyText = { txt -> clipboard.setText(AnnotatedString(txt)) },
-                                        onFileClick = { rec -> if (!rec.isMessage) selectedFileRecord = rec }
+                                        onFileClick = { rec -> if (!rec.isMessage) selectedFileRecord = rec },
+                                        onCancel = { cancelRecordAction(record) },
+                                        onResend = { resendRecord(record) },
+                                        onForward = { forwardRecordAction(record) },
+                                        onDelete = { deleteRecordAction(record) },
+                                        onReply = { replyRecordAction(record) },
+                                        onRename = { renameRecordAction(record) },
+                                        onSave = { saveRecordAction(record) }
                                     )
                                 }
                             }
@@ -1209,7 +1435,7 @@ private fun LanBridgeMessagingApp(
                         OutlinedButton(
                             onClick = {
                                 selectedFileRecord = null
-                                resendFileRecord(rec)
+                                resendRecord(rec)
                             },
                             enabled = rec.status != TransferStatus.IN_PROGRESS,
                             modifier = Modifier.fillMaxWidth(),
@@ -1225,6 +1451,128 @@ private fun LanBridgeMessagingApp(
                 dismissButton = {
                     TextButton(onClick = { selectedFileRecord = null }) {
                         Text("Close", color = WaSubText)
+                    }
+                }
+            )
+        }
+
+        // Rename File or Message Dialog
+        renameRecord?.let { rec ->
+            AlertDialog(
+                onDismissRequest = { renameRecord = null },
+                containerColor = WaHeader,
+                title = {
+                    Text(
+                        text = if (rec.isMessage) "Rename / Edit Message" else "Rename File",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    OutlinedTextField(
+                        value = renameDraft,
+                        onValueChange = { renameDraft = it.take(if (rec.isMessage) 500 else 160) },
+                        singleLine = !rec.isMessage,
+                        maxLines = if (rec.isMessage) 4 else 1,
+                        label = { Text(if (rec.isMessage) "Message text" else "File name") }
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        enabled = renameDraft.trim().isNotEmpty(),
+                        onClick = {
+                            val ok = transferManager.renameTransfer(rec.id, renameDraft)
+                            Toast.makeText(
+                                context,
+                                if (ok) "Renamed successfully" else "Rename failed",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            renameRecord = null
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = WaAccent, contentColor = Color(0xFF041C16))
+                    ) {
+                        Text("Save", fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { renameRecord = null }) {
+                        Text("Cancel", color = WaSubText)
+                    }
+                }
+            )
+        }
+
+        // Forward To Device Dialog (WhatsApp / Telegram Style)
+        forwardRecord?.let { rec ->
+            AlertDialog(
+                onDismissRequest = { forwardRecord = null },
+                containerColor = WaHeader,
+                title = {
+                    Text(
+                        text = if (rec.isMessage) "Forward Message To..." else "Forward File To...",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = if (rec.isMessage) (rec.messageText ?: rec.fileName) else rec.fileName,
+                            fontSize = 12.5.sp,
+                            color = WaSubText,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        HorizontalDivider(thickness = 0.5.dp, color = WaCardBorder)
+                        allTargets.forEach { target ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(WaSurface)
+                                    .clickable {
+                                        forwardRecord = null
+                                        sendRecordToTarget(rec, target, true)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                DeviceAvatar(
+                                    name = target.title,
+                                    kind = target.kind,
+                                    isOnline = target.isOnline,
+                                    sizeDp = 34
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = target.title,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = target.tag,
+                                        fontSize = 11.5.sp,
+                                        color = if (target.isOnline) WaAccent else WaSubText
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.Forward,
+                                    contentDescription = "Forward",
+                                    tint = WaAccent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { forwardRecord = null }) {
+                        Text("Cancel", color = WaSubText)
                     }
                 }
             )
@@ -1509,6 +1857,8 @@ private fun WhatsAppChatConversationScreen(
     target: ChatTarget,
     transfers: List<TransferRecord>,
     stagedUris: List<Uri>,
+    replyingTo: TransferRecord?,
+    onCancelReply: () -> Unit,
     resolveDisplayName: (Uri) -> String,
     onBack: () -> Unit,
     onPickMedia: () -> Unit,
@@ -1517,6 +1867,13 @@ private fun WhatsAppChatConversationScreen(
     onRemoveStagedUri: (Uri) -> Unit,
     onCopyText: (String) -> Unit,
     onFileClick: (TransferRecord) -> Unit,
+    onCancelRecord: (TransferRecord) -> Unit,
+    onResendRecord: (TransferRecord) -> Unit,
+    onForwardRecord: (TransferRecord) -> Unit,
+    onDeleteRecord: (TransferRecord) -> Unit,
+    onReplyRecord: (TransferRecord) -> Unit,
+    onRenameRecord: (TransferRecord) -> Unit,
+    onSaveRecord: (TransferRecord) -> Unit,
     onSendMessageOrFiles: (String) -> Unit
 ) {
     var messageDraft by remember { mutableStateOf("") }
@@ -1673,7 +2030,14 @@ private fun WhatsAppChatConversationScreen(
                     WhatsAppMessageBubble(
                         record = record,
                         onCopyText = onCopyText,
-                        onFileClick = onFileClick
+                        onFileClick = onFileClick,
+                        onCancel = { onCancelRecord(record) },
+                        onResend = { onResendRecord(record) },
+                        onForward = { onForwardRecord(record) },
+                        onDelete = { onDeleteRecord(record) },
+                        onReply = { onReplyRecord(record) },
+                        onRename = { onRenameRecord(record) },
+                        onSave = { onSaveRecord(record) }
                     )
                 }
             }
@@ -1770,6 +2134,62 @@ private fun WhatsAppChatConversationScreen(
             }
         }
 
+        // WhatsApp / Telegram Reply Preview Strip above Composer
+        if (replyingTo != null) {
+            Surface(color = WaSurface) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(WaHeader)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(3.dp)
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(WaAccent)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (replyingTo.direction == TransferDirection.SENT) "Replying to You" else "Replying to ${replyingTo.peerName}",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = WaAccent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (replyingTo.isMessage) {
+                                replyingTo.messageText ?: replyingTo.fileName
+                            } else {
+                                "File · ${replyingTo.fileName}"
+                            },
+                            fontSize = 12.sp,
+                            color = WaSubText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(
+                        onClick = onCancelReply,
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Cancel reply",
+                            tint = WaSubText,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+
         // WhatsApp / Telegram Bottom Pill Composer + Circular Send FAB
         Row(
             modifier = Modifier
@@ -1854,10 +2274,108 @@ private fun WhatsAppChatConversationScreen(
 }
 
 @Composable
+private fun BubbleActionDropdownMenu(
+    record: TransferRecord,
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    onReply: () -> Unit,
+    onForward: () -> Unit,
+    onResend: () -> Unit,
+    onCancel: () -> Unit,
+    onRename: () -> Unit,
+    onSave: () -> Unit,
+    onDelete: () -> Unit
+) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss,
+        containerColor = WaHeader
+    ) {
+        DropdownMenuItem(
+            text = { Text("Reply", color = TextPrimary, fontSize = 14.sp) },
+            leadingIcon = { Icon(Icons.Rounded.Reply, contentDescription = null, tint = WaAccent, modifier = Modifier.size(18.dp)) },
+            onClick = {
+                onDismiss()
+                onReply()
+            }
+        )
+        DropdownMenuItem(
+            text = { Text("Forward", color = TextPrimary, fontSize = 14.sp) },
+            leadingIcon = { Icon(Icons.Rounded.Forward, contentDescription = null, tint = TgBlue, modifier = Modifier.size(18.dp)) },
+            onClick = {
+                onDismiss()
+                onForward()
+            }
+        )
+        DropdownMenuItem(
+            text = { Text("Resend", color = TextPrimary, fontSize = 14.sp) },
+            leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null, tint = TgBlue, modifier = Modifier.size(18.dp)) },
+            onClick = {
+                onDismiss()
+                onResend()
+            }
+        )
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = if (record.status == TransferStatus.IN_PROGRESS) "Cancel Transfer" else "Cancel",
+                    color = if (record.status == TransferStatus.IN_PROGRESS) RoseError else TextPrimary,
+                    fontSize = 14.sp
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    Icons.Rounded.Cancel,
+                    contentDescription = null,
+                    tint = if (record.status == TransferStatus.IN_PROGRESS) RoseError else AmberScanning,
+                    modifier = Modifier.size(18.dp)
+                )
+            },
+            onClick = {
+                onDismiss()
+                onCancel()
+            }
+        )
+        DropdownMenuItem(
+            text = { Text("Rename", color = TextPrimary, fontSize = 14.sp) },
+            leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(18.dp)) },
+            onClick = {
+                onDismiss()
+                onRename()
+            }
+        )
+        DropdownMenuItem(
+            text = { Text("Save", color = TextPrimary, fontSize = 14.sp) },
+            leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null, tint = WaAccent, modifier = Modifier.size(18.dp)) },
+            onClick = {
+                onDismiss()
+                onSave()
+            }
+        )
+        HorizontalDivider(thickness = 0.5.dp, color = WaCardBorder)
+        DropdownMenuItem(
+            text = { Text("Delete", color = RoseError, fontSize = 14.sp) },
+            leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = RoseError, modifier = Modifier.size(18.dp)) },
+            onClick = {
+                onDismiss()
+                onDelete()
+            }
+        )
+    }
+}
+
+@Composable
 private fun WhatsAppMessageBubble(
     record: TransferRecord,
     onCopyText: (String) -> Unit,
-    onFileClick: (TransferRecord) -> Unit
+    onFileClick: (TransferRecord) -> Unit,
+    onCancel: () -> Unit,
+    onResend: () -> Unit,
+    onForward: () -> Unit,
+    onDelete: () -> Unit,
+    onReply: () -> Unit,
+    onRename: () -> Unit,
+    onSave: () -> Unit
 ) {
     val isOutgoing = record.direction == TransferDirection.SENT
     val bubbleColor = if (isOutgoing) WaOutgoingBubble else WaIncomingBubble
@@ -1867,27 +2385,122 @@ private fun WhatsAppMessageBubble(
     } else {
         RoundedCornerShape(topStart = 4.dp, topEnd = 16.dp, bottomEnd = 16.dp, bottomStart = 16.dp)
     }
+    var menuExpanded by remember(record.id) { mutableStateOf(false) }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start
     ) {
         Surface(
-            modifier = Modifier.widthIn(min = 96.dp, max = 300.dp),
+            modifier = Modifier.widthIn(min = 128.dp, max = 308.dp),
             shape = shape,
             color = bubbleColor
         ) {
-            Column(modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp)) {
-                if (!isOutgoing) {
-                    Text(
-                        text = record.peerName,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TgBlue,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
+            Column(modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)) {
+                // Top Row: Sender / Forwarded Label + WhatsApp/Telegram Dropdown Chevron Symbol
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (!isOutgoing) {
+                            Text(
+                                text = record.peerName,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TgBlue,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (record.isForwarded) {
+                            Icon(
+                                imageVector = Icons.Rounded.Forward,
+                                contentDescription = null,
+                                tint = TextSecondary.copy(alpha = 0.8f),
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = "Forwarded",
+                                fontSize = 10.5.sp,
+                                fontStyle = FontStyle.Italic,
+                                color = TextSecondary.copy(alpha = 0.85f)
+                            )
+                        }
+                    }
+
+                    Box {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .clickable { menuExpanded = true },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = "Message options",
+                                tint = if (isOutgoing) Color(0xFFB3DDD4) else WaSubText,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        BubbleActionDropdownMenu(
+                            record = record,
+                            expanded = menuExpanded,
+                            onDismiss = { menuExpanded = false },
+                            onReply = onReply,
+                            onForward = onForward,
+                            onResend = onResend,
+                            onCancel = onCancel,
+                            onRename = onRename,
+                            onSave = onSave,
+                            onDelete = onDelete
+                        )
+                    }
+                }
+
+                // Quoted Reply Banner inside Bubble (WhatsApp / Telegram Style)
+                if (!record.replyToText.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 2.dp, bottom = 5.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.Black.copy(alpha = 0.22f))
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(28.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(if (isOutgoing) WaAccent else TgBlue)
+                        )
+                        Spacer(modifier = Modifier.width(7.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = record.replyToSender ?: "Reply",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isOutgoing) WaAccent else TgBlue,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = record.replyToText,
+                                fontSize = 11.5.sp,
+                                color = TextSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
 
                 if (!record.isMessage) {
@@ -2305,8 +2918,17 @@ private fun SettingsActionRow(
 private fun HistoryArchiveRow(
     record: TransferRecord,
     onCopyText: (String) -> Unit,
-    onFileClick: (TransferRecord) -> Unit
+    onFileClick: (TransferRecord) -> Unit,
+    onCancel: () -> Unit,
+    onResend: () -> Unit,
+    onForward: () -> Unit,
+    onDelete: () -> Unit,
+    onReply: () -> Unit,
+    onRename: () -> Unit,
+    onSave: () -> Unit
 ) {
+    var menuExpanded by remember(record.id) { mutableStateOf(false) }
+
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -2355,7 +2977,8 @@ private fun HistoryArchiveRow(
             Column(modifier = Modifier.weight(1f)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = if (record.isMessage) {
@@ -2406,14 +3029,38 @@ private fun HistoryArchiveRow(
                     }
                 }
             }
-            val copyable = record.messageText?.takeIf { it.isNotBlank() }
-            if (copyable != null) {
-                IconButton(onClick = { onCopyText(copyable) }, modifier = Modifier.size(30.dp)) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = "Copy",
-                        tint = WaAccent,
-                        modifier = Modifier.size(16.dp)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val copyable = record.messageText?.takeIf { it.isNotBlank() }
+                if (copyable != null) {
+                    IconButton(onClick = { onCopyText(copyable) }, modifier = Modifier.size(30.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "Copy",
+                            tint = WaAccent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+                Box {
+                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(30.dp)) {
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "Options",
+                            tint = WaSubText,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    BubbleActionDropdownMenu(
+                        record = record,
+                        expanded = menuExpanded,
+                        onDismiss = { menuExpanded = false },
+                        onReply = onReply,
+                        onForward = onForward,
+                        onResend = onResend,
+                        onCancel = onCancel,
+                        onRename = onRename,
+                        onSave = onSave,
+                        onDelete = onDelete
                     )
                 }
             }

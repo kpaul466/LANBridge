@@ -142,7 +142,10 @@ class LanHttpServer(
         msgId: String,
         text: String,
         senderName: String = localDeviceName,
-        recordInDb: Boolean = true
+        recordInDb: Boolean = true,
+        replyToSender: String? = null,
+        replyToText: String? = null,
+        isForwarded: Boolean = false
     ) {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return
@@ -151,7 +154,11 @@ class LanHttpServer(
                 id = msgId,
                 text = cleaned,
                 peerName = "Offline LAN PC",
-                direction = TransferDirection.SENT
+                direction = TransferDirection.SENT,
+                replyToSender = replyToSender,
+                replyToText = replyToText,
+                isForwarded = isForwarded,
+                targetPeerId = "offline-lan"
             )
         }
         val payload = JSONObject().apply {
@@ -159,6 +166,9 @@ class LanHttpServer(
             put("senderName", senderName)
             put("text", cleaned)
             put("direction", "from-phone")
+            if (!replyToSender.isNullOrBlank()) put("replyToSender", replyToSender)
+            if (!replyToText.isNullOrBlank()) put("replyToText", replyToText)
+            if (isForwarded) put("forwarded", true)
             put("timestamp", System.currentTimeMillis())
         }
         broadcastSseEvent("message", payload.toString())
@@ -167,7 +177,11 @@ class LanHttpServer(
     fun shareUrisToOfflinePcs(
         uris: List<Uri>,
         caption: String? = null,
-        recordInDb: Boolean = true
+        recordInDb: Boolean = true,
+        replyToSender: String? = null,
+        replyToText: String? = null,
+        isForwarded: Boolean = false,
+        overrideFileName: String? = null
     ) {
         if (uris.isEmpty()) return
         scope.launch {
@@ -175,10 +189,15 @@ class LanHttpServer(
                 val meta = queryUriMeta(uri)
                 val id = UUID.randomUUID().toString()
                 val itemCaption = if (index == 0) caption?.trim()?.takeIf { it.isNotEmpty() } else null
+                val resolvedName = if (index == 0 && !overrideFileName.isNullOrBlank()) {
+                    overrideFileName.trim()
+                } else {
+                    meta.first
+                }
                 val entry = SharedFileEntry(
                     id = id,
                     uri = uri,
-                    fileName = meta.first,
+                    fileName = resolvedName,
                     fileSize = meta.second,
                     mimeType = meta.third,
                     caption = itemCaption
@@ -194,7 +213,10 @@ class LanHttpServer(
                         peerName = "Offline LAN PC",
                         caption = itemCaption,
                         sourceUri = uri.toString(),
-                        targetPeerId = "offline-lan"
+                        targetPeerId = "offline-lan",
+                        replyToSender = if (index == 0) replyToSender else null,
+                        replyToText = if (index == 0) replyToText else null,
+                        isForwarded = isForwarded
                     )
                     transferManager.recordExternalOutgoingComplete(id, 0.0, "Offline LAN PC")
                 }
@@ -206,6 +228,9 @@ class LanHttpServer(
                     put("mime", entry.mimeType)
                     put("senderName", localDeviceName)
                     if (!itemCaption.isNullOrBlank()) put("caption", itemCaption)
+                    if (index == 0 && !replyToSender.isNullOrBlank()) put("replyToSender", replyToSender)
+                    if (index == 0 && !replyToText.isNullOrBlank()) put("replyToText", replyToText)
+                    if (isForwarded) put("forwarded", true)
                     put("downloadUrl", "/api/file?id=$id")
                     put("timestamp", entry.timestamp)
                 }
