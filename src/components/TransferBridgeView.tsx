@@ -7,6 +7,7 @@ import {
   Check,
   CheckCheck,
   CheckCircle2,
+  Cloud,
   Copy,
   Database,
   Download,
@@ -32,12 +33,14 @@ import {
   IncomingChatMessage,
   IncomingFileMeta,
   LanBridgeTransport,
+  normalizeCloudflareRelayUrl,
 } from '../utils/lanBridgeTransport';
 
 const ANDROID_PACKAGE_ID = 'com.lanbridge.share';
 const LEGACY_HISTORY_KEY = 'lanbridge_file_history_v1';
 const DEVICE_NAME_KEY = 'lanbridge_device_name_v1';
 const SESSION_STORAGE_KEY = 'lanbridge_active_session_v1';
+const CF_RELAY_STORAGE_KEY = 'lanbridge_cf_relay_v1';
 const ONE_HOUR_MS = 60 * 60 * 1000;
 const DEFAULT_VERSION = { versionCode: 2, versionName: '1.1.0' };
 const DB_NAME = 'LANBridgeLocalDB';
@@ -360,6 +363,27 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
       return '';
     }
   });
+  const [cfRelayUrl, setCfRelayUrl] = useState<string>(() => {
+    try {
+      const q = new URLSearchParams(window.location.search).get('relay');
+      if (q) {
+        const norm = normalizeCloudflareRelayUrl(q);
+        if (norm) {
+          localStorage.setItem(CF_RELAY_STORAGE_KEY, norm);
+          return norm;
+        }
+      }
+      const saved = localStorage.getItem(CF_RELAY_STORAGE_KEY);
+      if (saved) return normalizeCloudflareRelayUrl(saved) || '';
+      if (window.location.hostname.endsWith('.workers.dev')) {
+        return `${window.location.protocol === 'https:' ? 'wss://' : 'ws://'}${window.location.host}/ws`;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return '';
+  });
+  const [cfRelayDraft, setCfRelayDraft] = useState<string>(cfRelayUrl);
   const [soundEnabled, setSoundEnabled] = useState(() => {
     try {
       return localStorage.getItem('lanbridge_popup_sound') !== 'off';
@@ -383,6 +407,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   const outputDirHandleRef = useRef<DirectoryHandleLike | null>(null);
   const deviceNameRef = useRef<string>(deviceName);
   const soundEnabledRef = useRef<boolean>(soundEnabled);
+  const cfRelayUrlRef = useRef<string>(cfRelayUrl);
   const qrSidebarCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const qrHeroCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -403,6 +428,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   deviceNameRef.current = deviceName;
   outputDirHandleRef.current = outputDirHandle;
   soundEnabledRef.current = soundEnabled;
+  cfRelayUrlRef.current = cfRelayUrl;
 
   const isPlaceholderRepo = githubUser === 'lanbridge-dev' && githubRepo === 'lanbridge-share';
   const isAndroidBrowser = /Android/i.test(navigator.userAgent);
@@ -459,6 +485,34 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     const id = window.setInterval(() => setNowTick(Date.now()), 30000);
     return () => window.clearInterval(id);
   }, []);
+
+  // Auto-detect same-origin Cloudflare Worker (/api/health -> relay: 'durable-objects-ws')
+  useEffect(() => {
+    if (cfRelayUrlRef.current) return;
+    let cancelled = false;
+    fetch('./api/health', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data || data.relay !== 'durable-objects-ws' || cfRelayUrlRef.current) return;
+        const autoUrl = `${window.location.protocol === 'https:' ? 'wss://' : 'ws://'}${window.location.host}/ws`;
+        setCfRelayUrl(autoUrl);
+        setCfRelayDraft(autoUrl);
+        try {
+          localStorage.setItem(CF_RELAY_STORAGE_KEY, autoUrl);
+        } catch {
+          // ignore
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Dynamically apply Cloudflare Worker relay URL changes without dropping room session
+  useEffect(() => {
+    transportRef.current?.setCloudflareRelayUrl(cfRelayUrl || null);
+  }, [cfRelayUrl]);
 
   // Close Settings drawer with Escape key
   useEffect(() => {
@@ -534,6 +588,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     params.set('latestCode', String(latestRelease.versionCode));
     params.set('latestName', latestRelease.versionName);
     params.set('apkUrl', latestRelease.apkUrl);
+    if (cfRelayUrl) params.set('relay', cfRelayUrl);
     return `intent://pair?${params.toString()}#Intent;scheme=lanbridge;package=${ANDROID_PACKAGE_ID};S.browser_fallback_url=${encodeURIComponent(latestRelease.apkUrl)};end`;
   })();
 
@@ -546,6 +601,11 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     } else {
       url.searchParams.delete('gh');
     }
+    if (cfRelayUrl) {
+      url.searchParams.set('relay', cfRelayUrl);
+    } else {
+      url.searchParams.delete('relay');
+    }
     return url.toString();
   })();
 
@@ -554,6 +614,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     url.searchParams.set('pair', '1');
     url.searchParams.set('v', String(latestRelease.versionCode));
     url.searchParams.set('latestName', latestRelease.versionName);
+    if (cfRelayUrl) url.searchParams.set('relay', cfRelayUrl);
     return url.toString();
   })();
 
@@ -920,7 +981,8 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
           void handleIncomingDone(transferId);
         },
         onIncomingMessage: handleIncomingMessage,
-      }
+      },
+      cfRelayUrlRef.current || null
     );
 
     transportRef.current = transport;
@@ -1186,7 +1248,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                 {peers.length > 0
                   ? `${peers.length} ${peers.length === 1 ? 'device' : 'devices'} detected · ${remainingMinutes}m`
                   : brokerCount > 0
-                    ? `Room ${roomId} · Ready (${brokerCount}/4)`
+                    ? `Room ${roomId} · Ready (${brokerCount}/${cfRelayUrl ? 5 : 4})`
                     : `Room ${roomId} · Connecting...`}
               </div>
             </div>
@@ -2035,7 +2097,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                   <div className="flex justify-between">
                     <span className="text-slate-500">Signaling Relays</span>
                     <span className={brokerCount > 0 ? 'text-emerald-400' : 'text-amber-400'}>
-                      {brokerCount}/4 connected
+                      {brokerCount}/{cfRelayUrl ? 5 : 4} connected
                     </span>
                   </div>
                   <div className="flex justify-between">
@@ -2080,9 +2142,75 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                   </button>
                 </div>
                 <p className="mt-2 font-mono text-[10px] text-slate-500">
-                  Bridge v2.2 · MQTT WSS + HTTPS SSE replay
+                  Bridge v2.3 · Cloudflare Workers DO + MQTT WSS + HTTPS SSE
                 </p>
               </div>
+
+              {/* 3b. Cloudflare Workers Durable Objects Relay */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const normalized = normalizeCloudflareRelayUrl(cfRelayDraft) || '';
+                  setCfRelayUrl(normalized);
+                  setCfRelayDraft(normalized);
+                  try {
+                    if (normalized) localStorage.setItem(CF_RELAY_STORAGE_KEY, normalized);
+                    else localStorage.removeItem(CF_RELAY_STORAGE_KEY);
+                  } catch {
+                    // ignore
+                  }
+                  onNotify(
+                    normalized
+                      ? 'Cloudflare Workers relay saved & embedded in QR'
+                      : 'Cloudflare Workers relay cleared'
+                  );
+                }}
+                className="rounded-2xl border border-sky-400/25 bg-[#111827]/75 p-4"
+              >
+                <div className="flex items-center gap-2 text-xs font-bold text-slate-100">
+                  <Cloud className="h-4 w-4 text-sky-400" />
+                  <span>Cloudflare Workers Relay</span>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Deploy with <code className="font-mono text-sky-300">npx wrangler deploy</code> for a private, ultra-fast Durable Objects relay. Automatically embedded in the QR code for Android.
+                </p>
+                <div className="mt-3 flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={cfRelayDraft}
+                    onChange={(e) => setCfRelayDraft(e.target.value)}
+                    placeholder="https://lanbridge.your-name.workers.dev"
+                    className="h-9 min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-[#090D16] px-2.5 font-mono text-[11px] text-slate-100 outline-none focus:border-sky-400/60"
+                  />
+                  <button
+                    type="submit"
+                    className="h-9 shrink-0 rounded-lg border border-sky-400/35 bg-sky-400/15 px-3 text-xs font-bold text-sky-300 hover:bg-sky-400/25"
+                  >
+                    Save
+                  </button>
+                </div>
+                {cfRelayUrl && (
+                  <div className="mt-2 flex items-center justify-between gap-2">
+                    <span className="truncate font-mono text-[10px] text-emerald-400">{cfRelayUrl}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCfRelayUrl('');
+                        setCfRelayDraft('');
+                        try {
+                          localStorage.removeItem(CF_RELAY_STORAGE_KEY);
+                        } catch {
+                          // ignore
+                        }
+                        onNotify('Cloudflare Workers relay cleared');
+                      }}
+                      className="shrink-0 text-[10px] font-semibold text-slate-400 hover:text-rose-400"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
+              </form>
 
               {/* 4. GitHub APK Target */}
               <form

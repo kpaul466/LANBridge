@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -345,7 +346,7 @@ class MainActivity : ComponentActivity() {
             .putLong("paired_room_expires_at", expiresAt)
             .apply()
         _pairedRoomCode.value = room
-        webBridgeEngine.connectToRoom(room, forceReconnect = true)
+        webBridgeEngine.connectToRoom(room, forceReconnect = true, relayUrl = payload.relayUrl)
         LanBridgeSessionService.startSession(this, room)
         updateManager.checkAndPushUpdate(
             githubRepo = payload.githubRepo ?: updateManager.getSavedGitHubRepo(),
@@ -370,13 +371,15 @@ class MainActivity : ComponentActivity() {
                 val latestName = dataUri.getQueryParameter("latestName")?.takeIf { it.isNotBlank() }
                 val apkUrl = dataUri.getQueryParameter("apkUrl")?.takeIf { it.startsWith("https://") }
                     ?: gh?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
+                val relay = dataUri.getQueryParameter("relay")?.trim()?.takeIf { it.isNotBlank() }
                 activatePairedSession(
                     ScannedPairingPayload(
                         roomCode = room.uppercase(),
                         githubRepo = gh,
                         latestVersionCode = latestCode,
                         latestVersionName = latestName,
-                        apkUrl = apkUrl
+                        apkUrl = apkUrl,
+                        relayUrl = relay
                     )
                 )
             }
@@ -443,6 +446,7 @@ private fun LanBridgeMessagingApp(
     val receiveFolderUri by transferManager.receiveFolderUri.collectAsState()
     val rawWebPeers by webBridgeEngine.webPeers.collectAsState()
     val webStatus by webBridgeEngine.connectionState.collectAsState()
+    val cloudflareRelayUrl by webBridgeEngine.cloudflareRelayUrl.collectAsState()
     val offlineLanUrl by lanHttpServer.lanUrl.collectAsState()
     val offlinePcCount by lanHttpServer.connectedPcCount.collectAsState()
     val updateState by updateManager.state.collectAsState()
@@ -471,9 +475,11 @@ private fun LanBridgeMessagingApp(
     var showQrScanner by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showRoomCodeDialog by remember { mutableStateOf(false) }
+    var showCfRelayDialog by remember { mutableStateOf(false) }
     var isSearchingChats by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var roomCodeDraft by remember { mutableStateOf("") }
+    var cfRelayDraft by remember(cloudflareRelayUrl) { mutableStateOf(cloudflareRelayUrl.orEmpty()) }
     var deviceNameDraft by remember(deviceName) { mutableStateOf(deviceName) }
     var historyFilterIndex by remember { mutableIntStateOf(0) } // 0=All, 1=Files, 2=Messages, 3=Received, 4=Sent
 
@@ -1059,6 +1065,23 @@ private fun LanBridgeMessagingApp(
                                 )
                             }
 
+                            // Cloudflare Workers Custom Relay Setting
+                            item {
+                                SettingsActionRow(
+                                    icon = Icons.Rounded.Cloud,
+                                    title = "Cloudflare Workers Relay",
+                                    subtitle = cloudflareRelayUrl
+                                        ?: "Auto-detected from QR scan, or enter your *.workers.dev URL for ultra-fast port 443 WebSocket relay",
+                                    actionLabel = if (cloudflareRelayUrl != null) "Edit URL" else "Set Worker URL",
+                                    secondaryLabel = if (cloudflareRelayUrl != null) "Clear" else null,
+                                    onAction = {
+                                        cfRelayDraft = cloudflareRelayUrl.orEmpty()
+                                        showCfRelayDialog = true
+                                    },
+                                    onSecondary = { webBridgeEngine.setCloudflareRelayUrl(null) }
+                                )
+                            }
+
                             // Linked PC QR Session (1h Hold)
                             item {
                                 SettingsActionRow(
@@ -1185,6 +1208,39 @@ private fun LanBridgeMessagingApp(
                 },
                 dismissButton = {
                     TextButton(onClick = { showRoomCodeDialog = false }) {
+                        Text("Cancel", color = WaSubText)
+                    }
+                }
+            )
+        }
+
+        // Cloudflare Workers Relay URL Dialog
+        if (showCfRelayDialog) {
+            AlertDialog(
+                onDismissRequest = { showCfRelayDialog = false },
+                containerColor = WaHeader,
+                title = { Text(text = "Cloudflare Worker Relay", color = TextPrimary) },
+                text = {
+                    OutlinedTextField(
+                        value = cfRelayDraft,
+                        onValueChange = { cfRelayDraft = it.trim() },
+                        singleLine = true,
+                        label = { Text("https://your-worker.workers.dev") }
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            webBridgeEngine.setCloudflareRelayUrl(cfRelayDraft.takeIf { it.isNotBlank() })
+                            showCfRelayDialog = false
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = WaAccent, contentColor = Color(0xFF041C16))
+                    ) {
+                        Text("Save", fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showCfRelayDialog = false }) {
                         Text("Cancel", color = WaSubText)
                     }
                 }

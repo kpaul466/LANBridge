@@ -64,3 +64,18 @@ Pushing to `main` automatically runs **Build & Publish LANBridge Android APK** (
 `docs/app.js` automatically detects your GitHub username and repository name from `window.location` and links to your `latest` GitHub Release APK:
 - If **LANBridge** is installed on the phone, scanning opens the app directly into the paired room.
 - If **LANBridge** is not installed, Android Chrome automatically downloads `app-release.apk` from your `latest` GitHub Release.
+
+## Deploy on Cloudflare Workers (Edge PWA + Durable Objects Relay)
+
+For the fastest, private, zero-drop relay (instead of public MQTT/SSE relays), deploy this repository directly to **Cloudflare Workers** (compatible with the free plan via SQLite-backed Hibernatable Durable Objects):
+
+```bash
+npx wrangler login
+npx wrangler deploy
+```
+
+What gets deployed automatically:
+- **Static PC PWA Portal** served from `./docs` at `https://<your-worker>.workers.dev/`
+- **Durable Objects WebSocket Room Relay** at `wss://<your-worker>.workers.dev/ws?room=<ROOM>` with instant presence replay and automatic disconnect cleanup
+- **Auto-Detection (`/api/health`)**: Opening your `*.workers.dev` URL automatically enables the Cloudflare Worker relay and embeds `&relay=` into the QR code so the Android app connects directly to your edge worker on scan.
+

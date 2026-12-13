@@ -1,11 +1,30 @@
 /**
- * LANBridge Multi-Channel P2P Engine (4 Parallel Relays):
+ * LANBridge Multi-Channel P2P Engine (Cloudflare Workers DO + 4 Public Relays):
+ * - Optional Cloudflare Workers Durable Objects WebSocket Relay (wss://<worker>/ws?room=<ROOM>) -> lowest latency & instant presence replay
  * - Plain HTTPS SSE Relay (https://ntfy.sh/lanbridge-v2-<ROOM>/sse?since=60s) -> Port 443 with 60s instant replay!
  * - Zero-dependency MQTT 3.1.1 over WSS (3 public brokers: shiftr.io:443, emqx:8084, hivemq:8884)
  * - Automatic Native WebRTC P2P upgrade (RTCPeerConnection + RTCDataChannel binary streaming)
- * - Seamless MQTT / HTTPS relay fallback if NAT/firewall blocks UDP WebRTC or WebSockets
+ * - Seamless WebSocket / MQTT / HTTPS relay fallback if NAT/firewall blocks UDP WebRTC
  * - Same-origin BroadcastChannel for instant local browser tab testing
  */
+
+export function normalizeCloudflareRelayUrl(raw?: string | null): string | null {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return null;
+  let url = trimmed;
+  if (/^https:\/\//i.test(url)) {
+    url = 'wss://' + url.slice(8);
+  } else if (/^http:\/\//i.test(url)) {
+    url = 'ws://' + url.slice(7);
+  } else if (!/^wss?:\/\//i.test(url)) {
+    url = 'wss://' + url;
+  }
+  url = url.split('#')[0].split('?')[0].replace(/\/+$/, '');
+  if (!/\/ws$/i.test(url) && !/\/api\/ws$/i.test(url)) {
+    url = url + '/ws';
+  }
+  return url;
+}
 
 export interface MqttBrokerSpec {
   url: string;
@@ -198,6 +217,11 @@ export class LanBridgeTransport {
   private destroyed = false;
 
   private brokers: BrokerLink[] = [];
+  private cfRelayUrl: string | null = null;
+  private cfWs: WebSocket | null = null;
+  private cfReady = false;
+  private cfPingTimer: number | null = null;
+  private cfReconnectTimer: number | null = null;
   private ntfySource: EventSource | null = null;
   private ntfyReady = false;
   private lastNtfyHelloAt = 0;
@@ -219,7 +243,8 @@ export class LanBridgeTransport {
     roomId: string,
     localName: string,
     localPlatform: string,
-    callbacks: TransportCallbacks
+    callbacks: TransportCallbacks,
+    cloudflareRelayUrl?: string | null
   ) {
     let persistedId: string | null = null;
     try {
@@ -238,8 +263,12 @@ export class LanBridgeTransport {
     this.localName = localName;
     this.localPlatform = localPlatform;
     this.callbacks = callbacks;
+    this.cfRelayUrl = normalizeCloudflareRelayUrl(cloudflareRelayUrl);
 
     this.connectBroadcastChannel();
+    if (this.cfRelayUrl) {
+      this.openCloudflareRelay();
+    }
     this.connectNtfySse();
     this.connectMqttBrokers();
 
@@ -288,8 +317,27 @@ export class LanBridgeTransport {
     }
   }
 
+  public setCloudflareRelayUrl(rawUrl: string | null): void {
+    const normalized = normalizeCloudflareRelayUrl(rawUrl);
+    if (normalized === this.cfRelayUrl) return;
+    this.cfRelayUrl = normalized;
+    this.closeCloudflareRelay();
+    if (!this.destroyed && this.cfRelayUrl) {
+      this.openCloudflareRelay();
+    } else {
+      this.emitBrokerCount();
+    }
+  }
+
+  public isCloudflareRelayReady(): boolean {
+    return this.cfReady;
+  }
+
   public reconnectNow(): void {
     if (this.destroyed) return;
+    if (this.cfRelayUrl && !this.cfReady && (!this.cfWs || this.cfWs.readyState >= WebSocket.CLOSING)) {
+      this.openCloudflareRelay();
+    }
     if (!this.ntfySource || this.ntfySource.readyState === EventSource.CLOSED) {
       this.connectNtfySse();
     }
@@ -439,10 +487,16 @@ export class LanBridgeTransport {
       this.publishSignal({ type: 'file-meta', target: p.id, meta });
     }
 
-    // 2. Stream chunks (64 KB for P2P/local, 24 KB over MQTT, 2 KB emergency HTTPS fallback if all WSS blocked)
-    const hasMqttBroker = this.brokers.some((b) => b.ready);
-    const useHttpsChunkFallback = relayTargets.length > 0 && !hasMqttBroker;
-    const chunkSize = useHttpsChunkFallback ? 2048 : relayTargets.length > 0 ? 24 * 1024 : 64 * 1024;
+    // 2. Stream chunks (64 KB P2P/local, 48 KB CF Worker WS, 24 KB MQTT, 2 KB emergency HTTPS fallback)
+    const hasWsRelay = this.cfReady || this.brokers.some((b) => b.ready);
+    const useHttpsChunkFallback = relayTargets.length > 0 && !hasWsRelay;
+    const chunkSize = useHttpsChunkFallback
+      ? 2048
+      : this.cfReady && relayTargets.length > 0
+        ? 48 * 1024
+        : relayTargets.length > 0
+          ? 24 * 1024
+          : 64 * 1024;
     const startedAt = performance.now();
     let offset = 0;
     let latestSpeed = 0;
@@ -482,8 +536,8 @@ export class LanBridgeTransport {
             useHttpsChunkFallback
           );
         }
-        // Smooth pacing over public relay
-        await new Promise((r) => setTimeout(r, useHttpsChunkFallback ? 45 : 18));
+        // Smooth pacing over relay (faster over dedicated Cloudflare Worker DO)
+        await new Promise((r) => setTimeout(r, useHttpsChunkFallback ? 45 : this.cfReady ? 8 : 18));
       }
 
       offset += chunkBytes.byteLength;
@@ -527,6 +581,8 @@ export class LanBridgeTransport {
       }
       this.bc = null;
     }
+
+    this.closeCloudflareRelay();
 
     if (this.ntfySource) {
       try {
@@ -578,7 +634,87 @@ export class LanBridgeTransport {
 
   private emitBrokerCount(): void {
     const openMqtt = this.brokers.filter((b) => b.ready).length;
-    this.callbacks.onBrokerStatusChange?.(openMqtt + (this.ntfyReady ? 1 : 0));
+    this.callbacks.onBrokerStatusChange?.(openMqtt + (this.ntfyReady ? 1 : 0) + (this.cfReady ? 1 : 0));
+  }
+
+  private closeCloudflareRelay(): void {
+    if (this.cfReconnectTimer !== null) {
+      window.clearTimeout(this.cfReconnectTimer);
+      this.cfReconnectTimer = null;
+    }
+    if (this.cfPingTimer !== null) {
+      window.clearInterval(this.cfPingTimer);
+      this.cfPingTimer = null;
+    }
+    try {
+      this.cfWs?.close();
+    } catch {
+      // ignore
+    }
+    this.cfWs = null;
+    this.cfReady = false;
+  }
+
+  private openCloudflareRelay(): void {
+    if (this.destroyed || !this.cfRelayUrl) return;
+    this.closeCloudflareRelay();
+    try {
+      const sep = this.cfRelayUrl.includes('?') ? '&' : '?';
+      const ws = new WebSocket(`${this.cfRelayUrl}${sep}room=${encodeURIComponent(this.roomId)}`);
+      this.cfWs = ws;
+
+      ws.onopen = () => {
+        if (this.destroyed || this.cfWs !== ws) return;
+        this.cfReady = true;
+        this.emitBrokerCount();
+        this.announceHello();
+        window.setTimeout(() => {
+          if (!this.destroyed && this.peers.size === 0) this.announceHello();
+        }, 1200);
+        this.cfPingTimer = window.setInterval(() => {
+          if (this.cfWs === ws && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send('ping');
+            } catch {
+              // ignore
+            }
+          }
+        }, 20000);
+      };
+
+      ws.onmessage = (ev) => {
+        if (this.destroyed || this.cfWs !== ws) return;
+        if (typeof ev.data === 'string') {
+          if (ev.data === 'pong') return;
+          this.handleSignalPayload(ev.data);
+        }
+      };
+
+      ws.onclose = () => {
+        if (this.cfWs !== ws) return;
+        this.cfReady = false;
+        if (this.cfPingTimer !== null) {
+          window.clearInterval(this.cfPingTimer);
+          this.cfPingTimer = null;
+        }
+        this.emitBrokerCount();
+        if (!this.destroyed && this.cfRelayUrl) {
+          this.cfReconnectTimer = window.setTimeout(() => this.openCloudflareRelay(), 2000);
+        }
+      };
+
+      ws.onerror = () => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      };
+    } catch {
+      if (!this.destroyed && this.cfRelayUrl) {
+        this.cfReconnectTimer = window.setTimeout(() => this.openCloudflareRelay(), 2500);
+      }
+    }
   }
 
   private markSeen(mid: string): boolean {
@@ -879,6 +1015,13 @@ export class LanBridgeTransport {
       from: this.clientId,
       mid: `${this.clientId.slice(-5)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     });
+    if (this.cfReady && this.cfWs?.readyState === WebSocket.OPEN) {
+      try {
+        this.cfWs.send(packet);
+      } catch {
+        // ignore
+      }
+    }
     const encoded = buildMqttPublish(this.topic, packet, false);
     const retainedEncoded = retainPresence
       ? buildMqttPublish(`${this.topic}/p/${this.clientId}`, packet, true)

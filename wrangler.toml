@@ -1,0 +1,19 @@
+name = "lanbridge-share"
+main = "cloudflare/worker.js"
+compatibility_date = "2025-02-01"
+
+# Serve the entire installable PC PWA (/docs) directly from Cloudflare Workers Static Assets
+[assets]
+directory = "./docs"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+# Durable Object room relay for instant zero-latency WebSocket signaling & file streaming on port 443
+[[durable_objects.bindings]]
+name = "ROOM_RELAY"
+class_name = "RoomRelay"
+
+# Free-tier compatible SQLite Durable Object migration
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RoomRelay"]

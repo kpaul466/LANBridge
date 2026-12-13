@@ -70,7 +70,8 @@ data class ScannedPairingPayload(
     val githubRepo: String? = null,
     val latestVersionCode: Int? = null,
     val latestVersionName: String? = null,
-    val apkUrl: String? = null
+    val apkUrl: String? = null,
+    val relayUrl: String? = null
 )
 
 @Composable
@@ -294,13 +295,18 @@ fun parseQrPairingPayload(raw: String): ScannedPairingPayload? {
         val latestName = uri.getQueryParameter("latestName")?.takeIf { it.isNotBlank() }
         val apkUrl = uri.getQueryParameter("apkUrl")?.takeIf { it.startsWith("https://") }
             ?: ghParam?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
+        val explicitRelay = uri.getQueryParameter("relay")?.trim()?.takeIf {
+            it.startsWith("wss://") || it.startsWith("ws://") || it.startsWith("https://") || it.startsWith("http://")
+        }
+        val inferredCfRelay = uri.host?.lowercase()?.takeIf { it.endsWith(".workers.dev") }?.let { "wss://$it/ws" }
 
         return ScannedPairingPayload(
             roomCode = cleanRoom,
             githubRepo = ghParam,
             latestVersionCode = latestCode,
             latestVersionName = latestName,
-            apkUrl = apkUrl
+            apkUrl = apkUrl,
+            relayUrl = explicitRelay ?: inferredCfRelay
         )
     }
 
