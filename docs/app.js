@@ -126,7 +126,19 @@
     toast: document.getElementById('toast'),
   };
 
-  var localClientId = 'web-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+  function loadOrCreateTabClientId() {
+    try {
+      var saved = sessionStorage.getItem('lanbridge_tab_client_id');
+      if (saved) return saved;
+      var created = 'web-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+      sessionStorage.setItem('lanbridge_tab_client_id', created);
+      return created;
+    } catch (e) {
+      return 'web-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    }
+  }
+
+  var localClientId = loadOrCreateTabClientId();
 
   var state = {
     roomId: '',
@@ -1165,6 +1177,7 @@
         target: targetId || null,
         name: state.deviceName,
         platform: navigator.platform || 'PC Browser',
+        deviceKey: localClientId,
         latestVersionCode: state.latestRelease.versionCode,
         latestVersionName: state.latestRelease.versionName,
         apkUrl: state.latestRelease.apkUrl || getApkDownloadUrl(),
@@ -1181,6 +1194,7 @@
           target: targetId || null,
           name: state.deviceName,
           platform: navigator.platform || 'PC Browser',
+          deviceKey: localClientId,
         });
       } catch (e) {}
     }
@@ -1350,15 +1364,50 @@
 
     if (t === 'hello' || t === 'hello-ack') {
       var prev = state.peers.get(peerId);
-      var isNew = !prev;
+      var resolvedName = (msg.name && String(msg.name).trim()) || (prev ? prev.name : 'Device ' + peerId.slice(-5));
+      var resolvedPlatform = (msg.platform && String(msg.platform).trim()) || (prev ? prev.platform : 'Android App');
+      var incomingKey = msg.deviceKey ? String(msg.deviceKey).trim() : (prev ? prev.deviceKey : '');
+      var incomingVersionCode = msg.versionCode ? Number(msg.versionCode) : prev ? prev.versionCode : null;
+
+      // Deduplicate phone after app update/restart: replace stale entry with same deviceKey or same name+platform
+      var replacedExisting = false;
+      var ignoreStaleOldReplay = false;
+      state.peers.forEach(function (existingPeer, existingId) {
+        if (existingId === peerId) return;
+        var sameKey = incomingKey && existingPeer.deviceKey && existingPeer.deviceKey === incomingKey;
+        var sameIdentity =
+          existingPeer.name.trim().toLowerCase() === resolvedName.toLowerCase() &&
+          existingPeer.platform.trim().toLowerCase() === resolvedPlatform.toLowerCase();
+        if (sameKey || sameIdentity) {
+          // If an old retained/replayed pre-update packet arrives AFTER the updated phone already joined, ignore it!
+          if (
+            existingPeer.versionCode &&
+            incomingVersionCode &&
+            incomingVersionCode < existingPeer.versionCode
+          ) {
+            ignoreStaleOldReplay = true;
+            return;
+          }
+          state.peers.delete(existingId);
+          closeRtcSession(existingId);
+          if (state.selectedTargetId === existingId) {
+            state.selectedTargetId = peerId;
+          }
+          replacedExisting = true;
+        }
+      });
+      if (ignoreStaleOldReplay) return;
+
+      var isNew = !prev && !replacedExisting;
       var rtc = state.rtcSessions.get(peerId);
       var dcOpen = rtc && rtc.dc && rtc.dc.readyState === 'open';
       var updated = {
         id: peerId,
-        name: (msg.name && String(msg.name).trim()) || (prev ? prev.name : 'Device ' + peerId.slice(-5)),
-        platform: (msg.platform && String(msg.platform).trim()) || (prev ? prev.platform : 'Android App'),
+        deviceKey: incomingKey || '',
+        name: resolvedName,
+        platform: resolvedPlatform,
         transport: dcOpen ? 'p2p' : 'relay',
-        versionCode: msg.versionCode ? Number(msg.versionCode) : prev ? prev.versionCode : null,
+        versionCode: incomingVersionCode,
         versionName: msg.versionName ? String(msg.versionName) : prev ? prev.versionName : null,
         updatePushed: Boolean(prev && prev.updatePushed),
         lastSeen: Date.now(),

@@ -45,6 +45,7 @@ data class WebPeerDevice(
     val name: String,
     val platform: String,
     val transport: String = "Connected",
+    val deviceKey: String? = null,
     val lastSeen: Long = System.currentTimeMillis()
 )
 
@@ -95,10 +96,20 @@ class WebBridgeEngine(
     }
 
     private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("lanbridge_prefs", Context.MODE_PRIVATE)
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val incomingWriteDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
     private val incomingWriteScope = CoroutineScope(SupervisorJob() + incomingWriteDispatcher)
-    private val clientId = "and-${System.currentTimeMillis().toString(36)}-${UUID.randomUUID().toString().take(6)}"
+    private val stableDeviceKey: String = loadOrCreateStableDeviceKey()
+    private val clientId: String = "and-$stableDeviceKey"
+
+    private fun loadOrCreateStableDeviceKey(): String {
+        val existing = prefs.getString("stable_device_key", null)?.trim()
+        if (!existing.isNullOrBlank()) return existing
+        val created = "dev-${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        prefs.edit().putString("stable_device_key", created).apply()
+        return created
+    }
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -580,14 +591,34 @@ class WebBridgeEngine(
         val type = msg.optString("type", "")
         when (type) {
             "hello", "hello-ack" -> {
+                val incomingKey = msg.optString("deviceKey", "").trim().takeIf { it.isNotBlank() }
                 val prev = peersMap[peerId]
                 val resolvedName = msg.optString("name", "").trim().ifBlank { prev?.name ?: "PC Browser" }
                 val resolvedPlatform = msg.optString("platform", "").trim().ifBlank { prev?.platform ?: "Browser" }
+
+                // Never list self (including retained/replayed presence from a pre-update APK instance!)
+                val isSelfEcho = incomingKey == stableDeviceKey ||
+                    (peerId.startsWith("and-") &&
+                        resolvedPlatform.equals("Android App", ignoreCase = true) &&
+                        resolvedName.equals(localDeviceName, ignoreCase = true))
+                if (isSelfEcho) return
+
+                // Deduplicate restarted/refreshed browsers with same deviceKey or same name+platform
+                val staleKeys = peersMap.entries.filter { (existingId, existingPeer) ->
+                    existingId != peerId && (
+                        (incomingKey != null && existingPeer.deviceKey == incomingKey) ||
+                            (existingPeer.name.equals(resolvedName, ignoreCase = true) &&
+                                existingPeer.platform.equals(resolvedPlatform, ignoreCase = true))
+                        )
+                }.map { it.key }
+                staleKeys.forEach { peersMap.remove(it) }
+
                 peersMap[peerId] = WebPeerDevice(
                     peerId = peerId,
                     name = resolvedName,
                     platform = resolvedPlatform,
                     transport = "Connected",
+                    deviceKey = incomingKey ?: prev?.deviceKey,
                     lastSeen = System.currentTimeMillis()
                 )
                 emitPeersAndStatus()
@@ -776,6 +807,7 @@ class WebBridgeEngine(
             if (targetId != null) put("target", targetId)
             put("name", localDeviceName)
             put("platform", "Android App")
+            put("deviceKey", stableDeviceKey)
             put("versionCode", BuildConfig.VERSION_CODE)
             put("versionName", BuildConfig.VERSION_NAME)
         }

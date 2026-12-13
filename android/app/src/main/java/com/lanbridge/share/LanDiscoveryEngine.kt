@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.UUID
 import kotlin.coroutines.resume
 
 data class LanDevice(
@@ -26,6 +27,7 @@ data class LanDevice(
     val displayName: String,
     val hostAddress: String,
     val port: Int,
+    val deviceKey: String? = null,
     val discoveredAtMillis: Long = System.currentTimeMillis()
 )
 
@@ -46,7 +48,11 @@ class LanDiscoveryEngine(context: Context) {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
+    @Volatile
     private var registeredServiceName: String? = null
+    @Volatile
+    private var pendingServiceName: String? = null
+    @Volatile
     private var activePort: Int = -1
 
     private val _devices = MutableStateFlow<List<LanDevice>>(emptyList())
@@ -60,11 +66,21 @@ class LanDiscoveryEngine(context: Context) {
 
     private val prefs = appContext.getSharedPreferences("lanbridge_prefs", Context.MODE_PRIVATE)
 
+    val stableDeviceKey: String = loadOrCreateStableDeviceKey()
+
     private val _deviceName = MutableStateFlow(loadDeviceName())
     val deviceName: StateFlow<String> = _deviceName.asStateFlow()
 
     val friendlyDeviceName: String
         get() = _deviceName.value
+
+    private fun loadOrCreateStableDeviceKey(): String {
+        val existing = prefs.getString("stable_device_key", null)?.trim()
+        if (!existing.isNullOrBlank()) return existing
+        val created = "dev-${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        prefs.edit().putString("stable_device_key", created).apply()
+        return created
+    }
 
     fun updateDeviceName(customName: String) {
         val cleaned = customName.trim().take(36)
@@ -153,8 +169,9 @@ class LanDiscoveryEngine(context: Context) {
     private fun registerService(port: Int) {
         unregisterService()
 
-        val uniqueSuffix = (System.currentTimeMillis() % 10000).toString().padStart(4, '0')
+        val uniqueSuffix = stableDeviceKey.takeLast(6)
         val serviceName = "LANBridge-${friendlyDeviceName.replace(" ", "_")}-$uniqueSuffix"
+        pendingServiceName = serviceName
         val ip = _localIpAddress.value ?: "0.0.0.0"
 
         val serviceInfo = NsdServiceInfo().apply {
@@ -162,6 +179,7 @@ class LanDiscoveryEngine(context: Context) {
             this.serviceType = SERVICE_TYPE
             this.port = port
             setAttribute("device", friendlyDeviceName)
+            setAttribute("deviceKey", stableDeviceKey)
             setAttribute("ip", ip)
             setAttribute("port", port.toString())
         }
@@ -169,6 +187,13 @@ class LanDiscoveryEngine(context: Context) {
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(info: NsdServiceInfo) {
                 registeredServiceName = info.serviceName
+                pendingServiceName = info.serviceName
+                // Immediately scrub if our own service raced into the list before registration callback
+                _devices.update { list ->
+                    list.filterNot {
+                        it.serviceName == info.serviceName || it.deviceKey == stableDeviceKey
+                    }
+                }
                 Log.d(TAG, "Registered mDNS service: ${info.serviceName} on port $port")
             }
 
@@ -202,6 +227,7 @@ class LanDiscoveryEngine(context: Context) {
             Log.w(TAG, "Error unregistering NSD service", e)
         }
         registeredServiceName = null
+        pendingServiceName = null
     }
 
     private fun startDiscovery() {
@@ -215,7 +241,11 @@ class LanDiscoveryEngine(context: Context) {
 
             override fun onServiceFound(service: NsdServiceInfo) {
                 if (!service.serviceType.contains("_lanbridge")) return
-                if (service.serviceName == registeredServiceName) return
+                val foundName = service.serviceName ?: return
+                if (foundName == registeredServiceName || foundName == pendingServiceName) return
+                // Also ignore mDNS suffix variants of our own stable key (e.g. "LANBridge-Phone-abc123 (2)")
+                val keySuffix = stableDeviceKey.takeLast(6)
+                if (foundName.contains("-$keySuffix")) return
                 resolveQueue.trySend(service)
             }
 
@@ -271,11 +301,25 @@ class LanDiscoveryEngine(context: Context) {
                 }
 
                 override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                    val host = serviceInfo.host?.hostAddress
+                    val host = serviceInfo.host?.hostAddress?.substringBefore('%')
                     val port = serviceInfo.port
-                    val myIp = _localIpAddress.value
+                    val allLocalIps = collectAllLocalIpAddresses()
+                    val txtDeviceKey = serviceInfo.attributes["deviceKey"]
+                        ?.toString(Charsets.UTF_8)
+                        ?.trim()
+                        ?.takeIf { it.isNotBlank() }
 
-                    if (!host.isNullOrBlank() && port > 0 && !(host == myIp && port == activePort)) {
+                    val isSelf = host.isNullOrBlank() ||
+                        port <= 0 ||
+                        host == "127.0.0.1" ||
+                        host == "::1" ||
+                        host == "0.0.0.0" ||
+                        allLocalIps.contains(host) ||
+                        serviceInfo.serviceName == registeredServiceName ||
+                        serviceInfo.serviceName == pendingServiceName ||
+                        txtDeviceKey == stableDeviceKey
+
+                    if (!isSelf) {
                         val txtDevice = serviceInfo.attributes["device"]
                             ?.toString(Charsets.UTF_8)
                             ?.takeIf { it.isNotBlank() }
@@ -287,14 +331,16 @@ class LanDiscoveryEngine(context: Context) {
                         val discovered = LanDevice(
                             serviceName = serviceInfo.serviceName,
                             displayName = displayName,
-                            hostAddress = host,
-                            port = port
+                            hostAddress = host!!,
+                            port = port,
+                            deviceKey = txtDeviceKey
                         )
 
                         _devices.update { list ->
-                            val filtered = list.filterNot {
-                                it.serviceName == discovered.serviceName ||
-                                    (it.hostAddress == discovered.hostAddress && it.port == discovered.port)
+                            val filtered = list.filterNot { existing ->
+                                existing.serviceName == discovered.serviceName ||
+                                    existing.hostAddress == discovered.hostAddress ||
+                                    (txtDeviceKey != null && existing.deviceKey == txtDeviceKey)
                             }
                             filtered + discovered
                         }
@@ -323,22 +369,46 @@ class LanDiscoveryEngine(context: Context) {
         }.ifBlank { "Android Device" }
     }
 
+    private fun collectAllLocalIpAddresses(): Set<String> {
+        val set = mutableSetOf<String>()
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return set
+            for (iface in interfaces) {
+                val addresses = iface.inetAddresses
+                for (addr in addresses) {
+                    val host = addr.hostAddress?.substringBefore('%')
+                    if (!host.isNullOrBlank()) {
+                        set.add(host)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not enumerate local IP addresses", e)
+        }
+        return set
+    }
+
     private fun findLocalIpv4Address(): String? {
         return try {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            var fallback: String? = null
             for (iface in interfaces) {
                 if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
+                val name = iface.name.lowercase()
                 val addresses = iface.inetAddresses
                 for (addr in addresses) {
                     if (!addr.isLoopbackAddress && addr is Inet4Address) {
                         val hostAddress = addr.hostAddress
                         if (!hostAddress.isNullOrBlank()) {
-                            return hostAddress
+                            if (name.contains("wlan") || name.contains("ap") || name.contains("swlan") || name.contains("wifi")) {
+                                return hostAddress
+                            }
+                            if (fallback == null) fallback = hostAddress
                         }
                     }
                 }
             }
-            null
+            fallback
         } catch (e: Exception) {
             Log.w(TAG, "Could not resolve local IPv4 address", e)
             null

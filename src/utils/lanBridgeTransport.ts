@@ -29,6 +29,7 @@ export const ICE_SERVERS: RTCIceServer[] = [
 
 export interface BridgePeer {
   id: string;
+  deviceKey?: string;
   name: string;
   platform: string;
   transport: 'p2p' | 'relay' | 'local';
@@ -220,7 +221,17 @@ export class LanBridgeTransport {
     localPlatform: string,
     callbacks: TransportCallbacks
   ) {
-    this.clientId = `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    let persistedId: string | null = null;
+    try {
+      persistedId = sessionStorage.getItem('lanbridge_tab_client_id');
+      if (!persistedId) {
+        persistedId = `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        sessionStorage.setItem('lanbridge_tab_client_id', persistedId);
+      }
+    } catch {
+      persistedId = `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+    this.clientId = persistedId;
     this.roomId = roomId.trim().toUpperCase();
     this.topic = `lanbridge/v2/${this.roomId}`;
     this.ntfyTopic = `lanbridge-v2-${this.roomId}`;
@@ -905,6 +916,7 @@ export class LanBridgeTransport {
         target: targetId || null,
         name: this.localName,
         platform: this.localPlatform,
+        deviceKey: this.clientId,
         ...(rel
           ? {
               latestVersionCode: rel.versionCode,
@@ -925,6 +937,7 @@ export class LanBridgeTransport {
           target: targetId || null,
           name: this.localName,
           platform: this.localPlatform,
+          deviceKey: this.clientId,
         });
       } catch {
         // ignore
@@ -948,15 +961,51 @@ export class LanBridgeTransport {
 
     if (msgType === 'hello' || msgType === 'hello-ack') {
       const prev = this.peers.get(peerId);
-      const isNew = !prev;
+      const resolvedName =
+        (typeof msg.name === 'string' && msg.name.trim()) || prev?.name || `Device ${peerId.slice(-5)}`;
+      const resolvedPlatform =
+        (typeof msg.platform === 'string' && msg.platform.trim()) || prev?.platform || 'Device';
+      const incomingKey =
+        typeof msg.deviceKey === 'string' && msg.deviceKey.trim()
+          ? msg.deviceKey.trim()
+          : prev?.deviceKey;
+      const incomingVersionCode = msg.versionCode ? Number(msg.versionCode) : prev?.versionCode ?? null;
+
+      // Deduplicate phone after app update/restart
+      let replacedExisting = false;
+      let ignoreStaleOldReplay = false;
+      this.peers.forEach((existingPeer, existingId) => {
+        if (existingId === peerId) return;
+        const sameKey = Boolean(incomingKey && existingPeer.deviceKey && existingPeer.deviceKey === incomingKey);
+        const sameIdentity =
+          existingPeer.name.trim().toLowerCase() === resolvedName.toLowerCase() &&
+          existingPeer.platform.trim().toLowerCase() === resolvedPlatform.toLowerCase();
+        if (sameKey || sameIdentity) {
+          if (
+            existingPeer.versionCode &&
+            incomingVersionCode &&
+            incomingVersionCode < existingPeer.versionCode
+          ) {
+            ignoreStaleOldReplay = true;
+            return;
+          }
+          this.peers.delete(existingId);
+          this.closeRtcSession(existingId);
+          replacedExisting = true;
+        }
+      });
+      if (ignoreStaleOldReplay) return;
+
+      const isNew = !prev && !replacedExisting;
       const rtc = this.rtcSessions.get(peerId);
       const transport: BridgePeer['transport'] = rtc?.dc?.readyState === 'open' ? 'p2p' : 'relay';
       const updated: BridgePeer = {
         id: peerId,
-        name: (typeof msg.name === 'string' && msg.name.trim()) || prev?.name || `Device ${peerId.slice(-5)}`,
-        platform: (typeof msg.platform === 'string' && msg.platform.trim()) || prev?.platform || 'Device',
+        deviceKey: incomingKey,
+        name: resolvedName,
+        platform: resolvedPlatform,
         transport,
-        versionCode: msg.versionCode ? Number(msg.versionCode) : prev?.versionCode ?? null,
+        versionCode: incomingVersionCode,
         versionName: msg.versionName ? String(msg.versionName) : prev?.versionName ?? null,
         updatePushed: Boolean(prev?.updatePushed),
         joinedAt: prev?.joinedAt ?? Date.now(),
