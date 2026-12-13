@@ -63,7 +63,13 @@ class AppUpdateManager(context: Context) {
     private var lastAutoPushedVersionCode: Int = -1
 
     fun getSavedGitHubRepo(): String? {
-        return prefs.getString("last_github_repo", null)?.takeIf { it.contains("/") }
+        val saved = prefs.getString("last_github_repo", null)
+            ?.trim()
+            ?.takeIf { it.contains("/") && it != "lanbridge-dev/lanbridge-share" }
+        if (saved != null) return saved
+        return BuildConfig.GITHUB_REPO
+            .trim()
+            .takeIf { it.contains("/") && it != "lanbridge-dev/lanbridge-share" }
     }
 
     /**

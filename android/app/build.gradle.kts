@@ -14,6 +14,10 @@ android {
         targetSdk = 35
         versionCode = System.getenv("LANBRIDGE_VERSION_CODE")?.toIntOrNull() ?: 2
         versionName = System.getenv("LANBRIDGE_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.1.0"
+        val githubRepo = (System.getenv("LANBRIDGE_GITHUB_REPO")
+            ?: System.getenv("GITHUB_REPOSITORY")
+            ?: "").trim().replace("\"", "")
+        buildConfigField("String", "GITHUB_REPO", "\"$githubRepo\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

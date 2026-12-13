@@ -375,7 +375,9 @@ object LanBridgeRuntime {
             ?.takeIf { it.startsWith("https://") }
             ?: DEFAULT_PORTAL_BASE_URL
         val normalizedBase = if (base.endsWith("/")) base else "$base/"
-        return "${normalizedBase}?room=${roomCode.uppercase()}"
+        val repo = if (initialized) updateManager.getSavedGitHubRepo() else BuildConfig.GITHUB_REPO.takeIf { it.contains("/") }
+        val ghSuffix = if (!repo.isNullOrBlank()) "&gh=${Uri.encode(repo)}" else ""
+        return "${normalizedBase}?room=${roomCode.uppercase()}&pair=1$ghSuffix"
     }
 
     fun activatePairedSession(context: Context, payload: ScannedPairingPayload) {

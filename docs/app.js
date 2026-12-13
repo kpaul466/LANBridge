@@ -91,6 +91,7 @@
     androidIntentBtn: document.getElementById('androidIntentBtn'),
     androidDirectApkBtn: document.getElementById('androidDirectApkBtn'),
     androidPairOverlay: document.getElementById('androidPairOverlay'),
+    androidPairStatus: document.getElementById('androidPairStatus'),
     androidPairRoomCode: document.getElementById('androidPairRoomCode'),
     androidPairOpenAppBtn: document.getElementById('androidPairOpenAppBtn'),
     androidPairApkBtn: document.getElementById('androidPairApkBtn'),
@@ -199,6 +200,10 @@
     ntfyReady: false,
     lastNtfyHelloAt: 0,
     androidPairDeferred: false,
+    userChoseMobileWeb: false,
+    androidHandoffAttemptedRoom: null,
+    androidFallbackTimers: [],
+    autoApkDownloadTriggered: false,
     bc: null,
     peers: new Map(),
     rtcSessions: new Map(),
@@ -1021,7 +1026,12 @@
     }
   }
 
-  function loadReleaseConfigAndFetchLatest() {
+  function isFallbackGitHubRepo(repo) {
+    var r = repo || detectGitHubRepo();
+    return r.user === FALLBACK_GITHUB_USER && r.repo === FALLBACK_GITHUB_REPO;
+  }
+
+  function loadReleaseConfigOnly() {
     return fetch('./release-config.json', { cache: 'no-store' })
       .then(function (res) {
         if (!res.ok) return null;
@@ -1036,11 +1046,14 @@
           syncApkAndQrLinks();
         }
       })
-      .catch(function () {})
-      .then(function () {
-        syncApkAndQrLinks();
-        return fetchLatestReleaseInfo();
-      });
+      .catch(function () {});
+  }
+
+  function loadReleaseConfigAndFetchLatest() {
+    return loadReleaseConfigOnly().then(function () {
+      syncApkAndQrLinks();
+      return fetchLatestReleaseInfo();
+    });
   }
 
   function getApkDownloadUrl() {
@@ -1232,12 +1245,43 @@
     drawQrOnSingleCanvas(el.qrCanvasHero, payload);
   }
 
+  function clearAndroidHandoffTimers() {
+    while (state.androidFallbackTimers.length > 0) {
+      clearTimeout(state.androidFallbackTimers.pop());
+    }
+  }
+
+  function triggerGitHubApkDownload(apkUrl, roomId) {
+    if (state.autoApkDownloadTriggered) return;
+    state.autoApkDownloadTriggered = true;
+    if (el.androidPairStatus) {
+      el.androidPairStatus.textContent =
+        'Downloading LANBridge APK from GitHub... Tap the downloaded app-release.apk to install, then open LANBridge to connect to room ' +
+        roomId +
+        '.';
+    }
+    try {
+      window.location.assign(apkUrl);
+    } catch (e) {
+      var a = document.createElement('a');
+      a.href = apkUrl;
+      a.download = 'app-release.apk';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    }
+  }
+
   function handleAndroidHandoff(roomId) {
     var params = new URLSearchParams(window.location.search);
     var isAndroid = /Android/i.test(navigator.userAgent);
-    var isPairScan = params.get('pair') === '1';
+    var urlRoom = sanitizeRoomCode(params.get('room'));
+    var isPairScan = params.get('pair') === '1' || urlRoom.length >= 4;
+    var forceWeb = params.get('web') === '1' || state.userChoseMobileWeb;
     var intentUri = buildAndroidIntentUri(roomId);
     var apkUrl = state.latestRelease.apkUrl || getApkDownloadUrl();
+    var hasRealRepo = !isFallbackGitHubRepo();
+
     el.androidIntentBtn.href = intentUri;
     el.androidDirectApkBtn.href = apkUrl;
     el.androidPairRoomCode.textContent = roomId;
@@ -1247,12 +1291,75 @@
 
     if (isAndroid) {
       el.androidHandoff.hidden = false;
-      if (isPairScan) {
+      if (isPairScan && !forceWeb) {
         state.androidPairDeferred = true;
         el.androidPairOverlay.hidden = false;
+
+        if (state.androidHandoffAttemptedRoom !== roomId) {
+          state.androidHandoffAttemptedRoom = roomId;
+          clearAndroidHandoffTimers();
+
+          var appOpened = false;
+          function markAppOpened() {
+            appOpened = true;
+            clearAndroidHandoffTimers();
+            if (el.androidPairStatus) {
+              el.androidPairStatus.textContent = 'Opening LANBridge Android app for room ' + roomId + '...';
+            }
+          }
+          function onVisChange() {
+            if (document.hidden) markAppOpened();
+          }
+          document.addEventListener('visibilitychange', onVisChange);
+          window.addEventListener('pagehide', markAppOpened, { once: true });
+          window.addEventListener('blur', markAppOpened, { once: true });
+
+          if (el.androidPairStatus) {
+            el.androidPairStatus.textContent =
+              'Checking if LANBridge app is installed... Redirecting to app or downloading from GitHub.';
+          }
+
+          // Step 1: Ask Android to open installed LANBridge app via Intent URI
+          // (Android automatically follows S.browser_fallback_url -> GitHub APK if not installed)
+          state.androidFallbackTimers.push(
+            setTimeout(function () {
+              if (appOpened || state.userChoseMobileWeb) return;
+              try {
+                window.location.href = intentUri;
+              } catch (e) {}
+            }, 120)
+          );
+
+          // Step 2: If browser stayed on this page (Chrome blocked automatic intent://),
+          // count down briefly then automatically download APK from GitHub unless user taps Open App
+          state.androidFallbackTimers.push(
+            setTimeout(function () {
+              if (appOpened || document.hidden || state.userChoseMobileWeb) return;
+              if (!hasRealRepo) {
+                if (el.androidPairStatus) {
+                  el.androidPairStatus.textContent =
+                    'Tap "Open LANBridge App" if installed, or set your GitHub repo in Settings (or Cloudflare env LANBRIDGE_GITHUB_REPO) to enable automatic APK download.';
+                }
+                return;
+              }
+              if (el.androidPairStatus) {
+                el.androidPairStatus.textContent =
+                  'LANBridge app not detected — downloading APK from GitHub in 2s... Tap "Open LANBridge App" if already installed.';
+              }
+              state.androidFallbackTimers.push(
+                setTimeout(function () {
+                  document.removeEventListener('visibilitychange', onVisChange);
+                  if (appOpened || document.hidden || state.userChoseMobileWeb) return;
+                  triggerGitHubApkDownload(apkUrl, roomId);
+                }, 2000)
+              );
+            }, 1100)
+          );
+        }
         return true;
       }
     }
+    clearAndroidHandoffTimers();
     state.androidPairDeferred = false;
     el.androidPairOverlay.hidden = true;
     return false;
@@ -3945,6 +4052,7 @@
 
   async function init() {
     el.deviceNameInput.value = state.deviceName;
+    await loadReleaseConfigOnly();
     syncApkAndQrLinks();
     el.apkVersionLabel.textContent = 'v' + state.latestRelease.versionName;
 
@@ -3954,7 +4062,7 @@
     var savedFolderHandle = await dbLoadSetting('outputDirHandle');
     if (savedFolderHandle) state.outputDirHandle = savedFolderHandle;
     updateOutputFolderUi();
-    loadReleaseConfigAndFetchLatest();
+    fetchLatestReleaseInfo();
 
     if (el.githubRepoForm) {
       el.githubRepoForm.addEventListener('submit', function (e) {
@@ -4016,7 +4124,16 @@
         setSettingsOpen(true);
       });
     }
+    el.androidPairOpenAppBtn.addEventListener('click', function () {
+      clearAndroidHandoffTimers();
+    });
+    el.androidPairApkBtn.addEventListener('click', function () {
+      clearAndroidHandoffTimers();
+      state.autoApkDownloadTriggered = true;
+    });
     el.androidPairWebBtn.addEventListener('click', function () {
+      clearAndroidHandoffTimers();
+      state.userChoseMobileWeb = true;
       state.androidPairDeferred = false;
       el.androidPairOverlay.hidden = true;
       connectRoomBridge(state.roomId);

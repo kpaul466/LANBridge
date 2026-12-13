@@ -12,21 +12,29 @@ const releaseConfigPath = path.join(docsDir, 'release-config.json');
 
 function parseGitHubRepo(raw) {
   if (!raw) return null;
-  const trimmed = String(raw).trim();
-  if (!trimmed) return null;
+  const text = String(raw);
+  if (!text.trim()) return null;
 
-  // Match https://github.com/owner/repo(.git) or git@github.com:owner/repo(.git)
-  const urlMatch = trimmed.match(/github\.com[:/]([^/\s]+)\/([^/\s#?]+?)(?:\.git)?\/?$/i);
-  if (urlMatch) {
-    const owner = urlMatch[1].trim();
-    const repo = urlMatch[2].trim();
-    if (owner && repo && owner.toLowerCase() !== 'lanbridge-dev') {
+  // Match https://...github.com/owner/repo(.git) or git@github.com:owner/repo(.git) anywhere in text
+  const urlMatches = text.matchAll(
+    /github\.com[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?=[\s#?/"'<>]|$)/gi
+  );
+  for (const m of urlMatches) {
+    const owner = m[1].trim();
+    const repo = m[2].replace(/\.git$/i, '').trim();
+    if (
+      owner &&
+      repo &&
+      owner.toLowerCase() !== 'lanbridge-dev' &&
+      owner.toLowerCase() !== 'settings' &&
+      owner.toLowerCase() !== 'topics'
+    ) {
       return `${owner}/${repo}`;
     }
   }
 
-  // Match plain owner/repo
-  const plainMatch = trimmed.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
+  // Match plain owner/repo (single token)
+  const plainMatch = text.trim().match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
   if (plainMatch) {
     const owner = plainMatch[1].trim();
     const repo = plainMatch[2].replace(/\.git$/i, '').trim();
@@ -36,6 +44,15 @@ function parseGitHubRepo(raw) {
   }
 
   return null;
+}
+
+function readFileSafe(filePath) {
+  try {
+    if (fs.existsSync(filePath)) return fs.readFileSync(filePath, 'utf8');
+  } catch {
+    // ignore
+  }
+  return '';
 }
 
 function detectRepo() {
@@ -55,28 +72,50 @@ function detectRepo() {
     if (parsed) return parsed;
   }
 
-  // 2. Git remote origin URL (present in Cloudflare Workers Git Builds & local clones)
-  try {
-    const remoteUrl = execSync('git config --get remote.origin.url', {
-      cwd: rootDir,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      encoding: 'utf8',
-    }).trim();
-    const parsed = parseGitHubRepo(remoteUrl);
+  // 2. Scan .git/config & .git/FETCH_HEAD directly (bypasses git safe.directory ownership issues in CI containers)
+  const gitDir = path.join(rootDir, '.git');
+  for (const gitMetaFile of ['config', 'FETCH_HEAD']) {
+    const parsed = parseGitHubRepo(readFileSafe(path.join(gitDir, gitMetaFile)));
     if (parsed) return parsed;
-  } catch {
-    // No .git directory (e.g. sandbox environment) — fall through gracefully
   }
 
-  // 3. Preserve existing non-placeholder docs/release-config.json if present
+  // 3. Fallback to git CLI with safe.directory='*'
+  for (const cmd of [
+    'git -c safe.directory=* config --get remote.origin.url',
+    'git -c safe.directory=* remote -v',
+  ]) {
+    try {
+      const out = execSync(cmd, {
+        cwd: rootDir,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        encoding: 'utf8',
+      });
+      const parsed = parseGitHubRepo(out);
+      if (parsed) return parsed;
+    } catch {
+      // ignore if git unavailable or no .git dir
+    }
+  }
+
+  // 4. Scan remaining process.env values for a github.com/owner/repo URL
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!v || k.startsWith('npm_')) continue;
+    if (String(v).toLowerCase().includes('github.com')) {
+      const parsed = parseGitHubRepo(v);
+      if (parsed) return parsed;
+    }
+  }
+
+  // 5. Preserve existing non-placeholder docs/release-config.json if present
   try {
-    if (fs.existsSync(releaseConfigPath)) {
-      const existing = JSON.parse(fs.readFileSync(releaseConfigPath, 'utf8'));
-      const parsed = parseGitHubRepo(existing && existing.githubRepo);
+    const existingRaw = readFileSafe(releaseConfigPath);
+    if (existingRaw) {
+      const existing = JSON.parse(existingRaw);
+      const parsed = parseGitHubRepo(existing && (existing.githubRepo || existing.apkUrl));
       if (parsed) return parsed;
     }
   } catch {
-    // Ignore parse errors
+    // ignore
   }
 
   return null;
@@ -84,7 +123,9 @@ function detectRepo() {
 
 const repo = detectRepo();
 if (!repo) {
-  console.log('[sync-github-repo] No GitHub repository metadata detected; keeping existing docs config.');
+  console.log(
+    '[sync-github-repo] No GitHub repository detected automatically. If deploying on Cloudflare without git remote metadata, set build env var LANBRIDGE_GITHUB_REPO=owner/LANBridge.'
+  );
   process.exit(0);
 }
 
@@ -115,4 +156,4 @@ if (fs.existsSync(indexHtmlPath)) {
   fs.writeFileSync(indexHtmlPath, html, 'utf8');
 }
 
-console.log(`[sync-github-repo] Configured GitHub release repository: ${repo}`);
+console.log(`[sync-github-repo] Configured GitHub release repository: ${repo} -> ${apkUrl}`);
