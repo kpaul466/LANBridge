@@ -72,8 +72,18 @@ function detectRepo() {
     if (parsed) return parsed;
   }
 
-  // 2. Scan .git/config & .git/FETCH_HEAD directly (bypasses git safe.directory ownership issues in CI containers)
-  const gitDir = path.join(rootDir, '.git');
+  // 2. Scan .git/config & .git/FETCH_HEAD directly (handles worktree .git pointer files & bypasses safe.directory)
+  let gitDir = path.join(rootDir, '.git');
+  try {
+    if (fs.existsSync(gitDir) && fs.statSync(gitDir).isFile()) {
+      const pointer = readFileSafe(gitDir).match(/gitdir:\s*(.+)/i);
+      if (pointer && pointer[1]) {
+        gitDir = path.resolve(rootDir, pointer[1].trim());
+      }
+    }
+  } catch {
+    // ignore
+  }
   for (const gitMetaFile of ['config', 'FETCH_HEAD']) {
     const parsed = parseGitHubRepo(readFileSafe(path.join(gitDir, gitMetaFile)));
     if (parsed) return parsed;
@@ -157,3 +167,32 @@ if (fs.existsSync(indexHtmlPath)) {
 }
 
 console.log(`[sync-github-repo] Configured GitHub release repository: ${repo} -> ${apkUrl}`);
+
+// 3. Optionally sync Android App Links assetlinks.json from the latest GitHub release
+// so Google Lens / Android 12+ opens the installed LANBridge app directly without a browser hop.
+const assetLinksUrl = `https://github.com/${repo}/releases/latest/download/assetlinks.json`;
+if (typeof fetch === 'function') {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  try {
+    const res = await fetch(assetLinksUrl, { redirect: 'follow', signal: controller.signal });
+    if (res.ok) {
+      const text = await res.text();
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed) && parsed.some((entry) => entry?.target?.package_name === 'com.lanbridge.share')) {
+        const wellKnownDir = path.join(docsDir, '.well-known');
+        fs.mkdirSync(wellKnownDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(wellKnownDir, 'assetlinks.json'),
+          JSON.stringify(parsed, null, 2) + '\n',
+          'utf8'
+        );
+        console.log('[sync-github-repo] Synced docs/.well-known/assetlinks.json for Android App Links');
+      }
+    }
+  } catch {
+    // Non-fatal: release may not have assetlinks.json yet on first build
+  } finally {
+    clearTimeout(timer);
+  }
+}

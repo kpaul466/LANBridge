@@ -542,10 +542,10 @@
         </div>
         <div class="android-pair-actions">
           <a id="androidPairOpenAppBtn" class="btn btn--primary android-pair-cta" href="#">
-            Open LANBridge App &amp; Connect
+            Open LANBridge App / Install APK
           </a>
-          <a id="androidPairApkBtn" class="btn btn--cyan android-pair-cta" href="#" download>
-            Download / Update APK <span id="androidPairApkVersion" class="mono">v1.1.0</span>
+          <a id="androidPairApkBtn" class="btn btn--cyan android-pair-cta" href="#" target="_blank" rel="noopener noreferrer">
+            Download APK from GitHub <span id="androidPairApkVersion" class="mono">v1.1.0</span>
           </a>
           <button id="androidPairWebBtn" type="button" class="wa-link-btn android-pair-web-link">
             Continue in Mobile Browser instead
@@ -553,6 +553,22 @@
         </div>
       </div>
     </div>
+    <script>
+      (function () {
+        try {
+          if (/Android/i.test(navigator.userAgent)) {
+            var p = new URLSearchParams(window.location.search);
+            var r = (p.get('room') || '').trim();
+            if (r.length >= 4 && p.get('web') !== '1') {
+              var ov = document.getElementById('androidPairOverlay');
+              var rc = document.getElementById('androidPairRoomCode');
+              if (ov) ov.hidden = false;
+              if (rc) rc.textContent = r.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 16);
+            }
+          }
+        } catch (e) {}
+      })();
+    </script>
 
     <!-- FILE ACTIONS & IN-APP PREVIEW MODAL (Tap any file -> Open / Preview or Resend) -->
     <div id="fileModalBackdrop" class="file-modal-backdrop" hidden>
@@ -613,6 +629,6 @@
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <script src="./app.js?v=20261213g"></script>
+    <script src="./app.js?v=20261213h"></script>
   </body>
 </html>

@@ -119,7 +119,11 @@ jobs:
             "commit": "${{ github.sha }}"
           }
           EOF
-          ls -lh dist/app-release.apk dist/version.json
+          SHA256_FP=$(keytool -list -v -keystore "${LANBRIDGE_KEYSTORE_PATH}" -alias "${LANBRIDGE_KEY_ALIAS}" -storepass "${LANBRIDGE_KEYSTORE_PASSWORD}" 2>/dev/null | grep -m1 "SHA256:" | sed 's/.*SHA256:[[:space:]]*//')
+          if [ -n "$SHA256_FP" ]; then
+            printf '[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"com.lanbridge.share","sha256_cert_fingerprints":["%s"]}}]\n' "$SHA256_FP" > dist/assetlinks.json
+          fi
+          ls -lh dist/
 
       - name: Create or Update Latest GitHub Release
         uses: softprops/action-gh-release@v2
@@ -141,3 +145,4 @@ jobs:
           files: |
             dist/app-release.apk
             dist/version.json
+            dist/assetlinks.json

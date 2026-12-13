@@ -100,14 +100,17 @@
                     android:host="pair" />
             </intent-filter>
 
-            <!-- Direct HTTPS QR link on Cloudflare Workers so installed phones open LANBridge directly -->
-            <intent-filter>
+            <!-- Direct HTTPS QR links on Cloudflare Workers & GitHub Pages so installed phones open LANBridge directly -->
+            <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:scheme="https"
                     android:host="lanbridge.techspot.workers.dev" />
+                <data
+                    android:scheme="https"
+                    android:host="*.github.io" />
             </intent-filter>
 
             <!-- Appear in Android system Share sheet for single file sharing -->

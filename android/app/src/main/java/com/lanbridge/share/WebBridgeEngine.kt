@@ -1178,6 +1178,9 @@ class WebBridgeEngine(
             put("deviceKey", stableDeviceKey)
             put("versionCode", BuildConfig.VERSION_CODE)
             put("versionName", BuildConfig.VERSION_NAME)
+            if (BuildConfig.GITHUB_REPO.contains("/")) {
+                put("githubRepo", BuildConfig.GITHUB_REPO)
+            }
         }
         publishSignal(payload, includeNtfy = sendNtfy, retainPresence = targetId == null)
     }

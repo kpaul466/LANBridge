@@ -1,5 +1,5 @@
 /* LANBridge Offline-First Service Worker (GitHub Pages & Cloudflare Workers PWA) */
-const CACHE_NAME = 'lanbridge-pwa-v9';
+const CACHE_NAME = 'lanbridge-pwa-v10';
 const PRECACHE_ASSETS = [
   './',
   './index.html',
@@ -57,7 +57,27 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static assets: cache-first ignoring cache-buster query string so offline always succeeds
+  // App code & styles: network-first so updates take effect immediately on first load
+  if (
+    url.pathname.endsWith('.js') ||
+    url.pathname.endsWith('.css') ||
+    url.pathname.endsWith('.webmanifest')
+  ) {
+    event.respondWith(
+      fetch(req)
+        .then((resp) => {
+          if (resp && resp.status === 200) {
+            const clone = resp.clone();
+            caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});
+          }
+          return resp;
+        })
+        .catch(() => caches.match(req, { ignoreSearch: true }))
+    );
+    return;
+  }
+
+  // Icons & static media: cache-first with background refresh
   event.respondWith(
     caches.match(req, { ignoreSearch: true }).then((cached) => {
       const networkFetch = fetch(req)
