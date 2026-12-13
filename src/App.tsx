@@ -51,20 +51,24 @@ export default function App() {
   };
 
   return (
-    <div className="relative min-h-screen bg-[#090D16] text-slate-100">
-      {/* Subtle Ambient Atmospheric Glows */}
+    <div className="relative min-h-screen overflow-x-hidden bg-[#050911] text-slate-100">
+      {/* Subtle Ambient Atmospheric Orbs for Glass Refraction */}
       <div
-        className="pointer-events-none fixed -left-32 -top-48 h-[520px] w-[520px] rounded-full bg-indigo-500/15 blur-[120px]"
+        className="pointer-events-none fixed -left-40 -top-44 h-[560px] w-[560px] rounded-full bg-emerald-500/[0.14] blur-[140px]"
         aria-hidden="true"
       />
       <div
-        className="pointer-events-none fixed -bottom-52 -right-32 h-[500px] w-[500px] rounded-full bg-cyan-500/15 blur-[120px]"
+        className="pointer-events-none fixed -bottom-52 -right-32 h-[540px] w-[540px] rounded-full bg-sky-500/[0.13] blur-[140px]"
+        aria-hidden="true"
+      />
+      <div
+        className="pointer-events-none fixed left-1/2 top-1/3 h-[420px] w-[420px] -translate-x-1/2 rounded-full bg-teal-500/[0.06] blur-[150px]"
         aria-hidden="true"
       />
 
-      {/* Top Navigation Bar (Strict 3-Zone Contract) */}
-      <header className="sticky top-0 z-30 border-b border-white/[0.08] bg-[#090D16]/85 backdrop-blur-xl">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-8 px-6 py-3.5">
+      {/* Top Navigation Bar (Strict 3-Zone Frosted Glass Contract) */}
+      <header className="sticky top-0 z-30 border-b border-white/[0.09] bg-[#070C17]/65 backdrop-blur-2xl">
+        <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-8 px-6 py-3.5">
           {/* Zone 1: Single-line Brand Wordmark */}
           <a
             href="#bridge"
@@ -84,7 +88,7 @@ export default function App() {
               onClick={() => setActiveTab('bridge')}
               className={`shrink-0 whitespace-nowrap pb-0.5 transition-colors ${
                 activeTab === 'bridge'
-                  ? 'border-b-2 border-sky-400 text-slate-50'
+                  ? 'border-b-2 border-emerald-400 text-slate-50'
                   : 'text-slate-400 hover:text-slate-100'
               }`}
             >
@@ -95,7 +99,7 @@ export default function App() {
               onClick={() => setActiveTab('android')}
               className={`shrink-0 whitespace-nowrap pb-0.5 transition-colors ${
                 activeTab === 'android'
-                  ? 'border-b-2 border-sky-400 text-slate-50'
+                  ? 'border-b-2 border-emerald-400 text-slate-50'
                   : 'text-slate-400 hover:text-slate-100'
               }`}
             >
@@ -106,7 +110,7 @@ export default function App() {
               onClick={() => setActiveTab('repository')}
               className={`shrink-0 whitespace-nowrap pb-0.5 transition-colors ${
                 activeTab === 'repository'
-                  ? 'border-b-2 border-sky-400 text-slate-50'
+                  ? 'border-b-2 border-emerald-400 text-slate-50'
                   : 'text-slate-400 hover:text-slate-100'
               }`}
             >
@@ -115,16 +119,16 @@ export default function App() {
           </nav>
 
           {/* Zone 3: Install PC App + Primary Action */}
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2.5">
             <PWAInstallButton onNotify={notify} />
             <a
               href={apkDownloadUrl}
               download
-              className="inline-flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-xl bg-gradient-to-r from-[#6366F1] to-[#06B6D4] px-3.5 text-xs font-semibold text-white transition-opacity hover:opacity-95"
+              className="inline-flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-xl bg-emerald-500 px-4 text-xs font-semibold text-slate-950 shadow-lg shadow-emerald-950/40 transition-all hover:bg-emerald-400"
             >
               <Download className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Download APK</span>
-              <span className="font-mono text-[11px] opacity-90">v1.1.0</span>
+              <span className="font-mono text-[11px] opacity-85">v1.1.0</span>
             </a>
           </div>
         </div>

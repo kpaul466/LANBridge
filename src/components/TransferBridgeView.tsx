@@ -154,8 +154,13 @@ function loadValidSavedSession(): { roomId: string; startedAt: number; expiresAt
     const raw = localStorage.getItem(SESSION_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (parsed?.roomId && Number(parsed.expiresAt) > Date.now()) {
-      return parsed;
+    const cleaned = parsed?.roomId ? sanitizeRoomCode(String(parsed.roomId)) : '';
+    if (cleaned.length >= 4) {
+      return {
+        roomId: cleaned,
+        startedAt: Number(parsed.startedAt) || Date.now(),
+        expiresAt: Number(parsed.expiresAt) || Date.now() + ONE_HOUR_MS,
+      };
     }
   } catch {
     // ignore
@@ -177,6 +182,7 @@ function saveOneHourSession(roomId: string, extendFromNow = false): number {
         roomId,
         startedAt: existing && existing.roomId === roomId ? existing.startedAt : now,
         expiresAt,
+        persistent: true,
       })
     );
   } catch {
@@ -380,7 +386,8 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   const [brokerCount, setBrokerCount] = useState<number>(0);
   const [selectedTargetId, setSelectedTargetId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
-  const [showQrPanel, setShowQrPanel] = useState(true);
+  const [showQrPanel, setShowQrPanel] = useState(false);
+  const [showSessionMenu, setShowSessionMenu] = useState(false);
   const [showSettingsDrawer, setShowSettingsDrawer] = useState(false);
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
   const [outgoing, setOutgoing] = useState<OutgoingItem[]>([]);
@@ -527,20 +534,39 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     return () => window.clearInterval(id);
   }, []);
 
-  // Close dropdown menu on outside click
+  // Immediately refresh online device presence whenever browser window opens or regains focus
   useEffect(() => {
-    if (!openMenuId) return;
-    const onDocClick = () => setOpenMenuId(null);
+    const refreshPresence = () => {
+      if (document.visibilityState === 'visible') {
+        transportRef.current?.reconnectNow();
+      }
+    };
+    window.addEventListener('focus', refreshPresence);
+    document.addEventListener('visibilitychange', refreshPresence);
+    return () => {
+      window.removeEventListener('focus', refreshPresence);
+      document.removeEventListener('visibilitychange', refreshPresence);
+    };
+  }, []);
+
+  // Close dropdown menus on outside click
+  useEffect(() => {
+    if (!openMenuId && !showSessionMenu) return;
+    const onDocClick = () => {
+      setOpenMenuId(null);
+      setShowSessionMenu(false);
+    };
     window.addEventListener('click', onDocClick);
     return () => window.removeEventListener('click', onDocClick);
-  }, [openMenuId]);
+  }, [openMenuId, showSessionMenu]);
 
   // Close drawers, dropdowns, and modals with Escape key
   useEffect(() => {
-    if (!showSettingsDrawer && !activeFileModal && !openMenuId && !forwardModalRecord && !renameModalRecord) return;
+    if (!showSettingsDrawer && !activeFileModal && !openMenuId && !showSessionMenu && !forwardModalRecord && !renameModalRecord) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setOpenMenuId(null);
+        setShowSessionMenu(false);
         setActiveFileModal(null);
         setForwardModalRecord(null);
         setRenameModalRecord(null);
@@ -549,7 +575,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showSettingsDrawer, activeFileModal, openMenuId, forwardModalRecord, renameModalRecord]);
+  }, [showSettingsDrawer, activeFileModal, openMenuId, showSessionMenu, forwardModalRecord, renameModalRecord]);
 
   // Warn user if attempting to close browser tab while a file transfer is actively in progress
   useEffect(() => {
@@ -1678,42 +1704,113 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
 
   const detectedSummary =
     peers.length === 1
-      ? `${peers[0].platform} · ${transportLabel(peers[0].transport)} · 1h keep-alive active (${remainingMinutes}m left)`
-      : `${peers.map((p) => p.name).join(', ')} · 1h keep-alive active (${remainingMinutes}m left)`;
+      ? `${peers[0].platform} · ${transportLabel(peers[0].transport)} · Persistent session ${roomId}`
+      : `${peers.map((p) => p.name).join(', ')} · Persistent session ${roomId}`;
 
   return (
-    <div className="relative grid h-[calc(100dvh-116px)] min-h-[620px] grid-cols-1 overflow-hidden rounded-[20px] border border-white/[0.08] bg-[#090D16] shadow-2xl shadow-black/40 lg:grid-cols-[380px_minmax(0,1fr)]">
-      {/* LEFT SIDEBAR: Header with Menu + Device Name + Sidebar QR + Connected Devices */}
+    <div className="glass-shell relative grid h-[calc(100dvh-116px)] min-h-[620px] grid-cols-1 overflow-hidden rounded-[24px] lg:grid-cols-[364px_minmax(0,1fr)]">
+      {/* LEFT SIDEBAR: Glass Header with Session Menu + Online Devices + Optional QR */}
       <aside
-        aria-label="QR Pairing and Connected Devices"
+        aria-label="Online Devices and QR Pairing"
         className={`${
           mobileChatOpen ? 'hidden lg:flex' : 'flex'
-        } h-full min-h-0 flex-col border-r border-white/[0.08] bg-[#0C1220]`}
+        } glass-pane h-full min-h-0 flex-col border-r border-white/[0.09]`}
       >
-        {/* Sidebar Header */}
-        <div className="flex h-[58px] shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] bg-[#111827] px-3.5">
+        {/* Sidebar Frosted Glass Header */}
+        <div className="glass-bar relative z-20 flex h-[62px] shrink-0 items-center justify-between gap-2 border-b border-white/[0.09] px-4">
           <div className="flex min-w-0 items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => setShowSettingsDrawer(true)}
-              title="Open Menu & Settings"
-              aria-label="Open Menu and Settings"
-              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-slate-200 transition-colors hover:border-sky-400/40 hover:bg-white/[0.1] hover:text-sky-300"
-            >
-              <Menu className="h-4 w-4" />
-            </button>
+            <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                onClick={() => setShowSessionMenu((v) => !v)}
+                title="Session Menu & Settings"
+                aria-label="Session Menu and Settings"
+                aria-expanded={showSessionMenu}
+                className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition-all ${
+                  showSessionMenu
+                    ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-300'
+                    : 'border-white/[0.1] bg-white/[0.05] text-slate-200 hover:border-white/20 hover:bg-white/[0.1]'
+                }`}
+              >
+                <Menu className="h-4 w-4" />
+              </button>
+
+              {showSessionMenu && (
+                <div
+                  role="menu"
+                  className="glass-modal absolute left-0 top-11 z-50 w-56 overflow-hidden rounded-2xl py-1.5"
+                >
+                  <div className="border-b border-white/[0.08] px-3.5 py-2">
+                    <div className="text-[10px] font-semibold text-slate-400">Active Session</div>
+                    <div className="font-mono text-xs font-bold tracking-wider text-emerald-300">
+                      {roomId}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowSessionMenu(false);
+                      setShowQrPanel((v) => !v);
+                    }}
+                    className="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left text-xs font-medium text-slate-100 transition-colors hover:bg-white/[0.08]"
+                  >
+                    <QrCode className="h-3.5 w-3.5 text-emerald-400" />
+                    <span>{showQrPanel ? 'Hide Sidebar QR' : 'Show Sidebar QR'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowSessionMenu(false);
+                      handleCopyLink();
+                    }}
+                    className="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left text-xs font-medium text-slate-100 transition-colors hover:bg-white/[0.08]"
+                  >
+                    <Copy className="h-3.5 w-3.5 text-sky-400" />
+                    <span>Copy Session Link</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowSessionMenu(false);
+                      handleRegenerateRoom();
+                    }}
+                    className="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left text-xs font-medium text-slate-100 transition-colors hover:bg-white/[0.08]"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5 text-amber-400" />
+                    <span>Create New Session</span>
+                  </button>
+                  <div className="my-1 border-t border-white/[0.08]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowSessionMenu(false);
+                      setShowSettingsDrawer(true);
+                    }}
+                    className="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.08]"
+                  >
+                    <Settings className="h-3.5 w-3.5 text-slate-400" />
+                    <span>Join Code &amp; Settings</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
             <div className="min-w-0">
-              <div className="text-sm font-bold tracking-tight text-slate-50">LANBridge</div>
+              <div className="text-sm font-bold tracking-tight text-slate-50">Online Devices</div>
               <div
                 role="status"
                 aria-live="polite"
-                className={`truncate font-mono text-[11px] ${peers.length > 0 ? 'text-emerald-400' : 'text-amber-400'}`}
+                className={`truncate font-mono text-[11px] ${peers.length > 0 ? 'text-emerald-400' : 'text-slate-400'}`}
               >
                 {peers.length > 0
-                  ? `${peers.length} ${peers.length === 1 ? 'device' : 'devices'} detected · ${remainingMinutes}m`
+                  ? `${peers.length} online · ${roomId}`
                   : brokerCount > 0
-                    ? `Room ${roomId} · Ready (${brokerCount}/4)`
-                    : `Room ${roomId} · Connecting...`}
+                    ? `Session ${roomId} · Listening`
+                    : `Session ${roomId} · Connecting...`}
               </div>
             </div>
           </div>
@@ -1724,10 +1821,10 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
               onClick={() => setShowQrPanel((v) => !v)}
               title="Toggle sidebar QR code"
               aria-label="Toggle sidebar QR code"
-              className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${
+              className={`inline-flex h-9 w-9 items-center justify-center rounded-xl border transition-all ${
                 showQrPanel
-                  ? 'border-sky-400/40 bg-sky-400/15 text-sky-400'
-                  : 'border-white/[0.08] bg-white/[0.04] text-slate-300 hover:bg-white/[0.1]'
+                  ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-300'
+                  : 'border-white/[0.1] bg-white/[0.04] text-slate-300 hover:bg-white/[0.1] hover:text-white'
               }`}
             >
               <QrCode className="h-4 w-4" />
@@ -1735,20 +1832,11 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
             <button
               type="button"
               onClick={handleCopyLink}
-              title="Copy pairing link"
-              aria-label="Copy pairing link"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-slate-300 transition-colors hover:bg-white/[0.1] hover:text-white"
+              title="Copy session link"
+              aria-label="Copy session link"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/[0.1] bg-white/[0.04] text-slate-300 transition-all hover:bg-white/[0.1] hover:text-white"
             >
               {copiedLink ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-            </button>
-            <button
-              type="button"
-              onClick={handleRegenerateRoom}
-              title="Generate new QR code"
-              aria-label="Generate new QR code"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-slate-300 transition-colors hover:bg-white/[0.1] hover:text-white"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
             </button>
           </div>
         </div>
@@ -1756,7 +1844,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         {/* Manual Device Name Quick Bar */}
         <form
           onSubmit={handleSaveDeviceName}
-          className="shrink-0 border-b border-white/[0.08] bg-[#111827]/60 px-3.5 py-2.5"
+          className="shrink-0 border-b border-white/[0.08] bg-white/[0.02] px-4 py-2.5"
         >
           <label
             htmlFor="local-device-name"
@@ -1847,51 +1935,51 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         )}
 
         {/* Search Devices Bar */}
-        <div className="flex shrink-0 items-center gap-2 border-b border-white/[0.08] px-3.5 py-2.5">
+        <div className="flex shrink-0 items-center gap-2 border-b border-white/[0.08] px-4 py-2.5">
           <div className="relative flex-1">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
             <input
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter connected devices..."
-              aria-label="Filter connected devices"
-              className="h-8 w-full rounded-lg border border-white/[0.08] bg-[#111827] pl-8 pr-2.5 text-xs text-slate-100 placeholder:text-slate-500 outline-none focus:border-sky-400/50"
+              placeholder="Filter online devices..."
+              aria-label="Filter online devices"
+              className="h-9 w-full rounded-xl border border-white/[0.1] bg-white/[0.04] pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-400 outline-none transition-colors focus:border-emerald-400/50 focus:bg-white/[0.07]"
             />
           </div>
-          <span className="shrink-0 font-mono text-[11px] text-emerald-400 tabular-nums">
+          <span className="shrink-0 font-mono text-[11px] font-medium text-emerald-400 tabular-nums">
             {peers.length} online
           </span>
         </div>
 
         {/* Connected Devices List */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+        <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2.5">
           <button
             type="button"
             onClick={() => {
               setSelectedTargetId(null);
               setMobileChatOpen(true);
             }}
-            className={`mb-1 flex w-full items-center gap-3 rounded-xl border px-3 py-2.5 text-left transition-colors ${
+            className={`mb-1.5 flex w-full items-center gap-3 rounded-2xl border px-3 py-2.5 text-left transition-all ${
               selectedTargetId === null
-                ? 'border-sky-400/35 bg-sky-400/10'
-                : 'border-transparent hover:bg-white/[0.04]'
+                ? 'border-emerald-400/35 bg-emerald-500/[0.12] shadow-sm shadow-emerald-950/30'
+                : 'border-transparent hover:bg-white/[0.05]'
             }`}
           >
-            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#6366F1] to-[#06B6D4] text-[11px] font-bold text-white">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-emerald-500 to-teal-500 text-[11px] font-bold text-slate-950">
               ALL
             </span>
             <div className="min-w-0 flex-1">
               <div className="flex items-center justify-between gap-2">
                 <span className="truncate text-xs font-semibold text-slate-100">
-                  All Connected Devices
+                  All Online Devices
                 </span>
                 <span className="shrink-0 font-mono text-[10px] text-emerald-400 tabular-nums">
                   {peers.length} online
                 </span>
               </div>
               <p className="truncate text-[11px] text-slate-400">
-                Broadcast files to every paired phone &amp; PC
+                Broadcast files &amp; messages to every device
               </p>
             </div>
           </button>
@@ -1980,22 +2068,22 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         }}
         className={`${
           mobileChatOpen ? 'flex' : 'hidden lg:flex'
-        } relative h-full min-h-0 min-w-0 flex-col bg-[#090D16]`}
+        } relative h-full min-h-0 min-w-0 flex-col bg-transparent`}
       >
         {/* Drag-and-Drop Overlay */}
         {isDragging && (
-          <div className="absolute inset-3 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-sky-400 bg-[#090D16]/90 backdrop-blur-md">
+          <div className="absolute inset-3 z-30 flex items-center justify-center rounded-3xl border-2 border-dashed border-emerald-400/70 bg-[#070E1A]/80 backdrop-blur-xl">
             <div className="text-center">
-              <p className="text-lg font-bold text-sky-400">Drop any files to stage</p>
-              <p className="mt-1 text-xs text-slate-400">
+              <p className="text-lg font-bold text-emerald-300">Drop any files to stage</p>
+              <p className="mt-1 text-xs text-slate-300">
                 All file types supported · multi-file bidirectional transfer
               </p>
             </div>
           </div>
         )}
 
-        {/* Right Header */}
-        <header className="flex h-[58px] shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] bg-[#111827] px-4">
+        {/* Right Glass Header */}
+        <header className="glass-bar flex h-[62px] shrink-0 items-center justify-between gap-3 border-b border-white/[0.09] px-5">
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
@@ -2151,33 +2239,31 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
 
           {/* Big QR Hero Spotlight — ONLY shown when 0 devices are connected; hides immediately on detection */}
           {peers.length === 0 && (
-            <div className="mx-auto mb-6 max-w-2xl rounded-[24px] border border-white/[0.08] bg-[#111827]/85 p-6 shadow-2xl shadow-black/40 backdrop-blur-xl">
+            <div className="glass-card mx-auto mb-6 max-w-2xl rounded-[26px] p-6">
               <div className="flex flex-col items-center gap-6 md:flex-row">
-                <div className="shrink-0 rounded-[20px] bg-white p-3.5 shadow-2xl shadow-black/50 ring-1 ring-sky-400/30">
+                <div className="shrink-0 rounded-[22px] bg-white p-3.5 shadow-2xl shadow-black/50 ring-1 ring-emerald-400/30">
                   <canvas
                     ref={qrHeroCanvasRef}
-                    width={268}
-                    height={268}
-                    className="block h-[268px] w-[268px]"
+                    width={256}
+                    height={256}
+                    className="block h-[256px] w-[256px]"
                     aria-label="Large LANBridge pairing QR code"
                   />
                 </div>
                 <div className="min-w-0 flex-1 space-y-3 text-center md:text-left">
-                  <div className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-sky-400">
-                    Scan with Phone Camera or LANBridge App
+                  <div className="font-mono text-[11px] font-semibold text-emerald-400">
+                    Single Persistent Session · Scan from Phone or Open on PC
                   </div>
-                  <h3 className="text-2xl font-extrabold tracking-tight text-slate-50">
+                  <h3 className="text-2xl font-bold tracking-tight text-slate-50 [text-wrap:balance]">
                     Instant Local &amp; QR File Bridge
                   </h3>
-                  <p className="text-xs leading-relaxed text-slate-400">
-                    Point your Android phone at this QR code to pair instantly. As soon as your phone scans, this QR hides automatically and your device appears ready for bidirectional file transfer.
+                  <p className="text-xs leading-relaxed text-slate-300/85">
+                    Scan this QR code with your Android phone or create a session directly from your phone. Your session stays active across reloads — use the sidebar menu whenever you want to create a new session.
                   </p>
-                  <div className="flex flex-wrap items-center justify-center gap-3 border-t border-white/[0.08] pt-3 md:justify-between">
+                  <div className="flex flex-wrap items-center justify-center gap-3 border-t border-white/[0.09] pt-3.5 md:justify-between">
                     <div>
-                      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                        Room Code
-                      </div>
-                      <div className="font-mono text-lg font-bold tracking-[0.14em] text-sky-400 tabular-nums">
+                      <div className="text-[11px] font-medium text-slate-400">Session Code</div>
+                      <div className="font-mono text-lg font-bold tracking-[0.14em] text-emerald-300 tabular-nums">
                         {roomId}
                       </div>
                     </div>
@@ -2185,18 +2271,18 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                       <button
                         type="button"
                         onClick={handleCopyLink}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#6366F1] to-[#06B6D4] px-3 text-xs font-semibold text-white"
+                        className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-xs font-semibold text-slate-950 transition-all hover:bg-emerald-400"
                       >
                         {copiedLink ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                         {copiedLink ? 'Copied' : 'Copy Link'}
                       </button>
                       <button
                         type="button"
-                        onClick={handleRegenerateRoom}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-slate-200 hover:border-sky-400/40"
+                        onClick={() => setShowSettingsDrawer(true)}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-white/[0.12] bg-white/[0.05] px-3.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.1]"
                       >
-                        <RefreshCw className="h-3.5 w-3.5" />
-                        New QR
+                        <Settings className="h-3.5 w-3.5" />
+                        Join / Menu
                       </button>
                     </div>
                   </div>
@@ -2229,24 +2315,24 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                 return (
                   <li key={item.id} className={`flex ${isSent ? 'justify-end' : 'justify-start'}`}>
                     <div
-                      className={`relative w-full max-w-[440px] rounded-2xl border px-4 py-3 ${
+                      className={`relative w-full max-w-[440px] rounded-2xl px-4 py-3 ${
                         isSent
-                          ? 'rounded-tr-sm border-sky-400/25 bg-[#0E2A3A]'
-                          : 'rounded-tl-sm border-emerald-500/25 bg-[#141D2F]'
+                          ? 'glass-bubble-out rounded-tr-sm'
+                          : 'glass-bubble-in rounded-tl-sm'
                       }`}
                     >
                       {/* Bubble Header + WhatsApp/Telegram Dropdown Symbol */}
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           {item.forwarded && (
-                            <div className="mb-0.5 inline-flex items-center gap-1 text-[10px] italic text-slate-400">
+                            <div className="mb-0.5 inline-flex items-center gap-1 text-[10px] italic text-slate-300/80">
                               <Forward className="h-3 w-3" />
                               <span>Forwarded</span>
                             </div>
                           )}
                           <div
-                            className={`truncate text-[11px] font-bold ${
-                              isSent ? 'text-sky-400' : 'text-emerald-400'
+                            className={`truncate text-[11px] font-semibold ${
+                              isSent ? 'text-emerald-300' : 'text-sky-300'
                             }`}
                           >
                             {isSent ? `Sent to: ${item.peerName}` : `From: ${item.peerName}`}
@@ -2260,10 +2346,10 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                             aria-label="Message and file options"
                             aria-expanded={menuOpen}
                             title="Options (Reply, Forward, Resend, Cancel, Rename, Save, Delete)"
-                            className={`inline-flex h-6 w-6 items-center justify-center rounded-md border transition-colors ${
+                            className={`inline-flex h-6 w-6 items-center justify-center rounded-lg border transition-colors ${
                               menuOpen
-                                ? 'border-sky-400/50 bg-sky-400/20 text-sky-300'
-                                : 'border-white/[0.08] bg-white/[0.04] text-slate-300 hover:border-sky-400/40 hover:bg-white/[0.1] hover:text-white'
+                                ? 'border-emerald-400/50 bg-emerald-400/20 text-emerald-200'
+                                : 'border-white/[0.1] bg-white/[0.05] text-slate-300 hover:border-white/25 hover:bg-white/[0.12] hover:text-white'
                             }`}
                           >
                             <ChevronDown className="h-3.5 w-3.5" />
@@ -2272,7 +2358,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                           {menuOpen && (
                             <div
                               role="menu"
-                              className="absolute right-0 top-7 z-40 w-44 overflow-hidden rounded-xl border border-white/[0.12] bg-[#0B1220] py-1 shadow-2xl shadow-black/80 backdrop-blur-xl"
+                              className="glass-modal absolute right-0 top-7 z-40 w-44 overflow-hidden rounded-xl py-1"
                             >
                               <button
                                 type="button"
@@ -2289,7 +2375,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                                 onClick={() => handleForwardAction(item)}
                                 className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.08]"
                               >
-                                <Forward className="h-3.5 w-3.5 text-indigo-400" />
+                                <Forward className="h-3.5 w-3.5 text-emerald-400" />
                                 <span>Forward</span>
                               </button>
                               <button
@@ -2321,7 +2407,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                                 onClick={() => handleOpenRenameModal(item)}
                                 className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-xs font-medium text-slate-200 transition-colors hover:bg-white/[0.08]"
                               >
-                                <Pencil className="h-3.5 w-3.5 text-violet-400" />
+                                <Pencil className="h-3.5 w-3.5 text-slate-300" />
                                 <span>Rename</span>
                               </button>
                               <button
@@ -2348,10 +2434,10 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                         </div>
                       </div>
 
-                      {/* Quoted Reply Box (WhatsApp / Telegram style) */}
+                      {/* Quoted Reply Box (Frosted hairline inset) */}
                       {item.replyToText && (
-                        <div className="mt-1.5 rounded-lg border-l-[3px] border-emerald-400 bg-black/25 px-2.5 py-1.5">
-                          <div className="truncate text-[10px] font-bold text-emerald-300">
+                        <div className="mt-1.5 rounded-xl border border-white/[0.1] bg-black/25 px-3 py-1.5">
+                          <div className="truncate text-[10px] font-semibold text-emerald-300">
                             {item.replyToSender || 'Reply'}
                           </div>
                           <div className="line-clamp-2 break-words text-[11px] text-slate-300">
@@ -2559,9 +2645,9 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
 
         {/* WhatsApp / Telegram Reply Preview Strip */}
         {replyingTo && (
-          <div className="flex shrink-0 items-center justify-between gap-3 border-t border-white/[0.08] bg-[#131C30] px-4 py-2">
-            <div className="min-w-0 flex-1 border-l-[3px] border-emerald-400 pl-2.5">
-              <div className="flex items-center gap-1 text-[11px] font-bold text-emerald-300">
+          <div className="glass-bar flex shrink-0 items-center justify-between gap-3 border-t border-white/[0.09] px-4 py-2.5">
+            <div className="min-w-0 flex-1 rounded-xl border border-emerald-400/25 bg-emerald-500/[0.08] px-3 py-1.5">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
                 <Reply className="h-3 w-3" />
                 <span className="truncate">Replying to {replyingTo.senderName}</span>
               </div>
@@ -2571,15 +2657,15 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
               type="button"
               onClick={() => setReplyingTo(null)}
               aria-label="Cancel reply"
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-slate-400 hover:bg-white/[0.1] hover:text-white"
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/[0.1] bg-white/[0.05] text-slate-300 hover:bg-white/[0.12] hover:text-white"
             >
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
         )}
 
-        {/* Bottom Composer Bar: Unrestricted Any File Picker + Media Picker + Send */}
-        <footer className="flex shrink-0 items-center gap-2 border-t border-white/[0.08] bg-[#111827] px-4 py-3">
+        {/* Bottom Glass Composer Bar: Unrestricted Any File Picker + Media Picker + Send */}
+        <footer className="glass-bar flex shrink-0 items-center gap-2.5 border-t border-white/[0.09] px-4 py-3">
           <input
             ref={fileInputRef}
             type="file"
@@ -2623,7 +2709,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
             type="button"
             onClick={() => fileInputRef.current?.click()}
             title="Pick any type of file (ZIP, PDF, APK, EXE, DOCX, etc.)"
-            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-slate-200 transition-colors hover:border-sky-400/40 hover:text-sky-300"
+            className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.1] bg-white/[0.05] px-3.5 text-xs font-semibold text-slate-200 transition-all hover:border-emerald-400/40 hover:bg-white/[0.1] hover:text-emerald-300"
           >
             <Paperclip className="h-3.5 w-3.5" />
             <span>Any File</span>
@@ -2633,7 +2719,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
             type="button"
             onClick={() => mediaInputRef.current?.click()}
             title="Pick photos or videos"
-            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-slate-200 transition-colors hover:border-sky-400/40 hover:text-sky-300"
+            className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.1] bg-white/[0.05] px-3.5 text-xs font-semibold text-slate-200 transition-all hover:border-sky-400/40 hover:bg-white/[0.1] hover:text-sky-300"
           >
             <Image className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Media</span>
@@ -2658,14 +2744,14 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                   : 'Type a message or pick files — sends once a device connects...'
             }
             aria-label="Message or file caption"
-            className="h-9 min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-[#090D16] px-3.5 text-xs text-slate-100 placeholder:text-slate-500 outline-none transition-colors focus:border-sky-400/60"
+            className="h-10 min-w-0 flex-1 rounded-xl border border-white/[0.1] bg-white/[0.05] px-4 text-xs text-slate-100 placeholder:text-slate-400 outline-none transition-all focus:border-emerald-400/55 focus:bg-white/[0.08]"
           />
 
           <button
             type="button"
             disabled={(readyCount === 0 && messageDraft.trim().length === 0) || peers.length === 0}
             onClick={() => void handleSendQueue()}
-            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#6366F1] to-[#06B6D4] px-4 text-xs font-bold text-white transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-emerald-500 px-4 text-xs font-bold text-slate-950 shadow-lg shadow-emerald-950/35 transition-all hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <span>Send</span>
             <Send className="h-3.5 w-3.5" />
@@ -2673,10 +2759,10 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         </footer>
       </section>
 
-      {/* PC MENU & SETTINGS SLIDE-OVER DRAWER */}
+      {/* PC MENU & SETTINGS SLIDE-OVER GLASS DRAWER */}
       {showSettingsDrawer && (
         <div
-          className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-md"
           role="dialog"
           aria-modal="true"
           aria-label="LANBridge Settings"
@@ -2684,11 +2770,11 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
             if (e.target === e.currentTarget) setShowSettingsDrawer(false);
           }}
         >
-          <div className="flex h-full w-full max-w-[390px] flex-col border-l border-white/[0.1] bg-[#0C1220] shadow-2xl">
-            <div className="flex h-[58px] shrink-0 items-center justify-between border-b border-white/[0.08] bg-[#111827] px-4">
+          <div className="glass-modal flex h-full w-full max-w-[400px] flex-col border-l border-white/[0.12]">
+            <div className="glass-bar flex h-[60px] shrink-0 items-center justify-between border-b border-white/[0.09] px-5">
               <div className="flex items-center gap-2">
-                <Settings className="h-4 w-4 text-sky-400" />
-                <h3 className="text-sm font-bold text-slate-50">LANBridge Settings</h3>
+                <Settings className="h-4 w-4 text-emerald-400" />
+                <h3 className="text-sm font-bold text-slate-50">Session &amp; Settings</h3>
               </div>
               <button
                 type="button"
@@ -2758,30 +2844,30 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                 </div>
               </div>
 
-              {/* 3. Connection & 1-Hour Session */}
-              <div className="rounded-2xl border border-white/[0.08] bg-[#111827]/75 p-4">
+              {/* 3. Single Persistent Session & Menu Controls */}
+              <div className="glass-card rounded-2xl p-4">
                 <div className="flex items-center gap-2 text-xs font-bold text-slate-100">
-                  <Wifi className="h-4 w-4 text-sky-400" />
-                  <span>Connection &amp; 1-Hour Keep-Alive</span>
+                  <Wifi className="h-4 w-4 text-emerald-400" />
+                  <span>Persistent Bridge Session</span>
                 </div>
                 <div className="mt-2.5 space-y-1.5 font-mono text-[11px] text-slate-300">
                   <div className="flex justify-between">
-                    <span className="text-slate-500">Room Code</span>
-                    <span className="font-bold text-sky-400">{roomId}</span>
+                    <span className="text-slate-400">Session Code</span>
+                    <span className="font-bold text-emerald-300">{roomId}</span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-slate-500">Signaling Relays</span>
+                    <span className="text-slate-400">Signaling Relays</span>
                     <span className={brokerCount > 0 ? 'text-emerald-400' : 'text-amber-400'}>
                       {brokerCount}/4 connected
                     </span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-slate-500">Paired Devices</span>
+                    <span className="text-slate-400">Online Devices</span>
                     <span className="text-emerald-400">{peers.length} online</span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-slate-500">Session Hold</span>
-                    <span>{remainingMinutes} min remaining</span>
+                    <span className="text-slate-400">Session Mode</span>
+                    <span className="text-sky-300">Always Persistent</span>
                   </div>
                 </div>
                 <form onSubmit={handleJoinRoomCode} className="mt-3 flex items-center gap-2">
@@ -2790,12 +2876,12 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                     maxLength={16}
                     value={roomJoinDraft}
                     onChange={(e) => setRoomJoinDraft(e.target.value.toUpperCase())}
-                    placeholder="Join room code (e.g. A7K2M9XP)"
-                    className="h-9 min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-[#090D16] px-2.5 font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-100 placeholder:normal-case placeholder:tracking-normal placeholder:text-slate-500 outline-none focus:border-sky-400/60"
+                    placeholder="Join phone or PC session code..."
+                    className="h-9 min-w-0 flex-1 rounded-xl border border-white/[0.1] bg-white/[0.05] px-3 font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-100 placeholder:normal-case placeholder:tracking-normal placeholder:text-slate-400 outline-none focus:border-emerald-400/55"
                   />
                   <button
                     type="submit"
-                    className="h-9 shrink-0 rounded-lg border border-sky-400/35 bg-sky-400/15 px-3 text-xs font-bold text-sky-300 hover:bg-sky-400/25"
+                    className="h-9 shrink-0 rounded-xl border border-sky-400/35 bg-sky-400/15 px-3 text-xs font-bold text-sky-300 hover:bg-sky-400/25"
                   >
                     Join
                   </button>
@@ -2804,21 +2890,18 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                   <button
                     type="button"
                     onClick={handleReconnectNow}
-                    className="h-9 flex-1 rounded-lg bg-gradient-to-r from-[#6366F1] to-[#06B6D4] px-3 text-xs font-bold text-white hover:opacity-95"
+                    className="h-9 flex-1 rounded-xl bg-emerald-500 px-3 text-xs font-bold text-slate-950 transition-colors hover:bg-emerald-400"
                   >
-                    Reconnect Now
+                    Refresh Devices
                   </button>
                   <button
                     type="button"
                     onClick={handleRegenerateRoom}
-                    className="h-9 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 text-xs font-semibold text-slate-200 hover:border-sky-400/40"
+                    className="h-9 rounded-xl border border-white/[0.12] bg-white/[0.05] px-3 text-xs font-semibold text-slate-100 hover:border-amber-400/45 hover:text-amber-300"
                   >
-                    New QR
+                    New Session
                   </button>
                 </div>
-                <p className="mt-2 font-mono text-[10px] text-slate-500">
-                  Bridge v2.2 · MQTT WSS + HTTPS SSE replay
-                </p>
               </div>
 
               {/* 4. GitHub APK Target */}

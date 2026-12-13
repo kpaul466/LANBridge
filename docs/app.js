@@ -73,8 +73,13 @@
     sessionTimerBadge: document.getElementById('sessionTimerBadge'),
     copyLinkBtn: document.getElementById('copyLinkBtn'),
     heroCopyBtn: document.getElementById('heroCopyBtn'),
-    regenerateBtn: document.getElementById('regenerateBtn'),
-    heroNewQrBtn: document.getElementById('heroNewQrBtn'),
+    heroMenuBtn: document.getElementById('heroMenuBtn'),
+    sessionMenuDropdown: document.getElementById('sessionMenuDropdown'),
+    menuRoomCode: document.getElementById('menuRoomCode'),
+    menuToggleQrBtn: document.getElementById('menuToggleQrBtn'),
+    menuCopyLinkBtn: document.getElementById('menuCopyLinkBtn'),
+    menuNewSessionBtn: document.getElementById('menuNewSessionBtn'),
+    menuOpenSettingsBtn: document.getElementById('menuOpenSettingsBtn'),
     apkLink: document.getElementById('apkLink'),
     apkVersionLabel: document.getElementById('apkVersionLabel'),
     deviceNameForm: document.getElementById('deviceNameForm'),
@@ -590,32 +595,31 @@
     showToast('Device name set to "' + cleaned + '"');
   }
 
-  /* ===================== 1-HOUR PERSISTENT SESSION ===================== */
+  /* ===================== SINGLE PERSISTENT SESSION ===================== */
   function loadValidSavedSession() {
     try {
       var raw = localStorage.getItem(SESSION_STORAGE_KEY);
       if (!raw) return null;
       var parsed = JSON.parse(raw);
-      if (parsed && parsed.roomId && Number(parsed.expiresAt) > Date.now()) return parsed;
+      if (parsed && parsed.roomId && sanitizeRoomCode(parsed.roomId).length >= 4) {
+        return parsed;
+      }
     } catch (e) {}
     return null;
   }
 
-  function persistOneHourSession(roomId, extendFromNow) {
+  function persistOneHourSession(roomId) {
     var now = Date.now();
     var existing = loadValidSavedSession();
-    var expiresAt =
-      !extendFromNow && existing && existing.roomId === roomId
-        ? Math.max(existing.expiresAt, now + ONE_HOUR_MS)
-        : now + ONE_HOUR_MS;
-    state.sessionExpiresAt = expiresAt;
+    state.sessionExpiresAt = Number.MAX_SAFE_INTEGER;
     try {
       localStorage.setItem(
         SESSION_STORAGE_KEY,
         JSON.stringify({
           roomId: roomId,
           startedAt: existing && existing.roomId === roomId ? existing.startedAt : now,
-          expiresAt: expiresAt,
+          updatedAt: now,
+          persistent: true,
         })
       );
     } catch (e) {}
@@ -632,11 +636,9 @@
   function updateSessionTimerUi() {
     var openRelays = getOpenRelayCount();
     var totalRelays = MQTT_BROKERS.length + 1;
-    var remainingMs = Math.max(0, state.sessionExpiresAt - Date.now());
-    var mins = Math.max(1, Math.ceil(remainingMs / 60000));
 
     el.settingsConnectionText.textContent =
-      'Room ' +
+      'Session ' +
       state.roomId +
       ' · ' +
       openRelays +
@@ -644,14 +646,17 @@
       totalRelays +
       ' relays · ' +
       state.peers.size +
-      ' connected' +
-      (state.peers.size > 0 ? ' · 1h hold (' + mins + 'm left)' : '');
+      ' online · Always-On';
 
-    if (state.peers.size === 0 || state.sessionExpiresAt <= Date.now()) {
+    if (el.menuRoomCode && state.roomId) {
+      el.menuRoomCode.textContent = state.roomId;
+    }
+
+    if (state.peers.size === 0) {
       el.sessionTimerBadge.hidden = true;
       return;
     }
-    el.sessionTimerBadge.textContent = '1h hold · ' + mins + 'm';
+    el.sessionTimerBadge.textContent = 'Always-On';
     el.sessionTimerBadge.hidden = false;
   }
 
@@ -3868,9 +3873,49 @@
     updateOutputFolderUi();
     fetchLatestReleaseInfo();
 
-    el.openSettingsBtn.addEventListener('click', function () {
-      setSettingsOpen(true);
+    function setSessionMenuOpen(open) {
+      if (!el.sessionMenuDropdown) return;
+      el.sessionMenuDropdown.hidden = !open;
+      el.openSettingsBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      el.openSettingsBtn.classList.toggle('icon-btn--active', open);
+    }
+
+    el.openSettingsBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      var willOpen = el.sessionMenuDropdown ? el.sessionMenuDropdown.hidden : false;
+      setSessionMenuOpen(willOpen);
     });
+    if (el.sessionMenuDropdown) {
+      el.sessionMenuDropdown.addEventListener('click', function (e) {
+        e.stopPropagation();
+      });
+    }
+    if (el.menuToggleQrBtn) {
+      el.menuToggleQrBtn.addEventListener('click', function () {
+        el.qrPanel.hidden = !el.qrPanel.hidden;
+        el.toggleQrBtn.classList.toggle('icon-btn--active', !el.qrPanel.hidden);
+        setSessionMenuOpen(false);
+      });
+    }
+    if (el.menuCopyLinkBtn) {
+      el.menuCopyLinkBtn.addEventListener('click', function () {
+        setSessionMenuOpen(false);
+        copyPairingLink();
+      });
+    }
+    if (el.menuNewSessionBtn) {
+      el.menuNewSessionBtn.addEventListener('click', function () {
+        setSessionMenuOpen(false);
+        setRoom(generateRoomCode(8), true);
+        showToast('New session created');
+      });
+    }
+    if (el.menuOpenSettingsBtn) {
+      el.menuOpenSettingsBtn.addEventListener('click', function () {
+        setSessionMenuOpen(false);
+        setSettingsOpen(true);
+      });
+    }
     el.androidPairWebBtn.addEventListener('click', function () {
       state.androidPairDeferred = false;
       el.androidPairOverlay.hidden = true;
@@ -3938,6 +3983,9 @@
         state.openMenuId = null;
         renderHistoryList();
       }
+      if (el.sessionMenuDropdown && !el.sessionMenuDropdown.hidden) {
+        setSessionMenuOpen(false);
+      }
     });
     window.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') {
@@ -3945,6 +3993,7 @@
           state.openMenuId = null;
           renderHistoryList();
         }
+        if (el.sessionMenuDropdown && !el.sessionMenuDropdown.hidden) setSessionMenuOpen(false);
         if (el.forwardModalBackdrop && !el.forwardModalBackdrop.hidden) closeForwardModal();
         if (el.renameModalBackdrop && !el.renameModalBackdrop.hidden) closeRenameModal();
         if (el.fileModalBackdrop && !el.fileModalBackdrop.hidden) closeFileModal();
@@ -3962,18 +4011,15 @@
       el.toggleQrBtn.classList.toggle('icon-btn--active', !el.qrPanel.hidden);
     });
 
-    el.regenerateBtn.addEventListener('click', function () {
-      setRoom(generateRoomCode(8), true);
-      showToast('New QR room generated');
-    });
-    el.heroNewQrBtn.addEventListener('click', function () {
-      setRoom(generateRoomCode(8), true);
-      showToast('New QR room generated');
-    });
+    if (el.heroMenuBtn) {
+      el.heroMenuBtn.addEventListener('click', function () {
+        setSettingsOpen(true);
+      });
+    }
     el.settingsNewRoomBtn.addEventListener('click', function () {
       setRoom(generateRoomCode(8), true);
       setSettingsOpen(false);
-      showToast('New QR room generated');
+      showToast('New session created');
     });
     el.joinRoomForm.addEventListener('submit', function (e) {
       e.preventDefault();
@@ -4105,11 +4151,24 @@
       });
     });
 
+    function refreshOnlineDevicesNow() {
+      if (!state.ntfySource || state.ntfySource.readyState === 2) {
+        connectNtfySse();
+      }
+      for (var i = 0; i < state.brokers.length; i++) {
+        if (!state.brokers[i].ready) openBroker(state.brokers[i]);
+      }
+      announceHello(null);
+    }
+
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'visible') {
-        announceHello(null);
+        refreshOnlineDevicesNow();
         requestScreenWakeLock();
       }
+    });
+    window.addEventListener('focus', function () {
+      refreshOnlineDevicesNow();
     });
     // PWA Service Worker + Install Prompt + Offline Mode + Desktop Popups + Offline LAN
     if ('serviceWorker' in navigator) {

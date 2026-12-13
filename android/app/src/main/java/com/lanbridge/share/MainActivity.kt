@@ -8,8 +8,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -24,6 +26,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -53,7 +56,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AddCircleOutline
 import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
@@ -76,6 +81,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PermMedia
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Reply
@@ -83,6 +89,7 @@ import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Wifi
@@ -117,10 +124,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -147,19 +156,33 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
-// WhatsApp / Telegram Dark Mode palette harmonized with LANBridge
-private val WaCanvas = Color(0xFF0B141A)
-private val WaHeader = Color(0xFF1F2C34)
-private val WaSurface = Color(0xFF121C22)
-private val WaCardBorder = Color(0xFF233138)
-private val WaOutgoingBubble = Color(0xFF005C4B)
-private val WaOutgoingFileBox = Color(0xFF02483B)
-private val WaIncomingBubble = Color(0xFF1F2C34)
-private val WaIncomingFileBox = Color(0xFF162128)
-private val WaAccent = Color(0xFF00A884)
+// Modern Obsidian-Emerald Glassmorphism palette harmonized with WhatsApp/Telegram clarity
+private val WaCanvas = Color(0xFF060A12)
+private val WaHeader = Color(0xD60C1424)
+private val WaSurface = Color(0x9E111B2E)
+private val GlassDialogBg = Color(0xEC0E1729)
+private val WaCardBorder = Color(0x24FFFFFF)
+private val GlassBorderStrong = Color(0x4034D399)
+private val WaOutgoingBubble = Color(0xCC0A4E44)
+private val WaOutgoingFileBox = Color(0x8A052D28)
+private val WaIncomingBubble = Color(0xB8142034)
+private val WaIncomingFileBox = Color(0x880B1322)
+private val WaAccent = Color(0xFF10B981)
 private val TgBlue = Color(0xFF38BDF8)
-private val WaTickBlue = Color(0xFF53BDEB)
-private val WaSubText = Color(0xFF8696A0)
+private val WaTickBlue = Color(0xFF60D5FA)
+private val WaSubText = Color(0xFF94A3B8)
+
+private val GlassAmbientBrush = Brush.radialGradient(
+    colors = listOf(Color(0x2610B981), Color(0x00060A12)),
+    center = Offset(140f, 160f),
+    radius = 920f
+)
+
+private val GlassAmbientBrushSecondary = Brush.radialGradient(
+    colors = listOf(Color(0x2038BDF8), Color(0x00060A12)),
+    center = Offset(980f, 1850f),
+    radius = 1040f
+)
 
 data class RealtimePopupData(
     val id: String = UUID.randomUUID().toString(),
@@ -214,9 +237,12 @@ class MainActivity : ComponentActivity() {
                     pairedRoomFlow = LanBridgeRuntime.pairedRoomCode,
                     stagedUrisFlow = LanBridgeRuntime.stagedShareUris,
                     realtimePopupFlow = LanBridgeRuntime.realtimePopup,
+                    pendingOpenPeerFlow = LanBridgeRuntime.pendingOpenPeer,
+                    onConsumePendingOpenPeer = { LanBridgeRuntime.consumePendingOpenPeer() },
                     onDismissPopup = { LanBridgeRuntime.dismissPopup() },
                     onUpdateDeviceName = { newName -> LanBridgeRuntime.updateDeviceName(newName) },
                     onPairingScanned = { payload -> LanBridgeRuntime.activatePairedSession(this, payload) },
+                    onCreateNewSession = { LanBridgeRuntime.createNewSession(this) },
                     onReconnectPairedRoom = { LanBridgeRuntime.webBridgeEngine.reconnectActiveRoom() },
                     onDisconnectPairedRoom = { LanBridgeRuntime.disconnectPairedRoom(this) },
                     onAddStagedUris = { added -> LanBridgeRuntime.addStagedUris(added) },
@@ -252,14 +278,23 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        // Do NOT tear down engines while an active transfer is in progress — LanBridgeRuntime
-        // keeps transfers running in LanBridgeSessionService and closes all connections once done.
+        // Keep persistent session & active transfers alive in LanBridgeSessionService
+        // so incoming messages still pop up like WhatsApp even after closing the app.
         LanBridgeRuntime.onUiDestroyed(isFinishing)
         super.onDestroy()
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+
+        // Handle tap on WhatsApp-style heads-up notification to jump directly into sender chat
+        val notifPeerId = intent.getStringExtra(TransferNotificationHelper.EXTRA_OPEN_PEER_ID)
+        val notifPeerName = intent.getStringExtra(TransferNotificationHelper.EXTRA_OPEN_PEER_NAME)
+        if (!notifPeerId.isNullOrBlank() || !notifPeerName.isNullOrBlank()) {
+            LanBridgeRuntime.requestOpenChatFromNotification(notifPeerId, notifPeerName)
+            intent.removeExtra(TransferNotificationHelper.EXTRA_OPEN_PEER_ID)
+            intent.removeExtra(TransferNotificationHelper.EXTRA_OPEN_PEER_NAME)
+        }
 
         val dataUri: Uri? = intent.data
         if (dataUri != null && dataUri.scheme == "lanbridge" && dataUri.host == "pair") {
@@ -325,9 +360,12 @@ private fun LanBridgeMessagingApp(
     pairedRoomFlow: kotlinx.coroutines.flow.StateFlow<String?>,
     stagedUrisFlow: kotlinx.coroutines.flow.StateFlow<List<Uri>>,
     realtimePopupFlow: kotlinx.coroutines.flow.StateFlow<RealtimePopupData?>,
+    pendingOpenPeerFlow: kotlinx.coroutines.flow.StateFlow<Pair<String?, String?>?>,
+    onConsumePendingOpenPeer: () -> Unit,
     onDismissPopup: () -> Unit,
     onUpdateDeviceName: (String) -> Unit,
     onPairingScanned: (ScannedPairingPayload) -> Unit,
+    onCreateNewSession: () -> String,
     onReconnectPairedRoom: () -> Unit,
     onDisconnectPairedRoom: () -> Unit,
     onAddStagedUris: (List<Uri>) -> Unit,
@@ -351,6 +389,7 @@ private fun LanBridgeMessagingApp(
     val pairedRoom by pairedRoomFlow.collectAsState()
     val stagedUris by stagedUrisFlow.collectAsState()
     val activePopup by realtimePopupFlow.collectAsState()
+    val pendingOpenPeer by pendingOpenPeerFlow.collectAsState()
 
     // Extra UI-level guarantee: never display self device
     val lanDevices = remember(rawLanDevices, localIp, discoveryEngine.stableDeviceKey) {
@@ -376,6 +415,7 @@ private fun LanBridgeMessagingApp(
     var renameRecord by remember { mutableStateOf<TransferRecord?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var showQrScanner by remember { mutableStateOf(false) }
+    var showSessionQrDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showRoomCodeDialog by remember { mutableStateOf(false) }
     var isSearchingChats by remember { mutableStateOf(false) }
@@ -729,11 +769,37 @@ private fun LanBridgeMessagingApp(
         return
     }
 
+    // Open target chat automatically when tapping a WhatsApp-style background notification
+    LaunchedEffect(pendingOpenPeer, allTargets) {
+        val pending = pendingOpenPeer ?: return@LaunchedEffect
+        val (pId, pName) = pending
+        val matched = when {
+            pId == "offline-lan" -> allTargets.firstOrNull { it.id == "offline-lan" }
+            !pId.isNullOrBlank() -> allTargets.firstOrNull {
+                it.id == "web:$pId" || it.webPeer?.peerId == pId || it.lanDevice?.serviceName == pId
+            }
+            else -> null
+        } ?: pName?.let { name ->
+            allTargets.firstOrNull { it.title.equals(name, ignoreCase = true) }
+        }
+        if (matched != null) {
+            activeTab = MainTab.CHATS
+            activeChatId = matched.id
+            onConsumePendingOpenPeer()
+        }
+    }
+
     if (activeChatTarget != null) {
         BackHandler { activeChatId = null }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(WaCanvas)) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(WaCanvas)
+            .background(GlassAmbientBrush)
+            .background(GlassAmbientBrushSecondary)
+    ) {
         if (activeChatTarget != null) {
             WhatsAppChatConversationScreen(
                 target = activeChatTarget,
@@ -834,12 +900,13 @@ private fun LanBridgeMessagingApp(
         } else {
             val totalOnlineCount = webPeers.size + lanDevices.size + offlinePcCount
             Scaffold(
-                containerColor = WaCanvas,
+                containerColor = Color.Transparent,
                 topBar = {
                     WhatsAppTopBar(
                         activeTab = activeTab,
                         deviceName = deviceName,
                         onlineCount = totalOnlineCount,
+                        activeRoomCode = pairedRoom,
                         isSearching = isSearchingChats,
                         searchQuery = searchQuery,
                         onSearchQueryChange = { searchQuery = it },
@@ -848,6 +915,25 @@ private fun LanBridgeMessagingApp(
                             if (!isSearchingChats) searchQuery = ""
                         },
                         onScanQrClick = launchQrScanner,
+                        onShowMySessionQr = {
+                            if (pairedRoom.isNullOrBlank()) {
+                                onCreateNewSession()
+                            }
+                            showSessionQrDialog = true
+                        },
+                        onCreateNewSessionClick = {
+                            onCreateNewSession()
+                            showSessionQrDialog = true
+                            Toast.makeText(context, "New session created", Toast.LENGTH_SHORT).show()
+                        },
+                        onJoinCodeClick = {
+                            roomCodeDraft = ""
+                            showRoomCodeDialog = true
+                        },
+                        onDisconnectClick = {
+                            onDisconnectPairedRoom()
+                            Toast.makeText(context, "Session disconnected", Toast.LENGTH_SHORT).show()
+                        },
                         onOpenSettings = { activeTab = MainTab.SETTINGS },
                         onClearHistory = { transferManager.clearCompletedHistory() },
                         hasClearableHistory = transfers.any { it.status != TransferStatus.IN_PROGRESS }
@@ -856,7 +942,7 @@ private fun LanBridgeMessagingApp(
                 bottomBar = {
                     NavigationBar(
                         modifier = Modifier
-                            .border(0.5.dp, WaCardBorder)
+                            .border(0.75.dp, WaCardBorder)
                             .navigationBarsPadding(),
                         containerColor = WaHeader,
                         tonalElevation = 0.dp
@@ -976,23 +1062,28 @@ private fun LanBridgeMessagingApp(
                                 }
                             }
 
-                            // Paired Room Waiting Strip (only shown when paired to a room with 0 PCs connected yet)
-                            if (!pairedRoom.isNullOrBlank() && webPeers.isEmpty()) {
+                            // Active Session Strip (always accessible so phone can show QR or reconnect)
+                            if (!pairedRoom.isNullOrBlank()) {
                                 item {
                                     PairedRoomWaitingStrip(
                                         roomCode = pairedRoom!!,
-                                        statusText = webStatus,
+                                        statusText = if (webPeers.isEmpty()) webStatus else "${webPeers.size} device${if (webPeers.size == 1) "" else "s"} online · Background active",
+                                        onShowQr = { showSessionQrDialog = true },
                                         onReconnect = onReconnectPairedRoom,
                                         onLeave = onDisconnectPairedRoom
                                     )
                                 }
                             }
 
-                            // Quick Pair Card when not linked to any PC QR room
+                            // Quick Pair / Host Session Card when not linked to any session yet
                             if (pairedRoom.isNullOrBlank()) {
                                 item {
                                     LinkPcQuickBanner(
                                         onScanQr = launchQrScanner,
+                                        onCreateSession = {
+                                            onCreateNewSession()
+                                            showSessionQrDialog = true
+                                        },
                                         onEnterCode = {
                                             roomCodeDraft = ""
                                             showRoomCodeDialog = true
@@ -1250,27 +1341,78 @@ private fun LanBridgeMessagingApp(
                                 )
                             }
 
-                            // Linked PC QR Session (1h Hold)
+                            // Persistent Session (Phone can create & host sessions like browsers!)
                             item {
                                 SettingsActionRow(
-                                    icon = Icons.Rounded.QrCodeScanner,
-                                    title = "Linked PC Session (1-Hour Hold)",
+                                    icon = Icons.Rounded.QrCode2,
+                                    title = "Active Bridge Session (Always-On)",
                                     subtitle = if (!pairedRoom.isNullOrBlank()) {
-                                        "Room $pairedRoom · $webStatus"
+                                        "Room $pairedRoom · $webStatus · Runs past 1 hr in background"
                                     } else {
-                                        "No active QR session · Scan PC QR to pair"
+                                        "No active session · Create a session on this phone or scan PC QR"
                                     },
-                                    actionLabel = if (!pairedRoom.isNullOrBlank()) "Reconnect" else "Scan QR",
-                                    secondaryLabel = if (!pairedRoom.isNullOrBlank()) "Leave" else "Enter Code",
+                                    actionLabel = if (!pairedRoom.isNullOrBlank()) "Show QR" else "Create Session",
+                                    secondaryLabel = if (!pairedRoom.isNullOrBlank()) "New Session" else "Scan QR",
                                     onAction = {
-                                        if (!pairedRoom.isNullOrBlank()) onReconnectPairedRoom()
-                                        else launchQrScanner()
+                                        if (!pairedRoom.isNullOrBlank()) {
+                                            showSessionQrDialog = true
+                                        } else {
+                                            onCreateNewSession()
+                                            showSessionQrDialog = true
+                                        }
                                     },
                                     onSecondary = {
-                                        if (!pairedRoom.isNullOrBlank()) onDisconnectPairedRoom()
-                                        else {
-                                            roomCodeDraft = ""
-                                            showRoomCodeDialog = true
+                                        if (!pairedRoom.isNullOrBlank()) {
+                                            onCreateNewSession()
+                                            showSessionQrDialog = true
+                                            Toast.makeText(context, "Created new session", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            launchQrScanner()
+                                        }
+                                    }
+                                )
+                            }
+
+                            // Battery Optimization Exemption for reliable >1hr background operation
+                            item {
+                                val pm = remember(context) {
+                                    context.getSystemService(android.content.Context.POWER_SERVICE) as? PowerManager
+                                }
+                                var isUnrestricted by remember {
+                                    mutableStateOf(
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && pm != null) {
+                                            pm.isIgnoringBatteryOptimizations(context.packageName)
+                                        } else {
+                                            true
+                                        }
+                                    )
+                                }
+                                SettingsActionRow(
+                                    icon = Icons.Rounded.BatteryChargingFull,
+                                    title = "Background Keep-Alive (Past 1 Hr)",
+                                    subtitle = if (isUnrestricted) {
+                                        "Unrestricted background active · Messages pop up like WhatsApp even when closed"
+                                    } else {
+                                        "Allow unrestricted battery so Android never sleeps LANBridge after 1 hour"
+                                    },
+                                    actionLabel = if (isUnrestricted) "Active" else "Allow Always",
+                                    onAction = {
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                            runCatching {
+                                                val intent = Intent(
+                                                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                                    Uri.parse("package:${context.packageName}")
+                                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                context.startActivity(intent)
+                                            }.onFailure {
+                                                runCatching {
+                                                    context.startActivity(
+                                                        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    )
+                                                }
+                                            }
+                                            isUnrestricted = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
                                         }
                                     }
                                 )
@@ -1382,11 +1524,152 @@ private fun LanBridgeMessagingApp(
             )
         }
 
+        // Phone-Created Session QR & Share Dialog (Glassmorphism)
+        if (showSessionQrDialog && !pairedRoom.isNullOrBlank()) {
+            val activeRoom = pairedRoom!!
+            val shareUrl = remember(activeRoom) { LanBridgeRuntime.buildSessionShareUrl(context, activeRoom) }
+            val qrBitmap = remember(shareUrl) { QrCodeGenerator.generateQrBitmap(shareUrl, 520) }
+            AlertDialog(
+                onDismissRequest = { showSessionQrDialog = false },
+                containerColor = GlassDialogBg,
+                title = {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Phone Session QR",
+                                color = TextPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp
+                            )
+                            Text(
+                                text = "Scan from another phone or open link on PC",
+                                color = WaSubText,
+                                fontSize = 12.sp
+                            )
+                        }
+                        IconButton(onClick = { showSessionQrDialog = false }, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close", tint = WaSubText)
+                        }
+                    }
+                },
+                text = {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        if (qrBitmap != null) {
+                            Box(
+                                modifier = Modifier
+                                    .size(216.dp)
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(Color.White)
+                                    .padding(10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Image(
+                                    bitmap = qrBitmap,
+                                    contentDescription = "LANBridge Session QR Code",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, WaCardBorder, RoundedCornerShape(14.dp)),
+                            shape = RoundedCornerShape(14.dp),
+                            color = WaSurface
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text("SESSION CODE", fontSize = 10.sp, color = WaSubText, fontWeight = FontWeight.SemiBold)
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = activeRoom,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = WaAccent
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = shareUrl,
+                                    fontSize = 11.sp,
+                                    color = WaSubText,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(shareUrl))
+                                    Toast.makeText(context, "Session link copied", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = WaAccent, contentColor = Color(0xFF041C16))
+                            ) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Copy Link", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT, "Join my LANBridge session")
+                                        putExtra(Intent.EXTRA_TEXT, "Join my LANBridge session ($activeRoom): $shareUrl")
+                                    }
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(shareIntent, "Share LANBridge Session"))
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = null, tint = TgBlue, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Share", color = TgBlue, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            onCreateNewSession()
+                            Toast.makeText(context, "Created fresh session", Toast.LENGTH_SHORT).show()
+                        }
+                    ) {
+                        Text("New Session", color = TgBlue, fontWeight = FontWeight.SemiBold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showSessionQrDialog = false }) {
+                        Text("Done", color = WaSubText)
+                    }
+                }
+            )
+        }
+
         // File Actions Dialog (Tap on File -> Open File or Resend)
         selectedFileRecord?.let { rec ->
             AlertDialog(
                 onDismissRequest = { selectedFileRecord = null },
-                containerColor = WaHeader,
+                containerColor = GlassDialogBg,
                 title = {
                     Text(
                         text = rec.fileName,
@@ -1634,21 +1917,28 @@ private fun WhatsAppTopBar(
     activeTab: MainTab,
     deviceName: String,
     onlineCount: Int,
+    activeRoomCode: String?,
     isSearching: Boolean,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
     onToggleSearch: () -> Unit,
     onScanQrClick: () -> Unit,
+    onShowMySessionQr: () -> Unit,
+    onCreateNewSessionClick: () -> Unit,
+    onJoinCodeClick: () -> Unit,
+    onDisconnectClick: () -> Unit,
     onOpenSettings: () -> Unit,
     onClearHistory: () -> Unit,
     hasClearableHistory: Boolean
 ) {
+    var overflowExpanded by remember { mutableStateOf(false) }
+
     Surface(color = WaHeader, tonalElevation = 0.dp) {
         Column(modifier = Modifier.statusBarsPadding()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(58.dp)
+                    .height(60.dp)
                     .padding(horizontal = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -1694,10 +1984,10 @@ private fun WhatsAppTopBar(
                         )
                         if (activeTab == MainTab.CHATS) {
                             Text(
-                                text = if (onlineCount > 0) {
-                                    "$deviceName · $onlineCount online"
-                                } else {
-                                    deviceName
+                                text = buildString {
+                                    append(deviceName)
+                                    if (onlineCount > 0) append(" · $onlineCount online")
+                                    if (!activeRoomCode.isNullOrBlank()) append(" · $activeRoomCode")
                                 },
                                 fontSize = 12.sp,
                                 color = if (onlineCount > 0) WaAccent else WaSubText,
@@ -1709,11 +1999,11 @@ private fun WhatsAppTopBar(
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (activeTab == MainTab.CHATS) {
-                            IconButton(onClick = onScanQrClick) {
+                            IconButton(onClick = onShowMySessionQr) {
                                 Icon(
-                                    imageVector = Icons.Rounded.QrCodeScanner,
-                                    contentDescription = "Scan QR",
-                                    tint = TextPrimary,
+                                    imageVector = Icons.Rounded.QrCode2,
+                                    contentDescription = "Session QR",
+                                    tint = if (!activeRoomCode.isNullOrBlank()) WaAccent else TextPrimary,
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
@@ -1725,13 +2015,75 @@ private fun WhatsAppTopBar(
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
-                            IconButton(onClick = onOpenSettings) {
-                                Icon(
-                                    imageVector = Icons.Rounded.MoreVert,
-                                    contentDescription = "Settings Menu",
-                                    tint = TextPrimary,
-                                    modifier = Modifier.size(22.dp)
-                                )
+                            Box {
+                                IconButton(onClick = { overflowExpanded = true }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.MoreVert,
+                                        contentDescription = "Session Menu",
+                                        tint = TextPrimary,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = overflowExpanded,
+                                    onDismissRequest = { overflowExpanded = false },
+                                    containerColor = GlassDialogBg
+                                ) {
+                                    if (!activeRoomCode.isNullOrBlank()) {
+                                        DropdownMenuItem(
+                                            text = { Text("Show Session QR ($activeRoomCode)", color = TextPrimary, fontSize = 14.sp) },
+                                            leadingIcon = { Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = WaAccent, modifier = Modifier.size(18.dp)) },
+                                            onClick = {
+                                                overflowExpanded = false
+                                                onShowMySessionQr()
+                                            }
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text("Create New Session", color = TextPrimary, fontSize = 14.sp) },
+                                        leadingIcon = { Icon(Icons.Rounded.AddCircleOutline, contentDescription = null, tint = TgBlue, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            overflowExpanded = false
+                                            onCreateNewSessionClick()
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Scan QR to Join", color = TextPrimary, fontSize = 14.sp) },
+                                        leadingIcon = { Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = WaAccent, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            overflowExpanded = false
+                                            onScanQrClick()
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Join by Room Code", color = TextPrimary, fontSize = 14.sp) },
+                                        leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null, tint = TgBlue, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            overflowExpanded = false
+                                            onJoinCodeClick()
+                                        }
+                                    )
+                                    if (!activeRoomCode.isNullOrBlank()) {
+                                        HorizontalDivider(thickness = 0.5.dp, color = WaCardBorder)
+                                        DropdownMenuItem(
+                                            text = { Text("Disconnect Session", color = RoseError, fontSize = 14.sp) },
+                                            leadingIcon = { Icon(Icons.Rounded.Cancel, contentDescription = null, tint = RoseError, modifier = Modifier.size(18.dp)) },
+                                            onClick = {
+                                                overflowExpanded = false
+                                                onDisconnectClick()
+                                            }
+                                        )
+                                    }
+                                    HorizontalDivider(thickness = 0.5.dp, color = WaCardBorder)
+                                    DropdownMenuItem(
+                                        text = { Text("Settings", color = TextPrimary, fontSize = 14.sp) },
+                                        leadingIcon = { Icon(Icons.Rounded.Settings, contentDescription = null, tint = WaSubText, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            overflowExpanded = false
+                                            onOpenSettings()
+                                        }
+                                    )
+                                }
                             }
                         } else if (activeTab == MainTab.HISTORY && hasClearableHistory) {
                             IconButton(onClick = onClearHistory) {
@@ -1746,7 +2098,7 @@ private fun WhatsAppTopBar(
                     }
                 }
             }
-            HorizontalDivider(thickness = 0.5.dp, color = WaCardBorder)
+            HorizontalDivider(thickness = 0.75.dp, color = WaCardBorder)
         }
     }
 }
@@ -1893,7 +2245,7 @@ private fun WhatsAppChatConversationScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(WaCanvas)
+            .background(Color.Transparent)
             .imePadding()
     ) {
         // Chat Conversation Header (WhatsApp / Telegram Style)
@@ -2190,13 +2542,13 @@ private fun WhatsAppChatConversationScreen(
             }
         }
 
-        // WhatsApp / Telegram Bottom Pill Composer + Circular Send FAB
+        // Glassmorphism Floating Bottom Pill Composer + Circular Send FAB
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(WaCanvas)
+                .background(Color(0x99080E1A))
                 .navigationBarsPadding()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
+                .padding(horizontal = 10.dp, vertical = 9.dp),
             verticalAlignment = Alignment.Bottom
         ) {
             Row(
@@ -2204,6 +2556,7 @@ private fun WhatsAppChatConversationScreen(
                     .weight(1f)
                     .clip(RoundedCornerShape(26.dp))
                     .background(WaHeader)
+                    .border(0.75.dp, WaCardBorder, RoundedCornerShape(26.dp))
                     .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -2392,7 +2745,13 @@ private fun WhatsAppMessageBubble(
         horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start
     ) {
         Surface(
-            modifier = Modifier.widthIn(min = 128.dp, max = 308.dp),
+            modifier = Modifier
+                .widthIn(min = 128.dp, max = 308.dp)
+                .border(
+                    width = 0.75.dp,
+                    color = if (isOutgoing) GlassBorderStrong else WaCardBorder,
+                    shape = shape
+                ),
             shape = shape,
             color = bubbleColor
         ) {
@@ -2713,55 +3072,69 @@ private fun AttachCircleOption(
 @Composable
 private fun LinkPcQuickBanner(
     onScanQr: () -> Unit,
+    onCreateSession: () -> Unit,
     onEnterCode: () -> Unit
 ) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 10.dp)
-            .border(1.dp, WaAccent.copy(alpha = 0.35f), RoundedCornerShape(16.dp)),
-        shape = RoundedCornerShape(16.dp),
+            .border(1.dp, GlassBorderStrong, RoundedCornerShape(20.dp)),
+        shape = RoundedCornerShape(20.dp),
         color = WaSurface
     ) {
-        Row(
-            modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column {
                 Text(
-                    text = "Link Your PC Browser",
-                    fontSize = 15.sp,
+                    text = "Connect PC or Host a Session",
+                    fontSize = 15.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = TextPrimary
                 )
-                Spacer(modifier = Modifier.height(2.dp))
+                Spacer(modifier = Modifier.height(3.dp))
                 Text(
-                    text = "Scan the QR code on PC for instant messaging & file sharing",
+                    text = "Scan a PC QR code, or create a session right on this phone so browsers & other phones can join.",
                     fontSize = 12.5.sp,
                     color = WaSubText
                 )
             }
-            Spacer(modifier = Modifier.width(10.dp))
-            Column(horizontalAlignment = Alignment.End) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Button(
-                    onClick = onScanQr,
+                    onClick = onCreateSession,
+                    modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = WaAccent, contentColor = Color(0xFF041C16)),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                 ) {
-                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Rounded.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Scan QR", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                    Text("Create Session", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
                 }
-                TextButton(
-                    onClick = onEnterCode,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                OutlinedButton(
+                    onClick = onScanQr,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                 ) {
-                    Icon(Icons.Rounded.Key, contentDescription = null, tint = TgBlue, modifier = Modifier.size(13.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Enter Code", color = TgBlue, fontSize = 11.5.sp)
+                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = TgBlue, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Scan QR", color = TgBlue, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
                 }
+            }
+            TextButton(
+                onClick = onEnterCode,
+                modifier = Modifier.align(Alignment.End),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+            ) {
+                Icon(Icons.Rounded.Key, contentDescription = null, tint = WaSubText, modifier = Modifier.size(13.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Join with room code", color = WaSubText, fontSize = 12.sp)
             }
         }
     }
@@ -2771,6 +3144,7 @@ private fun LinkPcQuickBanner(
 private fun PairedRoomWaitingStrip(
     roomCode: String,
     statusText: String,
+    onShowQr: () -> Unit,
     onReconnect: () -> Unit,
     onLeave: () -> Unit
 ) {
@@ -2778,22 +3152,26 @@ private fun PairedRoomWaitingStrip(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 8.dp)
-            .border(1.dp, TgBlue.copy(alpha = 0.35f), RoundedCornerShape(14.dp)),
-        shape = RoundedCornerShape(14.dp),
+            .border(1.dp, WaCardBorder, RoundedCornerShape(18.dp)),
+        shape = RoundedCornerShape(18.dp),
         color = WaSurface
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { onShowQr() }
+            ) {
                 Text(
-                    text = "Room $roomCode · 1h Hold Active",
+                    text = "Session $roomCode · Always-On",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
-                    color = TgBlue
+                    color = WaAccent
                 )
                 Text(
                     text = statusText,
@@ -2802,7 +3180,10 @@ private fun PairedRoomWaitingStrip(
                     maxLines = 2
                 )
             }
-            Row {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onShowQr, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Rounded.QrCode2, contentDescription = "Show Session QR", tint = TgBlue, modifier = Modifier.size(19.dp))
+                }
                 IconButton(onClick = onReconnect, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Rounded.Refresh, contentDescription = "Reconnect", tint = WaAccent, modifier = Modifier.size(18.dp))
                 }

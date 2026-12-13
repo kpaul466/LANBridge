@@ -9,21 +9,27 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.security.SecureRandom
 
 /**
  * Process-scoped runtime holder for LANBridge engines.
  *
- * Ensures:
- * 1. Active file transfers continue smoothly in the background via LanBridgeSessionService
- *    if the user closes or swipes away MainActivity while sending/receiving is in progress.
- * 2. Once all background transfers complete (and the UI is still closed), all network
- *    connections (WebBridge relays, Offline LAN HTTP server, TCP server, mDNS discovery,
- *    and foreground service) are cleanly closed.
+ * Guarantees:
+ * 1. Persistent single session stays connected continuously (well beyond 1 hour and even
+ *    when the user closes or swipes the app away) via LanBridgeSessionService so incoming
+ *    messages & files always arrive and pop up like WhatsApp.
+ * 2. Phones can create their own LANBridge sessions (just like PC browsers) and share a
+ *    scannable QR code & room link.
  * 3. In-app floating popups and heads-up notifications are suppressed whenever a chat
  *    window is currently open in the foreground.
  */
 object LanBridgeRuntime {
     private const val TAG = "LanBridgeRuntime"
+    private const val PREFS_NAME = "lanbridge_prefs"
+    private const val KEY_PAIRED_ROOM = "paired_room_code"
+    private const val KEY_PORTAL_BASE_URL = "portal_base_url"
+    private const val DEFAULT_PORTAL_BASE_URL = "https://lanbridge.techspot.workers.dev/"
+    private const val ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     private const val POST_TRANSFER_CLOSE_DELAY_MS = 750L
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -54,6 +60,9 @@ object LanBridgeRuntime {
 
     private val _realtimePopup = MutableStateFlow<RealtimePopupData?>(null)
     val realtimePopup: StateFlow<RealtimePopupData?> = _realtimePopup.asStateFlow()
+
+    private val _pendingOpenPeer = MutableStateFlow<Pair<String?, String?>?>(null)
+    val pendingOpenPeer: StateFlow<Pair<String?, String?>?> = _pendingOpenPeer.asStateFlow()
 
     @Volatile
     var isAppInForeground: Boolean = false
@@ -141,13 +150,21 @@ object LanBridgeRuntime {
     fun setActiveChatId(chatId: String?) {
         activeChatId = chatId
         if (!chatId.isNullOrBlank() && isAppInForeground) {
-            // Immediately clear any lingering floating popup when entering a chat window
             _realtimePopup.value = null
         }
     }
 
     fun dismissPopup() {
         _realtimePopup.value = null
+    }
+
+    fun requestOpenChatFromNotification(peerId: String?, peerName: String?) {
+        if (peerId.isNullOrBlank() && peerName.isNullOrBlank()) return
+        _pendingOpenPeer.value = peerId to peerName
+    }
+
+    fun consumePendingOpenPeer() {
+        _pendingOpenPeer.value = null
     }
 
     fun addStagedUris(added: List<Uri>) {
@@ -177,7 +194,39 @@ object LanBridgeRuntime {
         isUiAttached = true
         cancelPendingClose()
         ensureLocalServersStarted()
-        restoreActiveOneHourSessionIfValid(context)
+        restorePersistentSession(context)
+    }
+
+    /**
+     * Called by LanBridgeSessionService on START_STICKY / boot restart even when MainActivity is closed.
+     */
+    @Synchronized
+    fun ensureBackgroundSessionRestored(context: Context): String? {
+        ensureInitialized(context)
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedRoom = prefs.getString(KEY_PAIRED_ROOM, null)?.trim()?.uppercase()
+        if (savedRoom.isNullOrBlank()) return null
+        ensureLocalServersStarted()
+        _pairedRoomCode.value = savedRoom
+        webBridgeEngine.connectToRoom(savedRoom)
+        return savedRoom
+    }
+
+    fun onBackgroundWatchdogTick() {
+        if (!initialized) return
+        val room = _pairedRoomCode.value
+        if (!room.isNullOrBlank()) {
+            webBridgeEngine.reconnectActiveRoom()
+        }
+    }
+
+    fun onNetworkAvailable() {
+        if (!initialized) return
+        runCatching { lanHttpServer.refreshLanAddress() }
+        val room = _pairedRoomCode.value
+        if (!room.isNullOrBlank()) {
+            webBridgeEngine.reconnectActiveRoom()
+        }
     }
 
     fun onUiDestroyed(isFinishing: Boolean) {
@@ -190,10 +239,11 @@ object LanBridgeRuntime {
     }
 
     /**
-     * Called when the user closes MainActivity or swipes the app away from Recents.
-     * - If transfers are actively running: keep running in foreground service until complete,
-     *   then automatically close all connections and stop the service.
-     * - If idle: close connections and stop foreground service cleanly right away.
+     * Called when MainActivity closes or is swiped away from Recents.
+     * - If a persistent session is active: KEEP RUNNING in LanBridgeSessionService so incoming
+     *   messages and files continue arriving past 1 hour and pop up like WhatsApp!
+     * - If transfers are running without a room session: finish them in background, then close.
+     * - Only shut down completely when there is no persistent session and no active transfers.
      */
     fun onAppClosed() {
         if (!initialized) return
@@ -202,13 +252,26 @@ object LanBridgeRuntime {
         isAppInForeground = false
         activeChatId = null
 
+        val activeRoom = _pairedRoomCode.value
+        if (!activeRoom.isNullOrBlank()) {
+            pendingCloseAfterTransfers = false
+            if (hasActiveTransfers()) {
+                val summary = transferManager.activeTransferSummary() ?: "Transferring files in background..."
+                LanBridgeSessionService.startBackgroundTransfer(ctx, summary)
+            } else {
+                LanBridgeSessionService.startSession(ctx, activeRoom)
+            }
+            Log.i(TAG, "App closed with active session $activeRoom — staying alive in background for WhatsApp-style popups")
+            return
+        }
+
         if (hasActiveTransfers()) {
-            Log.i(TAG, "App closed while transfer in progress — completing in background before closing connection")
+            Log.i(TAG, "App closed while local transfer in progress — completing in background before closing")
             pendingCloseAfterTransfers = true
             val summary = transferManager.activeTransferSummary() ?: "Completing file transfer in background..."
             LanBridgeSessionService.startBackgroundTransfer(ctx, summary)
         } else {
-            Log.i(TAG, "App closed while idle — closing connections now")
+            Log.i(TAG, "App closed with no active session or transfers — closing connections")
             closeAllConnectionsAndStopService()
         }
     }
@@ -224,19 +287,25 @@ object LanBridgeRuntime {
 
         if (hasActiveTransfers()) {
             cancelScheduledCloseRunnableOnly()
-            if (pendingCloseAfterTransfers) {
-                val summary = transferManager.activeTransferSummary() ?: "Completing file transfer in background..."
+            if (!isUiAttached) {
+                val summary = transferManager.activeTransferSummary() ?: "Transferring files in background..."
                 LanBridgeSessionService.updateBackgroundTransfer(ctx, summary)
             }
             return
         }
 
-        // All transfers have now settled!
+        // Transfers have settled: if a persistent session is active, return to quiet background listening!
+        val activeRoom = _pairedRoomCode.value
+        if (!activeRoom.isNullOrBlank() && !isUiAttached) {
+            LanBridgeSessionService.startSession(ctx, activeRoom)
+            return
+        }
+
         if (pendingCloseAfterTransfers && !isUiAttached) {
             Log.i(TAG, "All background transfers finished — closing connections after final flush")
             cancelScheduledCloseRunnableOnly()
             val task = Runnable {
-                if (pendingCloseAfterTransfers && !isUiAttached && !hasActiveTransfers()) {
+                if (pendingCloseAfterTransfers && !isUiAttached && !hasActiveTransfers() && _pairedRoomCode.value.isNullOrBlank()) {
                     closeAllConnectionsAndStopService()
                 }
             }
@@ -245,17 +314,52 @@ object LanBridgeRuntime {
         }
     }
 
+    /**
+     * Creates a brand-new persistent session directly on the Android phone (just like a PC browser).
+     */
+    fun createNewSession(context: Context): String {
+        ensureInitialized(context)
+        cancelPendingClose()
+        ensureLocalServersStarted()
+        val room = generateRoomCode(8)
+        savePersistentRoom(context, room)
+        _pairedRoomCode.value = room
+        webBridgeEngine.connectToRoom(room, forceReconnect = true)
+        LanBridgeSessionService.startSession(context, room)
+        return room
+    }
+
+    /**
+     * Joins an existing session by room code and persists it until changed or disconnected.
+     */
+    fun joinRoomByCode(context: Context, rawCode: String): String? {
+        val clean = rawCode.trim().uppercase().filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(16)
+        if (clean.length < 4) return null
+        ensureInitialized(context)
+        cancelPendingClose()
+        ensureLocalServersStarted()
+        savePersistentRoom(context, clean)
+        _pairedRoomCode.value = clean
+        webBridgeEngine.connectToRoom(clean, forceReconnect = true)
+        LanBridgeSessionService.startSession(context, clean)
+        return clean
+    }
+
+    fun buildSessionShareUrl(context: Context, roomCode: String): String {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val base = prefs.getString(KEY_PORTAL_BASE_URL, null)
+            ?.takeIf { it.startsWith("https://") }
+            ?: DEFAULT_PORTAL_BASE_URL
+        val normalizedBase = if (base.endsWith("/")) base else "$base/"
+        return "${normalizedBase}?room=${roomCode.uppercase()}"
+    }
+
     fun activatePairedSession(context: Context, payload: ScannedPairingPayload) {
         ensureInitialized(context)
         cancelPendingClose()
         ensureLocalServersStarted()
         val room = payload.roomCode.uppercase()
-        val expiresAt = System.currentTimeMillis() + LanBridgeSessionService.SESSION_DURATION_MS
-        context.applicationContext.getSharedPreferences("lanbridge_prefs", Context.MODE_PRIVATE)
-            .edit()
-            .putString("paired_room_code", room)
-            .putLong("paired_room_expires_at", expiresAt)
-            .apply()
+        savePersistentRoom(context, room)
         _pairedRoomCode.value = room
         webBridgeEngine.connectToRoom(room, forceReconnect = true)
         LanBridgeSessionService.startSession(context, room)
@@ -275,25 +379,43 @@ object LanBridgeRuntime {
         if (initialized) {
             webBridgeEngine.disconnect()
         }
+        if (!hasActiveTransfers()) {
+            LanBridgeSessionService.stopSession(context)
+        }
     }
 
-    private fun restoreActiveOneHourSessionIfValid(context: Context) {
-        val prefs = context.applicationContext.getSharedPreferences("lanbridge_prefs", Context.MODE_PRIVATE)
-        val savedRoom = prefs.getString("paired_room_code", null)
-        val expiresAt = prefs.getLong("paired_room_expires_at", 0L)
-        if (!savedRoom.isNullOrBlank() && System.currentTimeMillis() < expiresAt) {
+    private fun restorePersistentSession(context: Context) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedRoom = prefs.getString(KEY_PAIRED_ROOM, null)?.trim()?.uppercase()
+        if (!savedRoom.isNullOrBlank()) {
             _pairedRoomCode.value = savedRoom
             webBridgeEngine.connectToRoom(savedRoom)
             LanBridgeSessionService.startSession(context, savedRoom)
         }
     }
 
-    private fun clearSavedSession(context: Context) {
-        context.applicationContext.getSharedPreferences("lanbridge_prefs", Context.MODE_PRIVATE)
+    private fun savePersistentRoom(context: Context, room: String) {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .remove("paired_room_code")
+            .putString(KEY_PAIRED_ROOM, room.uppercase())
+            .apply()
+    }
+
+    private fun clearSavedSession(context: Context) {
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_PAIRED_ROOM)
             .remove("paired_room_expires_at")
             .apply()
+    }
+
+    private fun generateRoomCode(length: Int): String {
+        val rng = SecureRandom()
+        return buildString(length) {
+            repeat(length) {
+                append(ROOM_ALPHABET[rng.nextInt(ROOM_ALPHABET.length)])
+            }
+        }
     }
 
     @Synchronized
@@ -338,7 +460,7 @@ object LanBridgeRuntime {
         body: String,
         peerId: String?
     ) {
-        // Requirement #2: If a chat window is open in the foreground, DO NOT popup!
+        // If a chat window is open in the foreground, DO NOT popup!
         if (isChatWindowOpenInForeground()) return
         if (!isAppInForeground) return
         _realtimePopup.value = RealtimePopupData(

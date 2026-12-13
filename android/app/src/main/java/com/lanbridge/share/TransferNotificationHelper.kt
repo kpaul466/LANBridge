@@ -1,29 +1,35 @@
 package com.lanbridge.share
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import java.util.Locale
 
 /**
- * Posts Android system notifications & real-time high-priority heads-up popups
- * (sliding down from the top of the screen like WhatsApp/Telegram) for incoming
- * messages and completed file transfers.
+ * Posts Android system notifications & real-time WhatsApp-style high-priority heads-up popups
+ * (sliding down from the top of the screen with sound, vibration, and direct chat jump)
+ * for incoming messages and received files — even when the app is closed or running in background.
  */
 class TransferNotificationHelper(context: Context) {
 
     companion object {
         const val CHANNEL_TRANSFERS = "lanbridge_transfers"
-        const val CHANNEL_POPUP = "lanbridge_realtime_popup"
+        const val CHANNEL_POPUP = "lanbridge_whatsapp_popups_v2"
         const val CHANNEL_SESSION = "lanbridge_session"
+        const val EXTRA_OPEN_PEER_ID = "open_peer_id"
+        const val EXTRA_OPEN_PEER_NAME = "open_peer_name"
     }
 
     private val appContext = context.applicationContext
@@ -36,14 +42,24 @@ class TransferNotificationHelper(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
+        val defaultSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+
         val popupChannel = NotificationChannel(
             CHANNEL_POPUP,
             "Real-Time Messages & Incoming Files",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "Heads-up popup alerts when messages or files arrive from PC or other devices"
+            description = "WhatsApp-style heads-up popup alerts when messages or files arrive even while app is closed"
             enableVibration(true)
-            vibrationPattern = longArrayOf(0L, 140L, 80L, 140L)
+            vibrationPattern = longArrayOf(0L, 140L, 70L, 140L)
+            enableLights(true)
+            setShowBadge(true)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            setSound(defaultSound, audioAttrs)
         }
 
         val transferChannel = NotificationChannel(
@@ -56,10 +72,11 @@ class TransferNotificationHelper(context: Context) {
 
         val sessionChannel = NotificationChannel(
             CHANNEL_SESSION,
-            "Active Connection Keep-Alive",
+            "Background Connection Keep-Alive",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Keeps QR-paired devices connected for at least 1 hour in the background"
+            description = "Keeps LANBridge connected continuously in the background for instant messages & file transfers"
+            setShowBadge(false)
         }
 
         manager.createNotificationChannel(popupChannel)
@@ -75,11 +92,19 @@ class TransferNotificationHelper(context: Context) {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun notifyIncomingMessage(id: String, senderName: String, messageText: String) {
+    fun notifyIncomingMessage(
+        id: String,
+        senderName: String,
+        messageText: String,
+        peerId: String? = null
+    ) {
         if (!hasNotificationPermission()) return
+        ensureChannels()
 
         val openIntent = Intent(appContext, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+            if (!peerId.isNullOrBlank()) putExtra(EXTRA_OPEN_PEER_ID, peerId)
+            putExtra(EXTRA_OPEN_PEER_NAME, senderName)
         }
         val pendingIntent = PendingIntent.getActivity(
             appContext,
@@ -88,13 +113,21 @@ class TransferNotificationHelper(context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val senderPerson = Person.Builder()
+            .setName(senderName.ifBlank { "Connected Device" })
+            .build()
+
+        val messagingStyle = NotificationCompat.MessagingStyle(senderPerson)
+            .addMessage(messageText, System.currentTimeMillis(), senderPerson)
+
         val notification = NotificationCompat.Builder(appContext, CHANNEL_POPUP)
             .setSmallIcon(android.R.drawable.sym_action_chat)
-            .setContentTitle("Message from $senderName")
+            .setContentTitle(senderName.ifBlank { "LANBridge Message" })
             .setContentText(messageText)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(messageText))
+            .setStyle(messagingStyle)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
@@ -110,9 +143,12 @@ class TransferNotificationHelper(context: Context) {
 
     fun notifyTransferCompleted(record: TransferRecord) {
         if (!hasNotificationPermission()) return
+        ensureChannels()
 
         val openIntent = Intent(appContext, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+            if (!record.targetPeerId.isNullOrBlank()) putExtra(EXTRA_OPEN_PEER_ID, record.targetPeerId)
+            putExtra(EXTRA_OPEN_PEER_NAME, record.peerName)
         }
         val pendingIntent = PendingIntent.getActivity(
             appContext,
@@ -141,13 +177,15 @@ class TransferNotificationHelper(context: Context) {
         }
 
         val channelId = if (isReceived) CHANNEL_POPUP else CHANNEL_TRANSFERS
-        val priority = if (isReceived) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT
+        val priority = if (isReceived) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_DEFAULT
 
         val builder = NotificationCompat.Builder(appContext, channelId)
             .setSmallIcon(iconRes)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setCategory(if (isReceived) NotificationCompat.CATEGORY_MESSAGE else NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setPriority(priority)
             .setContentIntent(pendingIntent)

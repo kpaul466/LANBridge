@@ -378,7 +378,7 @@ class SocketTransferManager(
         addOrUpdateRecord(record)
         historyDb.upsertTransfer(record)
         if (direction == TransferDirection.RECEIVED && shouldSuppressNotification?.invoke(peerName) != true) {
-            notificationHelper.notifyIncomingMessage(id, peerName, cleaned)
+            notificationHelper.notifyIncomingMessage(id, peerName, cleaned, targetPeerId)
         }
     }
 

@@ -6,9 +6,9 @@
     <title>LANBridge — QR Local File Transfer</title>
     <meta
       name="description"
-      content="Zero-config QR-paired P2P local network file transfer with instant device detection, custom device names, IndexedDB history, PC output folder selection, and 1-hour persistent sessions."
+      content="Zero-config QR-paired P2P local network file transfer with instant device detection, custom device names, IndexedDB history, PC output folder selection, and single persistent sessions."
     />
-    <meta name="theme-color" content="#090D16" />
+    <meta name="theme-color" content="#060B14" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -16,7 +16,13 @@
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
-    <link rel="stylesheet" href="./style.css?v=20261213c" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./style.css?v=20261213d" />
     <script src="./qrcode-local.js"></script>
   </head>
   <body>
@@ -37,9 +43,9 @@
             <button
               id="toggleQrBtn"
               type="button"
-              class="icon-btn icon-btn--active"
-              title="Toggle sidebar QR code"
-              aria-label="Toggle sidebar QR code"
+              class="icon-btn"
+              title="Show or hide sidebar QR code"
+              aria-label="Show or hide sidebar QR code"
             >
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="3" y="3" width="7" height="7" rx="1"></rect>
@@ -50,19 +56,42 @@
                 <path d="M21 14h-1"></path>
               </svg>
             </button>
-            <button
-              id="openSettingsBtn"
-              type="button"
-              class="icon-btn"
-              title="Menu & Settings"
-              aria-label="Menu and Settings"
-            >
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <line x1="3" y1="6" x2="21" y2="6"></line>
-                <line x1="3" y1="12" x2="21" y2="12"></line>
-                <line x1="3" y1="18" x2="21" y2="18"></line>
-              </svg>
-            </button>
+            <div class="session-menu-wrap">
+              <button
+                id="openSettingsBtn"
+                type="button"
+                class="icon-btn"
+                title="Session Menu"
+                aria-label="Session Menu"
+                aria-haspopup="menu"
+                aria-expanded="false"
+              >
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="3" y1="6" x2="21" y2="6"></line>
+                  <line x1="3" y1="12" x2="21" y2="12"></line>
+                  <line x1="3" y1="18" x2="21" y2="18"></line>
+                </svg>
+              </button>
+              <div id="sessionMenuDropdown" class="session-menu-dropdown" role="menu" hidden>
+                <div class="session-menu-head">
+                  <span class="wa-room-label">ACTIVE SESSION</span>
+                  <strong id="menuRoomCode" class="session-menu-code mono">--------</strong>
+                </div>
+                <button id="menuToggleQrBtn" type="button" class="session-menu-item" role="menuitem">
+                  Show / Hide Sidebar QR
+                </button>
+                <button id="menuCopyLinkBtn" type="button" class="session-menu-item" role="menuitem">
+                  Copy Session Link
+                </button>
+                <div class="session-menu-sep"></div>
+                <button id="menuNewSessionBtn" type="button" class="session-menu-item session-menu-item--accent" role="menuitem">
+                  Create New Session
+                </button>
+                <button id="menuOpenSettingsBtn" type="button" class="session-menu-item" role="menuitem">
+                  Join Code &amp; Settings
+                </button>
+              </div>
+            </div>
           </div>
         </header>
 
@@ -75,8 +104,8 @@
           </div>
         </section>
 
-        <!-- Sidebar QR Block (stays visible on the left even when big right QR hides) -->
-        <section id="qrPanel" class="wa-qr-panel">
+        <!-- Sidebar QR Block (collapsed by default so online devices list immediately) -->
+        <section id="qrPanel" class="wa-qr-panel" hidden>
           <div class="wa-qr-frame-wrap">
             <div class="wa-qr-frame wa-qr-frame--sidebar">
               <canvas id="qrCanvasSidebar" width="210" height="210" aria-label="Sidebar pairing QR code"></canvas>
@@ -85,13 +114,12 @@
 
           <div class="wa-qr-footer">
             <div class="wa-room-meta">
-              <span class="wa-room-label">ROOM</span>
+              <span class="wa-room-label">SESSION</span>
               <strong id="roomCode" class="wa-room-code mono">--------</strong>
-              <span id="sessionTimerBadge" class="wa-session-timer mono" hidden>1h hold · 60m</span>
+              <span id="sessionTimerBadge" class="wa-session-timer mono" hidden>Always-On</span>
             </div>
             <div class="wa-qr-actions">
-              <button id="copyLinkBtn" type="button" class="btn btn--ghost btn--sm">Copy</button>
-              <button id="regenerateBtn" type="button" class="btn btn--ghost btn--sm">New QR</button>
+              <button id="copyLinkBtn" type="button" class="btn btn--ghost btn--sm">Copy Link</button>
             </div>
           </div>
         </section>
@@ -253,19 +281,19 @@
                 <canvas id="qrCanvasHero" width="280" height="280" aria-label="Large pairing QR code"></canvas>
               </div>
               <div class="wa-big-qr-info">
-                <span class="wa-big-qr-kicker mono">SCAN WITH PHONE CAMERA OR LANBRIDGE APP</span>
+                <span class="wa-big-qr-kicker mono">SINGLE PERSISTENT SESSION · SCAN WITH PHONE</span>
                 <h2 class="wa-big-qr-title">Instant Local &amp; QR File Bridge</h2>
                 <p class="wa-big-qr-desc">
-                  Scan this QR code with your Android phone. As soon as your phone connects, this QR code hides automatically and P2P transfer begins. Devices remain connected for at least 1 hour.
+                  Scan this QR code with your Android phone or join this room code. Your single session stays persistent across browser restarts — create a new session anytime from the Menu.
                 </p>
                 <div class="wa-big-qr-room-row">
                   <div class="wa-big-qr-code-box">
-                    <span class="wa-room-label">ROOM CODE</span>
+                    <span class="wa-room-label">SESSION CODE</span>
                     <strong id="heroRoomCode" class="wa-hero-room-code mono">--------</strong>
                   </div>
                   <div class="wa-big-qr-btns">
                     <button id="heroCopyBtn" type="button" class="btn btn--primary btn--sm">Copy Link</button>
-                    <button id="heroNewQrBtn" type="button" class="btn btn--ghost btn--sm">New QR</button>
+                    <button id="heroMenuBtn" type="button" class="btn btn--ghost btn--sm">Join / Settings</button>
                   </div>
                 </div>
               </div>
@@ -395,9 +423,9 @@
             </div>
           </section>
 
-          <!-- Connection & 1-Hour Keep-Alive -->
+          <!-- Persistent Session & Connection -->
           <section class="settings-card">
-            <div class="wa-field-label">Connection &amp; 1-Hour Keep-Alive</div>
+            <div class="wa-field-label">Persistent Session &amp; Connection</div>
             <p id="settingsConnectionText" class="settings-value mono">Connecting signaling...</p>
             <form id="joinRoomForm" class="wa-device-name-form">
               <input
@@ -405,7 +433,7 @@
                 type="text"
                 maxlength="16"
                 class="wa-name-input mono"
-                placeholder="Join room code..."
+                placeholder="Join session code..."
                 autocomplete="off"
               />
               <button type="submit" class="btn btn--cyan btn--sm">Join</button>
@@ -415,10 +443,10 @@
                 Reconnect Now
               </button>
               <button id="settingsNewRoomBtn" type="button" class="btn btn--ghost btn--sm">
-                New QR Room
+                Create New Session
               </button>
             </div>
-            <p class="settings-hint mono">Bridge v2.2 · MQTT WSS + HTTPS SSE replay</p>
+            <p class="settings-hint mono">Always-on single session · MQTT WSS + HTTPS SSE</p>
           </section>
 
           <!-- Local Database -->
@@ -494,7 +522,7 @@
         <span class="wa-big-qr-kicker mono">QR PAIRING DETECTED</span>
         <h2 class="android-pair-title">Connect &amp; Update LANBridge</h2>
         <p class="android-pair-sub">
-          Tap below to open the LANBridge Android app, automatically check for the latest APK update, and link with your PC for 1 hour.
+          Tap below to open the LANBridge Android app, automatically check for the latest APK update, and link with your PC in a persistent session.
         </p>
         <div class="android-pair-room-pill">
           <span class="wa-room-label">ROOM CODE</span>
@@ -573,6 +601,6 @@
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <script src="./app.js?v=20261213c"></script>
+    <script src="./app.js?v=20261213d"></script>
   </body>
 </html>

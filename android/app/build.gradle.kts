@@ -108,6 +108,9 @@ dependencies {
     // Google ML Kit Barcode Scanning (bundled on-device model)
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
 
+    // Pure-Java QR code generator so phones can create & display pairing QR sessions
+    implementation("com.google.zxing:core:3.5.3")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
