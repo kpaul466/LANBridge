@@ -24,7 +24,9 @@ class LanBridgeSessionService : Service() {
     companion object {
         const val ACTION_START_KEEPALIVE = "com.lanbridge.share.START_KEEPALIVE"
         const val ACTION_STOP_KEEPALIVE = "com.lanbridge.share.STOP_KEEPALIVE"
+        const val ACTION_BACKGROUND_TRANSFER = "com.lanbridge.share.BACKGROUND_TRANSFER"
         const val EXTRA_ROOM_CODE = "room_code"
+        const val EXTRA_TRANSFER_SUMMARY = "transfer_summary"
         const val SESSION_DURATION_MS = 60L * 60L * 1000L // 1 hour minimum
         private const val NOTIFICATION_ID = 4096
 
@@ -35,6 +37,26 @@ class LanBridgeSessionService : Service() {
             }
             runCatching {
                 ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun startBackgroundTransfer(context: Context, summary: String) {
+            val intent = Intent(context, LanBridgeSessionService::class.java).apply {
+                action = ACTION_BACKGROUND_TRANSFER
+                putExtra(EXTRA_TRANSFER_SUMMARY, summary)
+            }
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun updateBackgroundTransfer(context: Context, summary: String) {
+            val intent = Intent(context, LanBridgeSessionService::class.java).apply {
+                action = ACTION_BACKGROUND_TRANSFER
+                putExtra(EXTRA_TRANSFER_SUMMARY, summary)
+            }
+            runCatching {
+                context.startService(intent)
             }
         }
 
@@ -58,9 +80,30 @@ class LanBridgeSessionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP_KEEPALIVE -> {
+                stopRunnable?.let { handler.removeCallbacks(it) }
                 releaseLocks()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_BACKGROUND_TRANSFER -> {
+                val summary = intent.getStringExtra(EXTRA_TRANSFER_SUMMARY)
+                    ?: "Completing file transfer in background..."
+                TransferNotificationHelper(this).ensureChannels()
+                acquireLocks()
+                val notification = buildBackgroundTransferNotification(summary)
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+                // Do not auto-timeout while completing a background transfer; LanBridgeRuntime stops us on completion
+                stopRunnable?.let { handler.removeCallbacks(it) }
                 return START_NOT_STICKY
             }
             else -> {
@@ -82,9 +125,11 @@ class LanBridgeSessionService : Service() {
                 // Reset 1-hour minimum hold timer
                 stopRunnable?.let { handler.removeCallbacks(it) }
                 val stopTask = Runnable {
-                    releaseLocks()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    if (!LanBridgeRuntime.hasActiveTransfers()) {
+                        releaseLocks()
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
                 }
                 stopRunnable = stopTask
                 handler.postDelayed(stopTask, SESSION_DURATION_MS)
@@ -93,10 +138,45 @@ class LanBridgeSessionService : Service() {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // User swiped the app away from Recents:
+        // If transfers are in progress, keep running until complete and then close connection!
+        // If idle, close connections and stop service immediately!
+        if (LanBridgeRuntime.isInitialized()) {
+            LanBridgeRuntime.onAppClosed()
+        } else {
+            releaseLocks()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         stopRunnable?.let { handler.removeCallbacks(it) }
         releaseLocks()
         super.onDestroy()
+    }
+
+    private fun buildBackgroundTransferNotification(summary: String) = run {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        NotificationCompat.Builder(this, TransferNotificationHelper.CHANNEL_SESSION)
+            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setContentTitle("LANBridge · Completing Transfer")
+            .setContentText("$summary · Connection closes automatically when done")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(pendingIntent)
+            .build()
     }
 
     private fun buildOngoingNotification(roomCode: String) = run {

@@ -18,7 +18,7 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
 ) {
     companion object {
         private const val DATABASE_NAME = "lanbridge_history.db"
-        private const val DATABASE_VERSION = 2
+        private const val DATABASE_VERSION = 3
         private const val TABLE_TRANSFERS = "transfer_history"
 
         private const val COL_ID = "id"
@@ -35,6 +35,8 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
         private const val COL_TIMESTAMP = "timestamp_millis"
         private const val COL_IS_MESSAGE = "is_message"
         private const val COL_MESSAGE_TEXT = "message_text"
+        private const val COL_FILE_URI = "file_uri"
+        private const val COL_TARGET_PEER_ID = "target_peer_id"
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -54,7 +56,9 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
                 $COL_ERROR TEXT,
                 $COL_TIMESTAMP INTEGER NOT NULL,
                 $COL_IS_MESSAGE INTEGER NOT NULL DEFAULT 0,
-                $COL_MESSAGE_TEXT TEXT
+                $COL_MESSAGE_TEXT TEXT,
+                $COL_FILE_URI TEXT,
+                $COL_TARGET_PEER_ID TEXT
             )
             """.trimIndent()
         )
@@ -70,6 +74,14 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
             }
             runCatching {
                 db.execSQL("ALTER TABLE $TABLE_TRANSFERS ADD COLUMN $COL_MESSAGE_TEXT TEXT")
+            }
+        }
+        if (oldVersion < 3) {
+            runCatching {
+                db.execSQL("ALTER TABLE $TABLE_TRANSFERS ADD COLUMN $COL_FILE_URI TEXT")
+            }
+            runCatching {
+                db.execSQL("ALTER TABLE $TABLE_TRANSFERS ADD COLUMN $COL_TARGET_PEER_ID TEXT")
             }
         }
     }
@@ -90,6 +102,8 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
             put(COL_TIMESTAMP, record.timestampMillis)
             put(COL_IS_MESSAGE, if (record.isMessage) 1 else 0)
             put(COL_MESSAGE_TEXT, record.messageText)
+            put(COL_FILE_URI, record.fileUri)
+            put(COL_TARGET_PEER_ID, record.targetPeerId)
         }
         writableDatabase.insertWithOnConflict(
             TABLE_TRANSFERS,
@@ -113,6 +127,8 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
         ).use { cursor ->
             val idxIsMsg = cursor.getColumnIndex(COL_IS_MESSAGE)
             val idxMsgText = cursor.getColumnIndex(COL_MESSAGE_TEXT)
+            val idxFileUri = cursor.getColumnIndex(COL_FILE_URI)
+            val idxTargetPeerId = cursor.getColumnIndex(COL_TARGET_PEER_ID)
             while (cursor.moveToNext()) {
                 val direction = runCatching {
                     TransferDirection.valueOf(cursor.getString(cursor.getColumnIndexOrThrow(COL_DIRECTION)))
@@ -136,7 +152,9 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
                         errorMessage = cursor.getString(cursor.getColumnIndexOrThrow(COL_ERROR)),
                         timestampMillis = cursor.getLong(cursor.getColumnIndexOrThrow(COL_TIMESTAMP)),
                         isMessage = idxIsMsg >= 0 && cursor.getInt(idxIsMsg) == 1,
-                        messageText = if (idxMsgText >= 0) cursor.getString(idxMsgText) else null
+                        messageText = if (idxMsgText >= 0) cursor.getString(idxMsgText) else null,
+                        fileUri = if (idxFileUri >= 0) cursor.getString(idxFileUri) else null,
+                        targetPeerId = if (idxTargetPeerId >= 0) cursor.getString(idxTargetPeerId) else null
                     )
                 )
             }

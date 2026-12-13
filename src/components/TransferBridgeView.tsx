@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import QRCode from 'qrcode';
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowUpCircle,
   Bell,
@@ -10,6 +11,8 @@ import {
   Copy,
   Database,
   Download,
+  Eye,
+  FileText,
   FolderOpen,
   Image,
   Menu,
@@ -17,6 +20,7 @@ import {
   Paperclip,
   QrCode,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   Settings,
@@ -72,6 +76,7 @@ interface HistoryItem {
   name: string;
   text?: string;
   caption?: string;
+  mime?: string;
   size: number;
   direction: 'sent' | 'received';
   peerId?: string | null;
@@ -79,7 +84,8 @@ interface HistoryItem {
   savedTo: string;
   speedMbps: number;
   progress: number;
-  status: 'receiving' | 'completed';
+  status: 'receiving' | 'completed' | 'failed';
+  errorMessage?: string;
   timestamp: number;
   blobUrl?: string | null;
 }
@@ -237,15 +243,20 @@ function dbPutTransfer(db: IDBDatabase | null, record: HistoryItem): Promise<voi
       const tx = db.transaction('transfers', 'readwrite');
       tx.objectStore('transfers').put({
         id: record.id,
+        kind: record.kind || 'file',
         name: record.name,
+        text: record.text || undefined,
+        caption: record.caption || undefined,
+        mime: record.mime || undefined,
         size: record.size,
         direction: record.direction,
         peerId: record.peerId || null,
         peerName: record.peerName || 'Connected Device',
         savedTo: record.savedTo || 'Auto Downloads',
         speedMbps: Number(record.speedMbps) || 0,
-        progress: 100,
-        status: 'completed',
+        progress: record.status === 'failed' ? record.progress : 100,
+        status: record.status === 'failed' ? 'failed' : 'completed',
+        errorMessage: record.errorMessage || undefined,
         timestamp: record.timestamp || Date.now(),
       });
       tx.oncomplete = () => resolve();
@@ -371,6 +382,9 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     typeof Notification !== 'undefined' ? Notification.permission : 'denied'
   );
   const [popups, setPopups] = useState<RealtimePopupItem[]>([]);
+  const [activeFileModal, setActiveFileModal] = useState<HistoryItem | null>(null);
+  const [filePreviewText, setFilePreviewText] = useState<string | null>(null);
+  const [resendTargetRecord, setResendTargetRecord] = useState<HistoryItem | null>(null);
   const [userDraft, setUserDraft] = useState(githubUser);
   const [repoDraft, setRepoDraft] = useState(githubRepo);
   const [latestRelease, setLatestRelease] = useState({
@@ -383,15 +397,23 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   const outputDirHandleRef = useRef<DirectoryHandleLike | null>(null);
   const deviceNameRef = useRef<string>(deviceName);
   const soundEnabledRef = useRef<boolean>(soundEnabled);
+  const selectedTargetIdRef = useRef<string | null>(selectedTargetId);
+  const mobileChatOpenRef = useRef<boolean>(mobileChatOpen);
+  const showSettingsDrawerRef = useRef<boolean>(showSettingsDrawer);
+  const peersCountRef = useRef<number>(peers.length);
   const qrSidebarCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const qrHeroCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
+  const resendFileInputRef = useRef<HTMLInputElement | null>(null);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef<number>(0);
   const transportRef = useRef<LanBridgeTransport | null>(null);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const latestReleaseRef = useRef(latestRelease);
+  const fileStoreRef = useRef<
+    Map<string, { blob: Blob; url: string; name: string; mime: string }>
+  >(new Map());
   const incomingBuffersRef = useRef<
     Map<
       string,
@@ -403,6 +425,10 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   deviceNameRef.current = deviceName;
   outputDirHandleRef.current = outputDirHandle;
   soundEnabledRef.current = soundEnabled;
+  selectedTargetIdRef.current = selectedTargetId;
+  mobileChatOpenRef.current = mobileChatOpen;
+  showSettingsDrawerRef.current = showSettingsDrawer;
+  peersCountRef.current = peers.length;
 
   const isPlaceholderRepo = githubUser === 'lanbridge-dev' && githubRepo === 'lanbridge-share';
   const isAndroidBrowser = /Android/i.test(navigator.userAgent);
@@ -460,15 +486,76 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     return () => window.clearInterval(id);
   }, []);
 
-  // Close Settings drawer with Escape key
+  // Close Settings drawer or File preview modal with Escape key
   useEffect(() => {
-    if (!showSettingsDrawer) return;
+    if (!showSettingsDrawer && !activeFileModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setShowSettingsDrawer(false);
+      if (e.key === 'Escape') {
+        setActiveFileModal(null);
+        setShowSettingsDrawer(false);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showSettingsDrawer]);
+  }, [showSettingsDrawer, activeFileModal]);
+
+  // Warn user if attempting to close browser tab while a file transfer is actively in progress
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const hasSending = outgoing.some((item) => item.status === 'sending');
+      const hasReceiving = history.some((item) => item.status === 'receiving');
+      const transportActive = transportRef.current?.hasActiveTransfers() ?? false;
+      if (hasSending || hasReceiving || transportActive) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [outgoing, history]);
+
+  // Load text preview snippet when opening a text-like file in the File Actions modal
+  useEffect(() => {
+    if (!activeFileModal) {
+      setFilePreviewText(null);
+      return;
+    }
+    const stored = fileStoreRef.current.get(activeFileModal.id);
+    if (!stored) {
+      setFilePreviewText(null);
+      return;
+    }
+    const mime = (stored.mime || activeFileModal.mime || '').toLowerCase();
+    const isTextLike =
+      mime.startsWith('text/') ||
+      mime.includes('json') ||
+      mime.includes('xml') ||
+      /\.(txt|md|json|csv|log|xml|html|css|js|ts|kt|java|py|sh|yml|yaml)$/i.test(stored.name);
+    if (!isTextLike) {
+      setFilePreviewText(null);
+      return;
+    }
+    let cancelled = false;
+    stored.blob
+      .slice(0, 65536)
+      .text()
+      .then((txt) => {
+        if (!cancelled) setFilePreviewText(txt);
+      })
+      .catch(() => {
+        if (!cancelled) setFilePreviewText(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeFileModal]);
+
+  // Clear any floating popups when user enters a chat window
+  useEffect(() => {
+    if (mobileChatOpen || selectedTargetId) {
+      setPopups([]);
+    }
+  }, [mobileChatOpen, selectedTargetId]);
 
   // Manage Screen Wake Lock while devices are connected
   useEffect(() => {
@@ -751,6 +838,19 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     };
 
     const pushRealtimePopup = (senderName: string, kindLabel: string, body: string, peerId?: string | null) => {
+      // Requirement #2: Suppress popups & desktop alerts whenever the chat window is currently open & focused
+      const isChatWindowOpen =
+        document.visibilityState === 'visible' &&
+        document.hasFocus() &&
+        !showSettingsDrawerRef.current &&
+        peersCountRef.current > 0 &&
+        (window.innerWidth >= 1024 || mobileChatOpenRef.current) &&
+        (selectedTargetIdRef.current === null || !peerId || selectedTargetIdRef.current === peerId);
+
+      if (isChatWindowOpen) {
+        return;
+      }
+
       playChime();
       if (
         typeof Notification !== 'undefined' &&
@@ -783,12 +883,13 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
       setSessionExpiresAt(saveOneHourSession(roomId, true));
       const resolvedSender = meta.senderName?.trim() || peerName || 'Connected Device';
       const caption = meta.caption?.trim() || undefined;
+      const mime = meta.mime || 'application/octet-stream';
       incomingBuffersRef.current.set(meta.id, {
         chunks: [],
         name: meta.name || 'received-file',
         caption,
         size: Number(meta.size) || 0,
-        mime: meta.mime || 'application/octet-stream',
+        mime,
         received: 0,
         startedAt: performance.now(),
       });
@@ -798,6 +899,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
           kind: 'file',
           name: meta.name || 'received-file',
           caption,
+          mime,
           size: Number(meta.size) || 0,
           direction: 'received',
           peerId,
@@ -820,19 +922,46 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
       bucket.received += chunkData.byteLength;
       const elapsedSec = Math.max((performance.now() - bucket.startedAt) / 1000, 0.05);
       const speedMbps = bucket.received / (1024 * 1024) / elapsedSec;
-      const progress = bucket.size > 0 ? Math.min(100, Math.round((bucket.received / bucket.size) * 100)) : 100;
+      const progress = bucket.size > 0 ? Math.min(99, Math.round((bucket.received / bucket.size) * 100)) : 99;
       setLiveSpeedMbps(speedMbps);
       setHistory((prev) =>
         prev.map((item) => (item.id === transferId ? { ...item, progress, speedMbps } : item))
       );
     };
 
+    const handleIncomingFail = (transferId: string, reason: string) => {
+      incomingBuffersRef.current.delete(transferId);
+      setHistory((prev) =>
+        prev.map((item) => {
+          if (item.id !== transferId) return item;
+          const failed: HistoryItem = {
+            ...item,
+            status: 'failed',
+            errorMessage: reason,
+          };
+          dbPutTransfer(dbRef.current, failed);
+          return failed;
+        })
+      );
+      onNotify(`Transfer failed: ${reason}`);
+    };
+
     const handleIncomingDone = async (transferId: string) => {
       const bucket = incomingBuffersRef.current.get(transferId);
       incomingBuffersRef.current.delete(transferId);
       if (!bucket) return;
+      if (bucket.size > 0 && bucket.received < bucket.size) {
+        handleIncomingFail(transferId, `Incomplete file (${formatBytes(bucket.received)} / ${formatBytes(bucket.size)})`);
+        return;
+      }
       const blob = new Blob(bucket.chunks as BlobPart[], { type: bucket.mime });
       const blobUrl = URL.createObjectURL(blob);
+      fileStoreRef.current.set(transferId, {
+        blob,
+        url: blobUrl,
+        name: bucket.name,
+        mime: bucket.mime,
+      });
       const savedTo = await saveBlobToPcDestination(blob, blobUrl, bucket.name);
 
       setHistory((prev) =>
@@ -919,6 +1048,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         onIncomingFileDone: (transferId) => {
           void handleIncomingDone(transferId);
         },
+        onIncomingFileFail: handleIncomingFail,
         onIncomingMessage: handleIncomingMessage,
       }
     );
@@ -1011,6 +1141,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     const targetLabel = selectedPeer ? selectedPeer.name : `All Connected (${peers.length})`;
     const targetPeerId = selectedPeer ? selectedPeer.id : null;
 
+    let allOk = true;
     for (let idx = 0; idx < queuedItems.length; idx++) {
       const item = queuedItems[idx];
       const itemCaption = idx === 0 && captionText ? captionText : undefined;
@@ -1018,7 +1149,16 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         prev.map((row) => (row.id === item.id ? { ...row, status: 'sending', progress: 0 } : row))
       );
 
-      const { finalSpeedMbps } = await transportRef.current.sendFile(
+      const fileBlobUrl = URL.createObjectURL(item.file);
+      const fileMime = item.file.type || 'application/octet-stream';
+      fileStoreRef.current.set(item.id, {
+        blob: item.file,
+        url: fileBlobUrl,
+        name: item.file.name,
+        mime: fileMime,
+      });
+
+      const { finalSpeedMbps, ok, error } = await transportRef.current.sendFile(
         item.file,
         item.id,
         targetPeerId,
@@ -1031,28 +1171,119 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         itemCaption
       );
 
+      if (!ok) allOk = false;
       const sentRecord: HistoryItem = {
         id: item.id,
         kind: 'file',
         name: item.file.name,
         caption: itemCaption,
+        mime: fileMime,
         size: item.file.size,
         direction: 'sent',
         peerId: targetPeerId,
         peerName: targetLabel,
-        savedTo: 'Sent',
+        savedTo: ok ? 'Sent' : 'Failed',
         speedMbps: finalSpeedMbps,
-        progress: 100,
-        status: 'completed',
+        progress: ok ? 100 : 0,
+        status: ok ? 'completed' : 'failed',
+        errorMessage: ok ? undefined : error || 'Receiver did not confirm complete file',
         timestamp: Date.now(),
-        blobUrl: null,
+        blobUrl: fileBlobUrl,
       };
       await dbPutTransfer(dbRef.current, sentRecord);
       setHistory((prev) => [sentRecord, ...prev]);
       setOutgoing((prev) => prev.filter((row) => row.id !== item.id));
     }
 
-    onNotify(captionText ? `Files + message sent to ${targetLabel}` : `Files sent to ${targetLabel}`);
+    onNotify(
+      allOk
+        ? captionText
+          ? `Files + message sent to ${targetLabel}`
+          : `Files sent to ${targetLabel}`
+        : `Some files failed to verify on ${targetLabel} — tap the file to Resend`
+    );
+  };
+
+  const handleResendRecord = async (record: HistoryItem, replacementFile?: File) => {
+    if (peers.length === 0 || !transportRef.current) {
+      onNotify('Connect a device first to resend this file');
+      return;
+    }
+    const stored = fileStoreRef.current.get(record.id);
+    let fileToSend: File | null = replacementFile || null;
+    if (!fileToSend && stored) {
+      fileToSend =
+        stored.blob instanceof File
+          ? stored.blob
+          : new File([stored.blob], stored.name || record.name, {
+              type: stored.mime || record.mime || 'application/octet-stream',
+            });
+    }
+    if (!fileToSend) {
+      setResendTargetRecord(record);
+      resendFileInputRef.current?.click();
+      return;
+    }
+
+    const newTransferId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const matchedPeer =
+      (selectedTargetId ? peers.find((p) => p.id === selectedTargetId) : null) ||
+      (record.peerId ? peers.find((p) => p.id === record.peerId) : null) ||
+      peers.find((p) => p.name.toLowerCase() === record.peerName.toLowerCase()) ||
+      null;
+    const targetPeerId = matchedPeer ? matchedPeer.id : null;
+    const targetLabel = matchedPeer ? matchedPeer.name : `All Connected (${peers.length})`;
+
+    const blobUrl = URL.createObjectURL(fileToSend);
+    const mime = fileToSend.type || record.mime || 'application/octet-stream';
+    fileStoreRef.current.set(newTransferId, {
+      blob: fileToSend,
+      url: blobUrl,
+      name: fileToSend.name,
+      mime,
+    });
+
+    setOutgoing((prev) => [
+      ...prev,
+      { id: newTransferId, file: fileToSend!, status: 'sending', progress: 0, speedMbps: 0 },
+    ]);
+    onNotify(`Resending ${fileToSend.name} to ${targetLabel}...`);
+
+    const { finalSpeedMbps, ok, error } = await transportRef.current.sendFile(
+      fileToSend,
+      newTransferId,
+      targetPeerId,
+      (progress, speedMbps) => {
+        setLiveSpeedMbps(speedMbps);
+        setOutgoing((prev) =>
+          prev.map((row) => (row.id === newTransferId ? { ...row, progress, speedMbps } : row))
+        );
+      },
+      record.caption
+    );
+
+    const resentRecord: HistoryItem = {
+      id: newTransferId,
+      kind: 'file',
+      name: fileToSend.name,
+      caption: record.caption,
+      mime,
+      size: fileToSend.size,
+      direction: 'sent',
+      peerId: targetPeerId,
+      peerName: targetLabel,
+      savedTo: ok ? 'Sent' : 'Failed',
+      speedMbps: finalSpeedMbps,
+      progress: ok ? 100 : 0,
+      status: ok ? 'completed' : 'failed',
+      errorMessage: ok ? undefined : error || 'Resend failed',
+      timestamp: Date.now(),
+      blobUrl,
+    };
+    await dbPutTransfer(dbRef.current, resentRecord);
+    setHistory((prev) => [resentRecord, ...prev]);
+    setOutgoing((prev) => prev.filter((row) => row.id !== newTransferId));
+    onNotify(ok ? `Resent ${fileToSend.name} to ${targetLabel}` : `Resend failed: ${error || 'Incomplete transfer'}`);
   };
 
   const handleCopyLink = async () => {
@@ -1735,32 +1966,70 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                         </div>
                       ) : (
                         <>
-                          <div className="mt-1.5 flex items-center justify-between gap-3">
+                          <div
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => {
+                              if (item.status !== 'receiving') setActiveFileModal(item);
+                            }}
+                            onKeyDown={(e) => {
+                              if ((e.key === 'Enter' || e.key === ' ') && item.status !== 'receiving') {
+                                e.preventDefault();
+                                setActiveFileModal(item);
+                              }
+                            }}
+                            title="Tap to open preview or resend file"
+                            className={`mt-1.5 flex items-center justify-between gap-3 rounded-xl border p-2.5 transition-colors ${
+                              item.status === 'receiving'
+                                ? 'border-white/[0.06] bg-white/[0.03]'
+                                : item.status === 'failed'
+                                  ? 'cursor-pointer border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/15'
+                                  : 'cursor-pointer border-white/[0.08] bg-white/[0.04] hover:border-sky-400/40 hover:bg-white/[0.07]'
+                            }`}
+                          >
                             <div className="min-w-0 flex-1">
-                              <div className="break-words text-xs font-bold text-slate-100">
-                                {item.name}
+                              <div className="flex items-center gap-1.5">
+                                {item.status === 'failed' ? (
+                                  <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                                ) : (
+                                  <FileText className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                                )}
+                                <span className="break-words text-xs font-bold text-slate-100">
+                                  {item.name}
+                                </span>
                               </div>
                               <div className="mt-0.5 font-mono text-[11px] text-slate-400 tabular-nums">
                                 {formatBytes(item.size)} ·{' '}
                                 {item.status === 'completed'
                                   ? `${item.speedMbps.toFixed(2)} MB/s`
-                                  : `${item.progress}%`}
+                                  : item.status === 'failed'
+                                    ? 'Transfer incomplete'
+                                    : `${item.progress}%`}
                               </div>
-                              {!isSent && item.status === 'completed' && (
+                              {item.status === 'failed' ? (
+                                <div className="mt-0.5 text-[11px] font-medium text-rose-400">
+                                  {item.errorMessage || 'Failed'} · Tap to resend
+                                </div>
+                              ) : (
                                 <div className="mt-0.5 text-[11px] font-medium text-emerald-400/90">
-                                  Saved to {item.savedTo}
+                                  {!isSent && item.status === 'completed'
+                                    ? `Saved to ${item.savedTo} · Tap to open or resend`
+                                    : item.status === 'completed'
+                                      ? 'Tap to open or resend'
+                                      : 'Receiving...'}
                                 </div>
                               )}
                             </div>
 
-                            {!isSent && item.blobUrl && (
+                            {!isSent && item.blobUrl && item.status === 'completed' && (
                               <a
                                 href={item.blobUrl}
                                 download={item.name}
+                                onClick={(e) => e.stopPropagation()}
                                 className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-400/15 px-2.5 text-[11px] font-semibold text-sky-300 hover:bg-sky-400/25"
                               >
                                 <Download className="h-3.5 w-3.5" />
-                                Save Copy
+                                Save
                               </a>
                             )}
                           </div>
@@ -1771,7 +2040,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                             </div>
                           )}
 
-                          {item.status !== 'completed' && (
+                          {item.status === 'receiving' && (
                             <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
                               <div
                                 className="h-full rounded-full bg-gradient-to-r from-[#6366F1] to-[#38BDF8] transition-all"
@@ -1786,10 +2055,18 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                         <span className="font-mono">{formatTime(item.timestamp)}</span>
                         <span
                           className={`inline-flex items-center gap-1 font-semibold ${
-                            isSent ? 'text-sky-400' : 'text-emerald-400'
+                            item.status === 'failed'
+                              ? 'text-rose-400'
+                              : isSent
+                                ? 'text-sky-400'
+                                : 'text-emerald-400'
                           }`}
                         >
-                          {item.status === 'completed' ? (
+                          {item.status === 'failed' ? (
+                            <>
+                              <AlertCircle className="h-3 w-3" /> Failed
+                            </>
+                          ) : item.status === 'completed' ? (
                             isSent ? (
                               <>
                                 <CheckCheck className="h-3 w-3" /> Sent
@@ -1880,6 +2157,20 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
             onChange={(e) => {
               handleEnqueueFiles(e.target.files);
               e.target.value = '';
+            }}
+          />
+          <input
+            ref={resendFileInputRef}
+            type="file"
+            className="hidden"
+            onChange={(e) => {
+              const picked = e.target.files?.[0];
+              const target = resendTargetRecord;
+              setResendTargetRecord(null);
+              e.target.value = '';
+              if (picked && target) {
+                void handleResendRecord(target, picked);
+              }
             }}
           />
 
@@ -2315,6 +2606,126 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
           ))}
         </div>
       )}
+
+      {/* FILE ACTIONS & IN-APP PREVIEW MODAL (Tap any file -> Open / Preview or Resend) */}
+      {activeFileModal && (() => {
+        const stored = fileStoreRef.current.get(activeFileModal.id);
+        const fileUrl = stored?.url || activeFileModal.blobUrl || null;
+        const mime = (stored?.mime || activeFileModal.mime || '').toLowerCase();
+        const isImg = mime.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(activeFileModal.name);
+        const isVid = mime.startsWith('video/') || /\.(mp4|webm|ogg|mov)$/i.test(activeFileModal.name);
+        const isAud = mime.startsWith('audio/') || /\.(mp3|wav|ogg|m4a|flac)$/i.test(activeFileModal.name);
+        const isPdf = mime === 'application/pdf' || /\.pdf$/i.test(activeFileModal.name);
+
+        return (
+          <div
+            className="fixed inset-0 z-[90] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+            role="dialog"
+            aria-modal="true"
+            aria-label="File Preview and Actions"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setActiveFileModal(null);
+            }}
+          >
+            <div className="flex max-h-[88vh] w-full max-w-[640px] flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0C1220] shadow-2xl">
+              <div className="flex items-center justify-between gap-3 border-b border-white/[0.08] bg-[#111827] px-4 py-3">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <Eye className="h-4 w-4 shrink-0 text-sky-400" />
+                  <div className="min-w-0">
+                    <h3 className="truncate text-sm font-bold text-slate-50">{activeFileModal.name}</h3>
+                    <p className="font-mono text-[11px] text-slate-400">
+                      {formatBytes(activeFileModal.size)} ·{' '}
+                      {activeFileModal.status === 'failed'
+                        ? activeFileModal.errorMessage || 'Transfer incomplete'
+                        : activeFileModal.savedTo}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveFileModal(null)}
+                  aria-label="Close file preview"
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-slate-300 hover:bg-white/[0.1] hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-auto bg-[#070B14] p-4">
+                {fileUrl && isImg ? (
+                  <img
+                    src={fileUrl}
+                    alt={activeFileModal.name}
+                    className="mx-auto max-h-[54vh] rounded-xl object-contain"
+                  />
+                ) : fileUrl && isVid ? (
+                  <video
+                    src={fileUrl}
+                    controls
+                    className="mx-auto max-h-[54vh] w-full rounded-xl bg-black"
+                  />
+                ) : fileUrl && isAud ? (
+                  <div className="py-8 text-center">
+                    <audio src={fileUrl} controls className="mx-auto w-full max-w-md" />
+                  </div>
+                ) : fileUrl && isPdf ? (
+                  <iframe
+                    src={fileUrl}
+                    title={activeFileModal.name}
+                    className="h-[54vh] w-full rounded-xl border border-white/10 bg-white"
+                  />
+                ) : filePreviewText !== null ? (
+                  <pre className="max-h-[54vh] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-white/10 bg-[#0C1220] p-3 font-mono text-xs text-slate-200">
+                    {filePreviewText}
+                  </pre>
+                ) : (
+                  <div className="flex flex-col items-center justify-center py-10 text-center">
+                    <FileText className="h-10 w-10 text-sky-400/80" />
+                    <p className="mt-3 text-sm font-semibold text-slate-100">{activeFileModal.name}</p>
+                    <p className="mt-1 max-w-sm text-xs text-slate-400">
+                      {fileUrl
+                        ? 'Use Save / Open Copy below to open this file on your PC, or tap Resend File to send it again.'
+                        : 'This record is from an earlier browser session. Tap Resend File to pick the file and send it again.'}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 border-t border-white/[0.08] bg-[#111827] px-4 py-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const rec = activeFileModal;
+                    setActiveFileModal(null);
+                    void handleResendRecord(rec);
+                  }}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-400/15 px-3.5 text-xs font-bold text-sky-300 hover:bg-sky-400/25"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Resend File
+                </button>
+                {fileUrl && (
+                  <a
+                    href={fileUrl}
+                    download={activeFileModal.name}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#6366F1] to-[#06B6D4] px-4 text-xs font-bold text-white hover:opacity-95"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Save / Open Copy
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setActiveFileModal(null)}
+                  className="h-9 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3.5 text-xs font-semibold text-slate-300 hover:bg-white/[0.08]"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

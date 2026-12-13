@@ -8,6 +8,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
+import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,7 +59,9 @@ data class TransferRecord(
     val errorMessage: String? = null,
     val timestampMillis: Long = System.currentTimeMillis(),
     val isMessage: Boolean = false,
-    val messageText: String? = null
+    val messageText: String? = null,
+    val fileUri: String? = null,
+    val targetPeerId: String? = null
 )
 
 class SocketTransferManager(
@@ -97,6 +100,28 @@ class SocketTransferManager(
 
     private val _receiveFolderLabel = MutableStateFlow(formatFolderLabel(_receiveFolderUri.value))
     val receiveFolderLabel: StateFlow<String> = _receiveFolderLabel.asStateFlow()
+
+    @Volatile
+    var shouldSuppressNotification: ((peerName: String?) -> Boolean)? = null
+
+    @Volatile
+    var onTransferStateChanged: (() -> Unit)? = null
+
+    fun hasActiveTransfers(): Boolean {
+        return _transfers.value.any { it.status == TransferStatus.IN_PROGRESS }
+    }
+
+    fun activeTransferSummary(): String? {
+        val active = _transfers.value.filter { it.status == TransferStatus.IN_PROGRESS }
+        if (active.isEmpty()) return null
+        val first = active.first()
+        val verb = if (first.direction == TransferDirection.SENT) "Sending" else "Receiving"
+        return if (active.size == 1) {
+            "$verb ${first.fileName} (${first.progressPercent}%)"
+        } else {
+            "$verb ${first.fileName} (${first.progressPercent}%) + ${active.size - 1} more"
+        }
+    }
 
     fun updateLocalDeviceName(newName: String) {
         if (newName.isNotBlank()) {
@@ -174,6 +199,7 @@ class SocketTransferManager(
         var lastUiUpdateMillis: Long,
         internal val sink: BufferedOutputStream,
         internal val displayPath: String,
+        internal val savedUri: String?,
         internal val onComplete: () -> Unit,
         internal val onAbort: () -> Unit
     )
@@ -202,7 +228,7 @@ class SocketTransferManager(
         )
         addOrUpdateRecord(record)
         historyDb.upsertTransfer(record)
-        if (direction == TransferDirection.RECEIVED) {
+        if (direction == TransferDirection.RECEIVED && shouldSuppressNotification?.invoke(peerName) != true) {
             notificationHelper.notifyIncomingMessage(id, peerName, cleaned)
         }
     }
@@ -213,7 +239,8 @@ class SocketTransferManager(
         fileSize: Long,
         mimeType: String,
         peerName: String,
-        caption: String? = null
+        caption: String? = null,
+        targetPeerId: String? = null
     ): ExternalReceiveHandle? {
         return try {
             val safeName = sanitizeFileName(rawFileName)
@@ -229,9 +256,11 @@ class SocketTransferManager(
                     progressPercent = 0,
                     speedMbps = 0.0,
                     status = TransferStatus.IN_PROGRESS,
-                    messageText = caption?.trim()?.takeIf { it.isNotEmpty() }
+                    messageText = caption?.trim()?.takeIf { it.isNotEmpty() },
+                    targetPeerId = targetPeerId
                 )
             )
+            onTransferStateChanged?.invoke()
             val sink = openDownloadSink(safeName, safeMime)
             ExternalReceiveHandle(
                 id = transferId,
@@ -242,6 +271,7 @@ class SocketTransferManager(
                 lastUiUpdateMillis = 0L,
                 sink = BufferedOutputStream(sink.outputStream, CHUNK_SIZE_BYTES),
                 displayPath = sink.displayPath,
+                savedUri = sink.savedUri,
                 onComplete = sink.onComplete,
                 onAbort = sink.onAbort
             )
@@ -269,17 +299,27 @@ class SocketTransferManager(
         }
     }
 
-    fun finishExternalIncoming(handle: ExternalReceiveHandle) {
-        try {
+    fun finishExternalIncoming(handle: ExternalReceiveHandle): Boolean {
+        return try {
             handle.sink.flush()
             handle.sink.close()
+            if (handle.fileSize > 0L && handle.receivedBytes < handle.fileSize) {
+                handle.onAbort()
+                markFailed(
+                    handle.id,
+                    "Incomplete file (${handle.receivedBytes} / ${handle.fileSize} bytes) — tap to resend"
+                )
+                return false
+            }
             handle.onComplete()
             val elapsedSec = ((System.nanoTime() - handle.startedNanos) / 1_000_000_000.0).coerceAtLeast(0.05)
             val finalSpeed = (handle.receivedBytes / (1024.0 * 1024.0)) / elapsedSec
-            markCompleted(handle.id, finalSpeed, handle.displayPath)
+            markCompleted(handle.id, finalSpeed, handle.displayPath, handle.savedUri)
+            true
         } catch (e: Exception) {
-            handle.onAbort()
+            runCatching { handle.onAbort() }
             markFailed(handle.id, e.message ?: "Failed finalizing file")
+            false
         }
     }
 
@@ -295,7 +335,9 @@ class SocketTransferManager(
         fileSize: Long,
         mimeType: String,
         peerName: String,
-        caption: String? = null
+        caption: String? = null,
+        sourceUri: String? = null,
+        targetPeerId: String? = null
     ) {
         addOrUpdateRecord(
             TransferRecord(
@@ -308,9 +350,12 @@ class SocketTransferManager(
                 progressPercent = 0,
                 speedMbps = 0.0,
                 status = TransferStatus.IN_PROGRESS,
-                messageText = caption?.trim()?.takeIf { it.isNotEmpty() }
+                messageText = caption?.trim()?.takeIf { it.isNotEmpty() },
+                fileUri = sourceUri,
+                targetPeerId = targetPeerId
             )
         )
+        onTransferStateChanged?.invoke()
     }
 
     fun recordExternalOutgoingProgress(transferId: String, percent: Int, speedMbps: Double) {
@@ -354,9 +399,12 @@ class SocketTransferManager(
                 direction = TransferDirection.SENT,
                 progressPercent = 0,
                 speedMbps = 0.0,
-                status = TransferStatus.IN_PROGRESS
+                status = TransferStatus.IN_PROGRESS,
+                fileUri = uri.toString(),
+                targetPeerId = target.serviceName
             )
         )
+        onTransferStateChanged?.invoke()
 
         try {
             Socket().use { socket ->
@@ -454,6 +502,7 @@ class SocketTransferManager(
                         status = TransferStatus.IN_PROGRESS
                     )
                 )
+                onTransferStateChanged?.invoke()
 
                 val sink = openDownloadSink(safeFileName, mimeType)
                 val buffer = ByteArray(CHUNK_SIZE_BYTES)
@@ -489,6 +538,9 @@ class SocketTransferManager(
                         }
                         out.flush()
                     }
+                    if (fileSize > 0L && totalReceived < fileSize) {
+                        throw IllegalStateException("Incomplete LAN transfer ($totalReceived / $fileSize bytes)")
+                    }
                     sink.onComplete()
                 } catch (writeErr: Exception) {
                     sink.onAbort()
@@ -497,7 +549,7 @@ class SocketTransferManager(
 
                 val elapsedSec = ((System.nanoTime() - startedNanos) / 1_000_000_000.0).coerceAtLeast(0.05)
                 val finalSpeed = (totalReceived / (1024.0 * 1024.0)) / elapsedSec
-                markCompleted(id, finalSpeed, sink.displayPath)
+                markCompleted(id, finalSpeed, sink.displayPath, sink.savedUri)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error receiving incoming file stream", e)
@@ -508,6 +560,7 @@ class SocketTransferManager(
     private data class DownloadSink(
         val outputStream: OutputStream,
         val displayPath: String,
+        val savedUri: String?,
         val onComplete: () -> Unit,
         val onAbort: () -> Unit
     )
@@ -529,6 +582,7 @@ class SocketTransferManager(
                     return DownloadSink(
                         outputStream = stream,
                         displayPath = "${formatFolderLabel(customTreeUri)}/$uniqueName",
+                        savedUri = createdDoc.uri.toString(),
                         onComplete = {},
                         onAbort = { createdDoc.delete() }
                     )
@@ -556,6 +610,7 @@ class SocketTransferManager(
             DownloadSink(
                 outputStream = stream,
                 displayPath = "Downloads/$SUBDIR_NAME/$fileName",
+                savedUri = itemUri.toString(),
                 onComplete = {
                     val doneValues = ContentValues().apply {
                         put(MediaStore.Downloads.IS_PENDING, 0)
@@ -573,9 +628,17 @@ class SocketTransferManager(
                 if (!exists()) mkdirs()
             }
             val targetFile = deduplicateFile(targetDir, fileName)
+            val providerUri = runCatching {
+                FileProvider.getUriForFile(
+                    appContext,
+                    "${appContext.packageName}.fileprovider",
+                    targetFile
+                ).toString()
+            }.getOrNull() ?: Uri.fromFile(targetFile).toString()
             DownloadSink(
                 outputStream = FileOutputStream(targetFile),
                 displayPath = targetFile.absolutePath,
+                savedUri = providerUri,
                 onComplete = {},
                 onAbort = {
                     if (targetFile.exists()) targetFile.delete()
@@ -680,9 +743,15 @@ class SocketTransferManager(
                 }
             }
         }
+        onTransferStateChanged?.invoke()
     }
 
-    private fun markCompleted(id: String, finalSpeedMbps: Double, savedLocation: String) {
+    private fun markCompleted(
+        id: String,
+        finalSpeedMbps: Double,
+        savedLocation: String,
+        savedUri: String? = null
+    ) {
         var completedRecord: TransferRecord? = null
         _transfers.update { list ->
             list.map { item ->
@@ -691,7 +760,8 @@ class SocketTransferManager(
                         progressPercent = 100,
                         speedMbps = finalSpeedMbps,
                         status = TransferStatus.COMPLETED,
-                        savedLocation = savedLocation
+                        savedLocation = savedLocation,
+                        fileUri = savedUri ?: item.fileUri
                     )
                     completedRecord = done
                     done
@@ -702,8 +772,11 @@ class SocketTransferManager(
         }
         completedRecord?.let { rec ->
             persistRecord(rec)
-            notificationHelper.notifyTransferCompleted(rec)
+            if (shouldSuppressNotification?.invoke(rec.peerName) != true) {
+                notificationHelper.notifyTransferCompleted(rec)
+            }
         }
+        onTransferStateChanged?.invoke()
     }
 
     private fun markFailed(id: String, error: String) {
@@ -723,5 +796,6 @@ class SocketTransferManager(
             }
         }
         failedRecord?.let { persistRecord(it) }
+        onTransferStateChanged?.invoke()
     }
 }

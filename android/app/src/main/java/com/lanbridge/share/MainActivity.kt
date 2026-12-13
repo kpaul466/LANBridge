@@ -1,13 +1,19 @@
 package com.lanbridge.share
 
 import android.Manifest
+import android.content.ContentUris
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.core.content.FileProvider
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -128,9 +134,7 @@ import com.lanbridge.share.ui.theme.TextMuted
 import com.lanbridge.share.ui.theme.TextPrimary
 import com.lanbridge.share.ui.theme.TextSecondary
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -150,7 +154,7 @@ private val TgBlue = Color(0xFF38BDF8)
 private val WaTickBlue = Color(0xFF53BDEB)
 private val WaSubText = Color(0xFF8696A0)
 
-private data class RealtimePopupData(
+internal data class RealtimePopupData(
     val id: String = UUID.randomUUID().toString(),
     val senderName: String,
     val kindLabel: String,
@@ -185,113 +189,45 @@ private data class ChatTarget(
 
 class MainActivity : ComponentActivity() {
 
-    private lateinit var discoveryEngine: LanDiscoveryEngine
-    private lateinit var transferManager: SocketTransferManager
-    private lateinit var updateManager: AppUpdateManager
-    private lateinit var webBridgeEngine: WebBridgeEngine
-    private lateinit var lanHttpServer: LanHttpServer
-
-    private val _pairedRoomCode = MutableStateFlow<String?>(null)
-    private val pairedRoomCode = _pairedRoomCode.asStateFlow()
-
-    private val _stagedShareUris = MutableStateFlow<List<Uri>>(emptyList())
-    private val stagedShareUris = _stagedShareUris.asStateFlow()
-
-    private val _realtimePopup = MutableStateFlow<RealtimePopupData?>(null)
-    private val realtimePopup = _realtimePopup.asStateFlow()
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        discoveryEngine = LanDiscoveryEngine(this)
-        transferManager = SocketTransferManager(this, discoveryEngine.friendlyDeviceName)
-        updateManager = AppUpdateManager(this)
-        webBridgeEngine = WebBridgeEngine(
-            context = this,
-            initialDeviceName = discoveryEngine.friendlyDeviceName,
-            transferManager = transferManager,
-            onUpdatePushReceived = { versionCode, versionName, apkUrl, githubRepo ->
-                updateManager.checkAndPushUpdate(
-                    githubRepo = githubRepo ?: updateManager.getSavedGitHubRepo(),
-                    advertisedVersionCode = versionCode,
-                    advertisedVersionName = versionName,
-                    advertisedApkUrl = apkUrl,
-                    autoDownload = true,
-                    forceRecheck = false
-                )
-            },
-            onIncomingAlert = { senderName, kindLabel, body, peerId ->
-                _realtimePopup.value = RealtimePopupData(
-                    senderName = senderName,
-                    kindLabel = kindLabel,
-                    body = body,
-                    peerId = peerId
-                )
-            }
-        )
-        lanHttpServer = LanHttpServer(
-            context = this,
-            initialDeviceName = discoveryEngine.friendlyDeviceName,
-            transferManager = transferManager,
-            onIncomingAlert = { senderName, kindLabel, body, peerId ->
-                _realtimePopup.value = RealtimePopupData(
-                    senderName = senderName,
-                    kindLabel = kindLabel,
-                    body = body,
-                    peerId = peerId
-                )
-            }
-        )
-        lanHttpServer.start()
-
-        restoreActiveOneHourSessionIfValid()
+        LanBridgeRuntime.onUiAttached(this)
         handleIncomingIntent(intent)
-
-        transferManager.startServer { boundPort ->
-            discoveryEngine.start(boundPort)
-        }
 
         setContent {
             LANBridgeTheme {
                 LanBridgeMessagingApp(
-                    discoveryEngine = discoveryEngine,
-                    transferManager = transferManager,
-                    webBridgeEngine = webBridgeEngine,
-                    lanHttpServer = lanHttpServer,
-                    updateManager = updateManager,
-                    pairedRoomFlow = pairedRoomCode,
-                    stagedUrisFlow = stagedShareUris,
-                    realtimePopupFlow = realtimePopup,
-                    onDismissPopup = { _realtimePopup.value = null },
-                    onUpdateDeviceName = { newName ->
-                        discoveryEngine.updateDeviceName(newName)
-                        val resolved = discoveryEngine.friendlyDeviceName
-                        transferManager.updateLocalDeviceName(resolved)
-                        webBridgeEngine.updateDeviceName(resolved)
-                        lanHttpServer.updateDeviceName(resolved)
-                    },
-                    onPairingScanned = { payload ->
-                        activatePairedSession(payload)
-                    },
-                    onReconnectPairedRoom = {
-                        webBridgeEngine.reconnectActiveRoom()
-                    },
-                    onDisconnectPairedRoom = {
-                        clearSavedSession()
-                        _pairedRoomCode.value = null
-                        webBridgeEngine.disconnect()
-                    },
-                    onAddStagedUris = { added ->
-                        _stagedShareUris.update { existing -> (existing + added).distinct() }
-                    },
-                    onRemoveStagedUri = { uri ->
-                        _stagedShareUris.update { existing -> existing.filterNot { it == uri } }
-                    },
-                    onClearStagedUris = { _stagedShareUris.value = emptyList() }
+                    discoveryEngine = LanBridgeRuntime.discoveryEngine,
+                    transferManager = LanBridgeRuntime.transferManager,
+                    webBridgeEngine = LanBridgeRuntime.webBridgeEngine,
+                    lanHttpServer = LanBridgeRuntime.lanHttpServer,
+                    updateManager = LanBridgeRuntime.updateManager,
+                    pairedRoomFlow = LanBridgeRuntime.pairedRoomCode,
+                    stagedUrisFlow = LanBridgeRuntime.stagedShareUris,
+                    realtimePopupFlow = LanBridgeRuntime.realtimePopup,
+                    onDismissPopup = { LanBridgeRuntime.dismissPopup() },
+                    onUpdateDeviceName = { newName -> LanBridgeRuntime.updateDeviceName(newName) },
+                    onPairingScanned = { payload -> LanBridgeRuntime.activatePairedSession(this, payload) },
+                    onReconnectPairedRoom = { LanBridgeRuntime.webBridgeEngine.reconnectActiveRoom() },
+                    onDisconnectPairedRoom = { LanBridgeRuntime.disconnectPairedRoom(this) },
+                    onAddStagedUris = { added -> LanBridgeRuntime.addStagedUris(added) },
+                    onRemoveStagedUri = { uri -> LanBridgeRuntime.removeStagedUri(uri) },
+                    onClearStagedUris = { LanBridgeRuntime.clearStagedUris() }
                 )
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        LanBridgeRuntime.setAppForeground(true)
+    }
+
+    override fun onStop() {
+        LanBridgeRuntime.setAppForeground(false)
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -302,59 +238,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        lanHttpServer.refreshLanAddress()
-        if (!pairedRoomCode.value.isNullOrBlank()) {
-            webBridgeEngine.reconnectActiveRoom()
+        LanBridgeRuntime.lanHttpServer.refreshLanAddress()
+        if (!LanBridgeRuntime.pairedRoomCode.value.isNullOrBlank()) {
+            LanBridgeRuntime.webBridgeEngine.reconnectActiveRoom()
         }
     }
 
     override fun onDestroy() {
-        lanHttpServer.destroy()
-        webBridgeEngine.destroy()
-        updateManager.destroy()
-        discoveryEngine.destroy()
-        transferManager.destroy()
+        // Do NOT tear down engines while an active transfer is in progress — LanBridgeRuntime
+        // keeps transfers running in LanBridgeSessionService and closes all connections once done.
+        LanBridgeRuntime.onUiDestroyed(isFinishing)
         super.onDestroy()
-    }
-
-    private fun restoreActiveOneHourSessionIfValid() {
-        val prefs = getSharedPreferences("lanbridge_prefs", MODE_PRIVATE)
-        val savedRoom = prefs.getString("paired_room_code", null)
-        val expiresAt = prefs.getLong("paired_room_expires_at", 0L)
-        if (!savedRoom.isNullOrBlank() && System.currentTimeMillis() < expiresAt) {
-            _pairedRoomCode.value = savedRoom
-            webBridgeEngine.connectToRoom(savedRoom)
-            LanBridgeSessionService.startSession(this, savedRoom)
-        }
-    }
-
-    private fun clearSavedSession() {
-        getSharedPreferences("lanbridge_prefs", MODE_PRIVATE)
-            .edit()
-            .remove("paired_room_code")
-            .remove("paired_room_expires_at")
-            .apply()
-    }
-
-    private fun activatePairedSession(payload: ScannedPairingPayload) {
-        val room = payload.roomCode.uppercase()
-        val expiresAt = System.currentTimeMillis() + LanBridgeSessionService.SESSION_DURATION_MS
-        getSharedPreferences("lanbridge_prefs", MODE_PRIVATE)
-            .edit()
-            .putString("paired_room_code", room)
-            .putLong("paired_room_expires_at", expiresAt)
-            .apply()
-        _pairedRoomCode.value = room
-        webBridgeEngine.connectToRoom(room, forceReconnect = true)
-        LanBridgeSessionService.startSession(this, room)
-        updateManager.checkAndPushUpdate(
-            githubRepo = payload.githubRepo ?: updateManager.getSavedGitHubRepo(),
-            advertisedVersionCode = payload.latestVersionCode,
-            advertisedVersionName = payload.latestVersionName,
-            advertisedApkUrl = payload.apkUrl,
-            autoDownload = true,
-            forceRecheck = true
-        )
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -370,7 +264,8 @@ class MainActivity : ComponentActivity() {
                 val latestName = dataUri.getQueryParameter("latestName")?.takeIf { it.isNotBlank() }
                 val apkUrl = dataUri.getQueryParameter("apkUrl")?.takeIf { it.startsWith("https://") }
                     ?: gh?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
-                activatePairedSession(
+                LanBridgeRuntime.activatePairedSession(
+                    this,
                     ScannedPairingPayload(
                         roomCode = room.uppercase(),
                         githubRepo = gh,
@@ -384,7 +279,7 @@ class MainActivity : ComponentActivity() {
 
         val shared = extractSharedUris(intent)
         if (shared.isNotEmpty()) {
-            _stagedShareUris.update { existing -> (existing + shared).distinct() }
+            LanBridgeRuntime.addStagedUris(shared)
         }
     }
 
@@ -468,6 +363,7 @@ private fun LanBridgeMessagingApp(
 
     var activeTab by remember { mutableStateOf(MainTab.CHATS) }
     var activeChatId by remember { mutableStateOf<String?>(null) }
+    var selectedFileRecord by remember { mutableStateOf<TransferRecord?>(null) }
     var showQrScanner by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showRoomCodeDialog by remember { mutableStateOf(false) }
@@ -476,6 +372,11 @@ private fun LanBridgeMessagingApp(
     var roomCodeDraft by remember { mutableStateOf("") }
     var deviceNameDraft by remember(deviceName) { mutableStateOf(deviceName) }
     var historyFilterIndex by remember { mutableIntStateOf(0) } // 0=All, 1=Files, 2=Messages, 3=Received, 4=Sent
+
+    // Sync active chat window state to LanBridgeRuntime so popups/notifications are suppressed when chat is open
+    LaunchedEffect(activeChatId) {
+        LanBridgeRuntime.setActiveChatId(activeChatId)
+    }
 
     val requiredPermissions = remember { buildRequiredRuntimePermissions() }
     var missingPermissions by remember {
@@ -506,6 +407,14 @@ private fun LanBridgeMessagingApp(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
+            uris.forEach { uri ->
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+            }
             onAddStagedUris(uris)
         }
     }
@@ -575,6 +484,60 @@ private fun LanBridgeMessagingApp(
         allTargets.firstOrNull { it.id == activeChatId }
     }
 
+    val resendFileRecord: (TransferRecord) -> Unit = { record ->
+        val fileUri = resolveTransferFileUri(context, record)
+        if (fileUri == null) {
+            Toast.makeText(
+                context,
+                "Original file is no longer accessible on disk. Please attach it again.",
+                Toast.LENGTH_SHORT
+            ).show()
+        } else {
+            val target = activeChatTarget
+                ?: allTargets.firstOrNull { t ->
+                    when (t.kind) {
+                        ChatTargetKind.WEB_PEER ->
+                            (!record.targetPeerId.isNullOrBlank() && t.webPeer?.peerId == record.targetPeerId) ||
+                                t.title.equals(record.peerName, ignoreCase = true)
+                        ChatTargetKind.OFFLINE_LAN ->
+                            record.targetPeerId == "offline-lan" ||
+                                record.peerName.contains("Offline", ignoreCase = true)
+                        ChatTargetKind.NEARBY_LAN ->
+                            (!record.targetPeerId.isNullOrBlank() && t.lanDevice?.serviceName == record.targetPeerId) ||
+                                t.title.equals(record.peerName, ignoreCase = true)
+                    }
+                }
+                ?: allTargets.firstOrNull { it.isOnline }
+                ?: allTargets.firstOrNull()
+
+            if (target == null) {
+                Toast.makeText(context, "No connected device available to resend to.", Toast.LENGTH_SHORT).show()
+            } else {
+                val caption = record.messageText?.takeIf { it.isNotBlank() }
+                when (target.kind) {
+                    ChatTargetKind.WEB_PEER -> {
+                        val peer = target.webPeer
+                        if (peer != null) {
+                            webBridgeEngine.sendFilesToWebPeer(peer.peerId, listOf(fileUri), caption)
+                            Toast.makeText(context, "Resending ${record.fileName} to ${peer.name}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    ChatTargetKind.OFFLINE_LAN -> {
+                        lanHttpServer.shareUrisToOfflinePcs(listOf(fileUri), caption, recordInDb = true)
+                        Toast.makeText(context, "Resending ${record.fileName} over Offline Wi-Fi", Toast.LENGTH_SHORT).show()
+                    }
+                    ChatTargetKind.NEARBY_LAN -> {
+                        val dev = target.lanDevice
+                        if (dev != null) {
+                            transferManager.sendFiles(dev, listOf(fileUri))
+                            Toast.makeText(context, "Resending ${record.fileName} to ${dev.displayName}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     val launchQrScanner = {
         val hasCamera = ContextCompat.checkSelfPermission(
             context,
@@ -614,6 +577,7 @@ private fun LanBridgeMessagingApp(
                 onPickAnyFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
                 onRemoveStagedUri = onRemoveStagedUri,
                 onCopyText = { txt -> clipboard.setText(AnnotatedString(txt)) },
+                onFileClick = { rec -> if (!rec.isMessage) selectedFileRecord = rec },
                 onSendMessageOrFiles = { captionText ->
                     val cleanedCaption = captionText.trim().takeIf { it.isNotEmpty() }
                     when (activeChatTarget.kind) {
@@ -970,7 +934,8 @@ private fun LanBridgeMessagingApp(
                                 items(filteredHistory, key = { it.id }) { record ->
                                     HistoryArchiveRow(
                                         record = record,
-                                        onCopyText = { txt -> clipboard.setText(AnnotatedString(txt)) }
+                                        onCopyText = { txt -> clipboard.setText(AnnotatedString(txt)) },
+                                        onFileClick = { rec -> if (!rec.isMessage) selectedFileRecord = rec }
                                     )
                                 }
                             }
@@ -1191,9 +1156,83 @@ private fun LanBridgeMessagingApp(
             )
         }
 
-        // Floating Real-Time Heads-Up Popup Notification Overlay (WhatsApp / Telegram Style)
+        // File Actions Dialog (Tap on File -> Open File or Resend)
+        selectedFileRecord?.let { rec ->
+            AlertDialog(
+                onDismissRequest = { selectedFileRecord = null },
+                containerColor = WaHeader,
+                title = {
+                    Text(
+                        text = rec.fileName,
+                        color = TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = buildString {
+                                append(formatBytes(rec.fileSize))
+                                append(" · ")
+                                append(
+                                    when (rec.status) {
+                                        TransferStatus.COMPLETED -> rec.savedLocation ?: "Completed"
+                                        TransferStatus.IN_PROGRESS -> "In progress (${rec.progressPercent}%)"
+                                        TransferStatus.FAILED -> rec.errorMessage ?: "Transfer failed"
+                                    }
+                                )
+                            },
+                            fontSize = 13.sp,
+                            color = if (rec.status == TransferStatus.FAILED) RoseError else WaSubText
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Button(
+                            onClick = {
+                                selectedFileRecord = null
+                                openTransferFile(context, rec)
+                            },
+                            enabled = rec.status != TransferStatus.IN_PROGRESS,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = WaAccent,
+                                contentColor = Color(0xFF041C16)
+                            )
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Open File", fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                selectedFileRecord = null
+                                resendFileRecord(rec)
+                            },
+                            enabled = rec.status != TransferStatus.IN_PROGRESS,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, tint = TgBlue, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Resend File", color = TgBlue, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { selectedFileRecord = null }) {
+                        Text("Close", color = WaSubText)
+                    }
+                }
+            )
+        }
+
+        // Floating Real-Time Heads-Up Popup Notification Overlay (Suppressed when any chat window is open)
         AnimatedVisibility(
-            visible = activePopup != null,
+            visible = activePopup != null && activeChatTarget == null,
             enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
             exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(),
             modifier = Modifier
@@ -1477,6 +1516,7 @@ private fun WhatsAppChatConversationScreen(
     onPickAnyFiles: () -> Unit,
     onRemoveStagedUri: (Uri) -> Unit,
     onCopyText: (String) -> Unit,
+    onFileClick: (TransferRecord) -> Unit,
     onSendMessageOrFiles: (String) -> Unit
 ) {
     var messageDraft by remember { mutableStateOf("") }
@@ -1632,7 +1672,8 @@ private fun WhatsAppChatConversationScreen(
                 items(threadItems, key = { it.id }) { record ->
                     WhatsAppMessageBubble(
                         record = record,
-                        onCopyText = onCopyText
+                        onCopyText = onCopyText,
+                        onFileClick = onFileClick
                     )
                 }
             }
@@ -1815,7 +1856,8 @@ private fun WhatsAppChatConversationScreen(
 @Composable
 private fun WhatsAppMessageBubble(
     record: TransferRecord,
-    onCopyText: (String) -> Unit
+    onCopyText: (String) -> Unit,
+    onFileClick: (TransferRecord) -> Unit
 ) {
     val isOutgoing = record.direction == TransferDirection.SENT
     val bubbleColor = if (isOutgoing) WaOutgoingBubble else WaIncomingBubble
@@ -1849,12 +1891,15 @@ private fun WhatsAppMessageBubble(
                 }
 
                 if (!record.isMessage) {
-                    // File Attachment Card inside Chat Bubble
+                    // File Attachment Card inside Chat Bubble (Tap to open or resend)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
                             .background(fileBoxColor)
+                            .clickable(enabled = record.status != TransferStatus.IN_PROGRESS) {
+                                onFileClick(record)
+                            }
                             .padding(10.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1891,9 +1936,9 @@ private fun WhatsAppMessageBubble(
                                         TransferStatus.IN_PROGRESS ->
                                             "${record.progressPercent}% · ${formatBytes(record.fileSize)} · ${String.format(Locale.US, "%.1f", record.speedMbps)} MB/s"
                                         TransferStatus.FAILED ->
-                                            record.errorMessage ?: "Transfer failed"
+                                            "${record.errorMessage ?: "Transfer failed"} · Tap to resend"
                                         TransferStatus.COMPLETED ->
-                                            "${formatBytes(record.fileSize)} · ${record.savedLocation ?: "Completed"}"
+                                            "${formatBytes(record.fileSize)} · ${record.savedLocation ?: "Completed"} · Tap to open/resend"
                                     },
                                     fontSize = 11.sp,
                                     color = if (record.status == TransferStatus.FAILED) RoseError else TextSecondary,
@@ -2259,12 +2304,20 @@ private fun SettingsActionRow(
 @Composable
 private fun HistoryArchiveRow(
     record: TransferRecord,
-    onCopyText: (String) -> Unit
+    onCopyText: (String) -> Unit,
+    onFileClick: (TransferRecord) -> Unit
 ) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .border(0.5.dp, WaCardBorder, RoundedCornerShape(14.dp)),
+            .border(0.5.dp, WaCardBorder, RoundedCornerShape(14.dp))
+            .then(
+                if (!record.isMessage && record.status != TransferStatus.IN_PROGRESS) {
+                    Modifier.clickable { onFileClick(record) }
+                } else {
+                    Modifier
+                }
+            ),
         shape = RoundedCornerShape(14.dp),
         color = WaSurface
     ) {
@@ -2662,3 +2715,84 @@ private fun formatBytes(bytes: Long): String {
     val value = bytes / Math.pow(1024.0, digitGroups.toDouble())
     return String.format(Locale.US, "%.1f %s", value, units[digitGroups])
 }
+
+private fun resolveTransferFileUri(context: android.content.Context, record: TransferRecord): Uri? {
+    val stored = record.fileUri?.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
+    if (stored != null) {
+        val readable = runCatching {
+            context.contentResolver.openAssetFileDescriptor(stored, "r")?.use { true } ?: false
+        }.getOrDefault(false)
+        if (readable) return stored
+    }
+
+    // Fallback: look up received file in MediaStore Downloads/LANBridge on Android 10+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        runCatching {
+            val projection = arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME)
+            val selection = "${MediaStore.Downloads.DISPLAY_NAME} = ?"
+            context.contentResolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                arrayOf(record.fileName),
+                "${MediaStore.Downloads.DATE_MODIFIED} DESC"
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID))
+                    return ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                }
+            }
+        }
+    } else {
+        // Fallback: legacy Download/LANBridge directory via FileProvider
+        @Suppress("DEPRECATION")
+        val legacyFile = File(
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "LANBridge"),
+            record.fileName
+        )
+        if (legacyFile.exists()) {
+            return runCatching {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", legacyFile)
+            }.getOrNull()
+        }
+    }
+    return null
+}
+
+private fun resolveMimeType(context: android.content.Context, uri: Uri, record: TransferRecord): String {
+    record.mimeType?.takeIf { it.isNotBlank() && it != "*/*" && it != "application/octet-stream" }?.let { return it }
+    context.contentResolver.getType(uri)?.takeIf { it.isNotBlank() && it != "application/octet-stream" }?.let { return it }
+    val ext = record.fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    if (ext.isNotEmpty()) {
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
+    }
+    return "*/*"
+}
+
+private fun openTransferFile(context: android.content.Context, record: TransferRecord) {
+    val uri = resolveTransferFileUri(context, record)
+    if (uri == null) {
+        Toast.makeText(
+            context,
+            "File not found on device. Tap Resend if you still have a copy.",
+            Toast.LENGTH_SHORT
+        ).show()
+        return
+    }
+    val mime = resolveMimeType(context, uri, record)
+    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, mime)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    val opened = runCatching {
+        context.startActivity(Intent.createChooser(viewIntent, "Open ${record.fileName}").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        })
+        true
+    }.getOrDefault(false)
+
+    if (!opened) {
+        Toast.makeText(context, "No installed app can open this file type.", Toast.LENGTH_SHORT).show()
+    }
+}
+

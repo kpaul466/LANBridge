@@ -28,6 +28,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedReader
@@ -35,10 +36,12 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStreamReader
 import java.util.Collections
+import java.util.TreeMap
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 data class WebPeerDevice(
     val peerId: String,
@@ -75,8 +78,12 @@ class WebBridgeEngine(
 ) {
     companion object {
         private const val TAG = "WebBridgeEngine"
-        private const val MQTT_CHUNK_BYTES = 24 * 1024
+        private const val MQTT_CHUNK_BYTES = 16 * 1024 // 16 KB raw (~21.8 KB b64) — safely under all public MQTT broker limits
         private const val HTTPS_FALLBACK_CHUNK_BYTES = 2048
+        private const val WINDOW_CHUNKS = 16 // 256 KB sliding window before waiting for receiver ACK
+        private const val MAX_WS_QUEUE_BYTES = 256L * 1024L
+        private const val MAX_RECOVERY_ROUNDS = 6
+        private const val INCOMING_IDLE_TIMEOUT_MS = 28_000L
         private val PLAIN_TEXT = "text/plain; charset=utf-8".toMediaType()
 
         // Identical broker list shared with docs/app.js and src/utils/lanBridgeTransport.ts
@@ -85,6 +92,42 @@ class WebBridgeEngine(
             MqttBrokerSpec("emqx-8084", "wss://broker.emqx.io:8084/mqtt", null, null),
             MqttBrokerSpec("hivemq-8884", "wss://broker.hivemq.com:8884/mqtt", null, null)
         )
+    }
+
+    private class IncomingFileSession(
+        val id: String,
+        val peerId: String,
+        val senderName: String,
+        val fileName: String,
+        val caption: String?,
+        var expectedSize: Long,
+        var totalChunks: Int,
+        val handle: SocketTransferManager.ExternalReceiveHandle,
+        var nextExpectedSeq: Int = 0,
+        val pendingChunks: TreeMap<Int, ByteArray> = TreeMap(),
+        var doneReceived: Boolean = false,
+        var lastActivityMs: Long = System.currentTimeMillis(),
+        var chunksSinceLastAck: Int = 0,
+        var watchdogJob: Job? = null
+    )
+
+    private class PeerAckState(
+        @Volatile var ackSeq: Int = -1,
+        @Volatile var receivedAnyAck: Boolean = false,
+        @Volatile var done: Boolean = false,
+        @Volatile var failedReason: String? = null,
+        @Volatile var missingSeqs: List<Int> = emptyList(),
+        @Volatile var ackSignalCounter: Int = 0,
+        @Volatile var lastAckMs: Long = System.currentTimeMillis()
+    )
+
+    private class OutgoingTransferState(
+        val targets: List<String>,
+        val peerAcks: ConcurrentHashMap<String, PeerAckState> = ConcurrentHashMap()
+    ) {
+        init {
+            targets.forEach { peerAcks[it] = PeerAckState() }
+        }
     }
 
     private inner class BrokerConnection(val spec: MqttBrokerSpec) {
@@ -141,9 +184,17 @@ class WebBridgeEngine(
 
     private val brokerConnections = mutableListOf<BrokerConnection>()
     private val peersMap = ConcurrentHashMap<String, WebPeerDevice>()
-    private val incomingHandles = ConcurrentHashMap<String, SocketTransferManager.ExternalReceiveHandle>()
-    private val incomingMetaInfo = ConcurrentHashMap<String, Triple<String, String, String?>>()
+    private val incomingSessions = ConcurrentHashMap<String, IncomingFileSession>()
+    private val outgoingTransfers = ConcurrentHashMap<String, OutgoingTransferState>()
+    private val activeOutgoingCount = AtomicInteger(0)
     private val seenMsgIds = Collections.synchronizedSet(LinkedHashSet<String>())
+
+    @Volatile
+    var onTransferStateChanged: (() -> Unit)? = null
+
+    fun hasActiveTransfers(): Boolean {
+        return activeOutgoingCount.get() > 0 || incomingSessions.isNotEmpty()
+    }
 
     private var ntfyStreamJob: Job? = null
     private var heartbeatJob: Job? = null
@@ -295,11 +346,12 @@ class WebBridgeEngine(
     }
 
     fun destroy() {
-        incomingHandles.values.forEach { handle ->
-            transferManager.failExternalIncoming(handle, "Bridge closed")
+        incomingSessions.values.forEach { session ->
+            session.watchdogJob?.cancel()
+            transferManager.failExternalIncoming(session.handle, "Bridge closed")
         }
-        incomingHandles.clear()
-        incomingMetaInfo.clear()
+        incomingSessions.clear()
+        outgoingTransfers.clear()
         synchronized(this) {
             teardownConnectionsLocked(sendLeave = true)
             activeRoomId = null
@@ -585,10 +637,12 @@ class WebBridgeEngine(
         val target = if (!msg.isNull("target")) msg.optString("target", "") else ""
         if (target.isNotBlank() && target != clientId) return
 
-        val mid = msg.optString("mid", "")
-        if (mid.isNotBlank() && isDuplicateMsg(mid)) return
-
         val type = msg.optString("type", "")
+        val mid = msg.optString("mid", "")
+        // File chunks are deduplicated per-transfer by sequence index so large files (>1000 chunks)
+        // NEVER get corrupted by seenMsgIds wrap-around!
+        if (type != "file-chunk" && mid.isNotBlank() && isDuplicateMsg(mid)) return
+
         when (type) {
             "hello", "hello-ack" -> {
                 val incomingKey = msg.optString("deviceKey", "").trim().takeIf { it.isNotBlank() }
@@ -656,18 +710,39 @@ class WebBridgeEngine(
                 val id = meta.optString("id", "")
                 if (id.isBlank()) return
                 val name = meta.optString("name", "received-file")
-                val size = meta.optLong("size", 0L)
+                val size = meta.optLong("size", 0L).coerceAtLeast(0L)
                 val mime = meta.optString("mime", "application/octet-stream")
+                val totalChunks = meta.optInt("totalChunks", -1)
                 val caption = meta.optString("caption", "").trim().takeIf { it.isNotEmpty() }
                 val sender = meta.optString("senderName", "").trim()
                     .ifBlank { peersMap[peerId]?.name ?: "PC Browser" }
                 touchPeer(peerId, sender)
 
                 incomingWriteScope.launch {
-                    val handle = transferManager.beginExternalIncoming(id, name, size, mime, sender, caption)
+                    if (incomingSessions.containsKey(id)) return@launch
+                    val handle = transferManager.beginExternalIncoming(
+                        transferId = id,
+                        rawFileName = name,
+                        fileSize = size,
+                        mimeType = mime,
+                        peerName = sender,
+                        caption = caption,
+                        targetPeerId = peerId
+                    )
                     if (handle != null) {
-                        incomingHandles[id] = handle
-                        incomingMetaInfo[id] = Triple(sender, name, caption)
+                        val session = IncomingFileSession(
+                            id = id,
+                            peerId = peerId,
+                            senderName = sender,
+                            fileName = name,
+                            caption = caption,
+                            expectedSize = size,
+                            totalChunks = totalChunks,
+                            handle = handle
+                        )
+                        incomingSessions[id] = session
+                        armIncomingWatchdog(session)
+                        onTransferStateChanged?.invoke()
                     }
                 }
             }
@@ -675,33 +750,97 @@ class WebBridgeEngine(
                 val id = msg.optString("id", "")
                 val b64 = msg.optString("b64", "")
                 if (id.isBlank() || b64.isBlank()) return
+                val seq = msg.optInt("seq", -1)
+                val total = msg.optInt("total", -1)
                 touchPeer(peerId, null)
 
                 incomingWriteScope.launch {
-                    val handle = incomingHandles[id] ?: return@launch
+                    val session = incomingSessions[id] ?: return@launch
+                    session.lastActivityMs = System.currentTimeMillis()
+                    if (total > 0 && session.totalChunks <= 0) {
+                        session.totalChunks = total
+                    }
                     try {
-                        val bytes = Base64.decode(b64, Base64.DEFAULT)
-                        transferManager.writeExternalIncomingChunk(handle, bytes)
+                        if (seq >= 0) {
+                            // Strictly ordered + duplicate-free indexed chunk handling
+                            if (seq < session.nextExpectedSeq || session.pendingChunks.containsKey(seq)) {
+                                return@launch
+                            }
+                            val bytes = Base64.decode(b64, Base64.DEFAULT)
+                            if (seq == session.nextExpectedSeq) {
+                                transferManager.writeExternalIncomingChunk(session.handle, bytes)
+                                session.nextExpectedSeq++
+                                session.chunksSinceLastAck++
+                                drainOrderedChunks(session)
+                            } else {
+                                session.pendingChunks[seq] = bytes
+                                // If gap grew large, proactively ask sender for missing chunks
+                                if (session.pendingChunks.size >= 8 && session.pendingChunks.size % 8 == 0) {
+                                    sendFileAck(session, done = false, includeNtfy = false)
+                                }
+                            }
+                        } else {
+                            // Legacy sender without seq index
+                            if (mid.isNotBlank() && isDuplicateMsg(mid)) return@launch
+                            val bytes = Base64.decode(b64, Base64.DEFAULT)
+                            transferManager.writeExternalIncomingChunk(session.handle, bytes)
+                            session.nextExpectedSeq++
+                            session.chunksSinceLastAck++
+                        }
+
+                        if (session.doneReceived) {
+                            tryFinalizeIncomingSession(session)
+                        } else if (session.chunksSinceLastAck >= WINDOW_CHUNKS) {
+                            session.chunksSinceLastAck = 0
+                            sendFileAck(session, done = false, includeNtfy = false)
+                        }
                     } catch (e: Exception) {
-                        incomingHandles.remove(id)
-                        incomingMetaInfo.remove(id)
-                        transferManager.failExternalIncoming(handle, e.message ?: "Chunk decode failed")
+                        abortIncomingSession(session, e.message ?: "Chunk decode failed")
                     }
                 }
             }
             "file-done" -> {
                 val id = msg.optString("id", "")
                 if (id.isBlank()) return
+                val doneTotalChunks = msg.optInt("totalChunks", -1)
+                val doneSize = msg.optLong("size", -1L)
                 incomingWriteScope.launch {
-                    val handle = incomingHandles.remove(id) ?: return@launch
-                    val info = incomingMetaInfo.remove(id)
-                    transferManager.finishExternalIncoming(handle)
-                    if (info != null) {
-                        val (sender, fileName, caption) = info
-                        val body = if (!caption.isNullOrBlank()) "$fileName\n\"$caption\"" else fileName
-                        onIncomingAlert(sender, "File Received", body, peerId)
+                    val session = incomingSessions[id] ?: return@launch
+                    session.lastActivityMs = System.currentTimeMillis()
+                    if (doneTotalChunks > 0) session.totalChunks = doneTotalChunks
+                    if (doneSize >= 0L) session.expectedSize = doneSize
+                    session.doneReceived = true
+                    drainOrderedChunks(session)
+                    if (!tryFinalizeIncomingSession(session)) {
+                        // Missing chunks detected! Immediately request ONLY missing sequence indices
+                        sendFileAck(session, done = false, includeNtfy = true)
                     }
                 }
+            }
+            "file-ack" -> {
+                val id = msg.optString("id", "")
+                if (id.isBlank()) return
+                touchPeer(peerId, null)
+                val outState = outgoingTransfers[id] ?: return
+                val peerAck = outState.peerAcks[peerId] ?: return
+                val ackSeq = msg.optInt("ackSeq", -1)
+                val isDone = msg.optBoolean("done", false)
+                val errMsg = msg.optString("error", "").takeIf { it.isNotBlank() }
+                val missingArr = msg.optJSONArray("missing")
+                val missingList = mutableListOf<Int>()
+                if (missingArr != null) {
+                    for (i in 0 until missingArr.length()) {
+                        val s = missingArr.optInt(i, -1)
+                        if (s >= 0) missingList.add(s)
+                    }
+                }
+                if (ackSeq > peerAck.ackSeq) peerAck.ackSeq = ackSeq
+                peerAck.receivedAnyAck = true
+                peerAck.missingSeqs = missingList
+                if (isDone) peerAck.done = true
+                if (errMsg != null) peerAck.failedReason = errMsg
+                peerAck.lastAckMs = System.currentTimeMillis()
+                peerAck.ackSignalCounter++
             }
             "app-update" -> {
                 val payload = msg.optJSONObject("payload") ?: return
@@ -713,6 +852,126 @@ class WebBridgeEngine(
                     onUpdatePushReceived(vCode, vName, apkUrl, ghRepo)
                 }
             }
+        }
+    }
+
+    private fun drainOrderedChunks(session: IncomingFileSession) {
+        while (true) {
+            val nextBytes = session.pendingChunks.remove(session.nextExpectedSeq) ?: break
+            transferManager.writeExternalIncomingChunk(session.handle, nextBytes)
+            session.nextExpectedSeq++
+            session.chunksSinceLastAck++
+        }
+    }
+
+    private fun computeMissingSeqs(session: IncomingFileSession, limit: Int = 48): List<Int> {
+        val total = session.totalChunks
+        if (total <= 0) return emptyList()
+        val missing = mutableListOf<Int>()
+        var seq = session.nextExpectedSeq
+        while (seq < total && missing.size < limit) {
+            if (!session.pendingChunks.containsKey(seq)) {
+                missing.add(seq)
+            }
+            seq++
+        }
+        return missing
+    }
+
+    private fun isIncomingSessionComplete(session: IncomingFileSession): Boolean {
+        val byChunks = session.totalChunks > 0 && session.nextExpectedSeq >= session.totalChunks
+        val byBytes = session.expectedSize == 0L || session.handle.receivedBytes >= session.expectedSize
+        return if (session.totalChunks > 0) {
+            byChunks && byBytes
+        } else {
+            byBytes
+        }
+    }
+
+    private fun tryFinalizeIncomingSession(session: IncomingFileSession): Boolean {
+        if (!isIncomingSessionComplete(session)) return false
+        if (incomingSessions.remove(session.id) == null) return true
+        session.watchdogJob?.cancel()
+        val ok = transferManager.finishExternalIncoming(session.handle)
+        sendFileAck(
+            session,
+            done = ok,
+            includeNtfy = true,
+            errorReason = if (ok) null else "Failed saving received file"
+        )
+        if (ok) {
+            val body = if (!session.caption.isNullOrBlank()) {
+                "${session.fileName}\n\"${session.caption}\""
+            } else {
+                session.fileName
+            }
+            onIncomingAlert(session.senderName, "File Received", body, session.peerId)
+        }
+        onTransferStateChanged?.invoke()
+        return true
+    }
+
+    private fun abortIncomingSession(session: IncomingFileSession, reason: String) {
+        if (incomingSessions.remove(session.id) == null) return
+        session.watchdogJob?.cancel()
+        session.pendingChunks.clear()
+        transferManager.failExternalIncoming(session.handle, reason)
+        sendFileAck(session, done = false, includeNtfy = true, errorReason = reason)
+        onTransferStateChanged?.invoke()
+    }
+
+    private fun armIncomingWatchdog(session: IncomingFileSession) {
+        session.watchdogJob?.cancel()
+        session.watchdogJob = ioScope.launch {
+            while (isActive && incomingSessions[session.id] === session) {
+                delay(4_000)
+                val idleMs = System.currentTimeMillis() - session.lastActivityMs
+                if (idleMs >= INCOMING_IDLE_TIMEOUT_MS) {
+                    incomingWriteScope.launch {
+                        if (incomingSessions[session.id] === session) {
+                            abortIncomingSession(
+                                session,
+                                "Incomplete file (${session.handle.receivedBytes}/${session.expectedSize} B) — tap to resend"
+                            )
+                        }
+                    }
+                    break
+                } else if (session.doneReceived && idleMs >= 3_500L) {
+                    incomingWriteScope.launch {
+                        if (incomingSessions[session.id] === session) {
+                            sendFileAck(session, done = false, includeNtfy = true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun sendFileAck(
+        session: IncomingFileSession,
+        done: Boolean,
+        includeNtfy: Boolean,
+        errorReason: String? = null
+    ) {
+        val missing = if (done) emptyList() else computeMissingSeqs(session)
+        val payload = JSONObject().apply {
+            put("type", "file-ack")
+            put("target", session.peerId)
+            put("id", session.id)
+            put("ackSeq", session.nextExpectedSeq - 1)
+            put("receivedBytes", session.handle.receivedBytes)
+            put("done", done)
+            if (missing.isNotEmpty()) {
+                put("missing", JSONArray(missing))
+            }
+            if (!errorReason.isNullOrBlank()) {
+                put("error", errorReason)
+            }
+        }
+        if (includeNtfy || done || missing.isNotEmpty() || errorReason != null) {
+            publishSignal(payload, includeNtfy = includeNtfy)
+        } else {
+            publishOnSingleBroker(payload, preferredBrokerIndex = 0, fallbackToNtfy = false)
         }
     }
 
@@ -837,6 +1096,70 @@ class WebBridgeEngine(
         }
     }
 
+    private fun pickReadyBroker(preferredIndex: Int = 0): BrokerConnection? {
+        val ready = synchronized(this) { brokerConnections.filter { it.subscribed && it.ws != null } }
+        if (ready.isEmpty()) return null
+        return ready[preferredIndex.mod(ready.size)]
+    }
+
+    private fun publishOnSingleBroker(
+        body: JSONObject,
+        preferredBrokerIndex: Int,
+        fallbackToNtfy: Boolean
+    ): Boolean {
+        val topic = activeTopic ?: return false
+        body.put("from", clientId)
+        body.put("mid", "${clientId.takeLast(5)}-${System.currentTimeMillis().toString(36)}-${UUID.randomUUID().toString().take(4)}")
+        val jsonText = body.toString()
+        val conn = pickReadyBroker(preferredBrokerIndex)
+        if (conn != null) {
+            val ws = conn.ws
+            if (ws != null) {
+                val packet = buildMqttPublish(topic, jsonText, retain = false).toByteString()
+                return ws.send(packet)
+            }
+        }
+        if (fallbackToNtfy) {
+            postToNtfy(jsonText)
+            return true
+        }
+        return false
+    }
+
+    private suspend fun waitForBrokerQueueDrain(preferredBrokerIndex: Int) {
+        val start = System.currentTimeMillis()
+        while (System.currentTimeMillis() - start < 15_000L) {
+            val ws = pickReadyBroker(preferredBrokerIndex)?.ws ?: return
+            if (ws.queueSize() < MAX_WS_QUEUE_BYTES) return
+            delay(18)
+        }
+    }
+
+    private fun readChunkAtSeq(uri: Uri, seq: Int, chunkSize: Int): ByteArray? {
+        val offset = seq.toLong() * chunkSize.toLong()
+        appContext.contentResolver.openInputStream(uri)?.use { stream ->
+            var skipped = 0L
+            while (skipped < offset) {
+                val step = stream.skip(offset - skipped)
+                if (step > 0L) {
+                    skipped += step
+                } else {
+                    if (stream.read() == -1) return null
+                    skipped++
+                }
+            }
+            val buf = ByteArray(chunkSize)
+            var readTotal = 0
+            while (readTotal < chunkSize) {
+                val r = stream.read(buf, readTotal, chunkSize - readTotal)
+                if (r == -1) break
+                readTotal += r
+            }
+            return if (readTotal > 0) buf.copyOf(readTotal) else null
+        }
+        return null
+    }
+
     private suspend fun streamUriOverBridge(
         targetPeerId: String?,
         peerLabel: String,
@@ -861,22 +1184,50 @@ class WebBridgeEngine(
                 if (sIdx >= 0 && !cursor.isNull(sIdx)) fileSize = cursor.getLong(sIdx)
             }
         }
+        if (fileSize <= 0L) {
+            runCatching {
+                appContext.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.length > 0L) fileSize = afd.length
+                }
+            }
+        }
 
         val transferId = UUID.randomUUID().toString()
-        transferManager.recordExternalOutgoingStart(transferId, fileName, fileSize, mimeType, peerLabel, caption)
+        activeOutgoingCount.incrementAndGet()
+        transferManager.recordExternalOutgoingStart(
+            transferId = transferId,
+            fileName = fileName,
+            fileSize = fileSize,
+            mimeType = mimeType,
+            peerName = peerLabel,
+            caption = caption,
+            sourceUri = uri.toString(),
+            targetPeerId = targetPeerId
+        )
 
+        var outState: OutgoingTransferState? = null
         try {
             val targets = if (targetPeerId != null) listOf(targetPeerId) else peersMap.keys.toList()
             if (targets.isEmpty()) throw IllegalStateException("No connected browser")
 
             val useHttpsFallbackOnly = !hasReadyMqttRelay()
             val chunkBytesSize = if (useHttpsFallbackOnly) HTTPS_FALLBACK_CHUNK_BYTES else MQTT_CHUNK_BYTES
+            val totalChunks = if (fileSize > 0L) {
+                ((fileSize + chunkBytesSize - 1L) / chunkBytesSize).toInt().coerceAtLeast(1)
+            } else {
+                0
+            }
+
+            outState = OutgoingTransferState(targets)
+            outgoingTransfers[transferId] = outState
 
             val metaObj = JSONObject().apply {
                 put("id", transferId)
                 put("name", fileName)
                 put("size", fileSize)
                 put("mime", mimeType)
+                put("chunkSize", chunkBytesSize)
+                if (totalChunks > 0) put("totalChunks", totalChunks)
                 put("senderName", localDeviceName)
                 if (!caption.isNullOrBlank()) put("caption", caption)
             }
@@ -890,50 +1241,187 @@ class WebBridgeEngine(
                     includeNtfy = true
                 )
             }
+            // Brief settle so receiver creates the file session before chunk 0 arrives
+            delay(120)
 
             val inputStream = appContext.contentResolver.openInputStream(uri)
                 ?: throw IllegalStateException("Cannot open selected file")
 
             val buffer = ByteArray(chunkBytesSize)
             var sentBytes = 0L
+            var seq = 0
+            var brokerIndex = 0
             val startedNanos = System.nanoTime()
 
             BufferedInputStream(inputStream, chunkBytesSize).use { stream ->
                 while (true) {
-                    val read = stream.read(buffer)
-                    if (read == -1) break
-                    val b64 = Base64.encodeToString(buffer, 0, read, Base64.NO_WRAP)
-                    targets.forEach { tid ->
-                        publishSignal(
+                    var readTotal = 0
+                    while (readTotal < chunkBytesSize) {
+                        val r = stream.read(buffer, readTotal, chunkBytesSize - readTotal)
+                        if (r == -1) break
+                        readTotal += r
+                    }
+                    if (readTotal == 0) break
+
+                    val b64 = Base64.encodeToString(buffer, 0, readTotal, Base64.NO_WRAP)
+                    waitForBrokerQueueDrain(brokerIndex)
+
+                    for (tid in targets) {
+                        val sentOk = publishOnSingleBroker(
                             JSONObject().apply {
                                 put("type", "file-chunk")
                                 put("target", tid)
                                 put("id", transferId)
+                                put("seq", seq)
+                                if (totalChunks > 0) put("total", totalChunks)
                                 put("b64", b64)
                             },
-                            includeNtfy = useHttpsFallbackOnly
+                            preferredBrokerIndex = brokerIndex,
+                            fallbackToNtfy = useHttpsFallbackOnly
                         )
+                        if (!sentOk) {
+                            brokerIndex++
+                            publishOnSingleBroker(
+                                JSONObject().apply {
+                                    put("type", "file-chunk")
+                                    put("target", tid)
+                                    put("id", transferId)
+                                    put("seq", seq)
+                                    if (totalChunks > 0) put("total", totalChunks)
+                                    put("b64", b64)
+                                },
+                                preferredBrokerIndex = brokerIndex,
+                                fallbackToNtfy = true
+                            )
+                        }
                     }
 
-                    sentBytes += read
+                    sentBytes += readTotal
+                    val currentSeq = seq
+                    seq++
+
                     val elapsedSec = ((System.nanoTime() - startedNanos) / 1_000_000_000.0).coerceAtLeast(0.05)
                     val speedMbps = (sentBytes / (1024.0 * 1024.0)) / elapsedSec
-                    val pct = if (fileSize > 0L) ((sentBytes * 100) / fileSize).toInt().coerceIn(0, 100) else 100
+                    val pct = if (fileSize > 0L) ((sentBytes * 99) / fileSize).toInt().coerceIn(0, 99) else 99
                     transferManager.recordExternalOutgoingProgress(transferId, pct, speedMbps)
 
-                    delay(if (useHttpsFallbackOnly) 45 else 18)
+                    // Sliding-window flow control every WINDOW_CHUNKS chunks
+                    if (seq % WINDOW_CHUNKS == 0) {
+                        waitForBrokerQueueDrain(brokerIndex)
+                        val anySupportsAck = outState.peerAcks.values.any { it.receivedAnyAck }
+                        if (anySupportsAck) {
+                            val waitStart = System.currentTimeMillis()
+                            while (System.currentTimeMillis() - waitStart < 3_000L) {
+                                val minAck = outState.peerAcks.values.minOf { it.ackSeq }
+                                if (currentSeq - minAck <= WINDOW_CHUNKS * 2) break
+                                delay(35)
+                            }
+                        } else {
+                            delay(if (useHttpsFallbackOnly) 60 else 30)
+                        }
+                    } else {
+                        delay(if (useHttpsFallbackOnly) 45 else 14)
+                    }
                 }
             }
 
-            targets.forEach { tid ->
-                publishSignal(
-                    JSONObject().apply {
-                        put("type", "file-done")
-                        put("target", tid)
-                        put("id", transferId)
-                    },
-                    includeNtfy = true
-                )
+            val actualTotalChunks = seq
+            val actualSize = if (fileSize > 0L) fileSize else sentBytes
+
+            fun sendDoneToPendingTargets() {
+                targets.forEach { tid ->
+                    val ack = outState.peerAcks[tid]
+                    if (ack == null || !ack.done) {
+                        publishSignal(
+                            JSONObject().apply {
+                                put("type", "file-done")
+                                put("target", tid)
+                                put("id", transferId)
+                                put("totalChunks", actualTotalChunks)
+                                put("size", actualSize)
+                            },
+                            includeNtfy = true
+                        )
+                    }
+                }
+            }
+
+            waitForBrokerQueueDrain(brokerIndex)
+            sendDoneToPendingTargets()
+
+            // Verify receiver completion & automatically retransmit any dropped chunks!
+            var round = 0
+            while (round < MAX_RECOVERY_ROUNDS) {
+                val waitStart = System.currentTimeMillis()
+                val snapshotCounters = outState.peerAcks.mapValues { it.value.ackSignalCounter }
+                val waitBudgetMs = if (outState.peerAcks.values.any { it.receivedAnyAck }) 5_000L else 2_600L
+
+                while (System.currentTimeMillis() - waitStart < waitBudgetMs) {
+                    if (outState.peerAcks.values.all { it.done }) break
+                    val hasMissingNow = outState.peerAcks.values.any { !it.done && it.missingSeqs.isNotEmpty() }
+                    val anyFailed = outState.peerAcks.values.any { it.failedReason != null }
+                    if (hasMissingNow || anyFailed) break
+                    val gotFreshAck = outState.peerAcks.any { (tid, ack) ->
+                        ack.ackSignalCounter != (snapshotCounters[tid] ?: 0)
+                    }
+                    if (gotFreshAck && outState.peerAcks.values.all { it.done || it.missingSeqs.isNotEmpty() }) break
+                    delay(80)
+                }
+
+                if (outState.peerAcks.values.all { it.done }) break
+                val failureReason = outState.peerAcks.values.firstNotNullOfOrNull { it.failedReason }
+                if (failureReason != null) {
+                    throw IllegalStateException(failureReason)
+                }
+
+                // Collect missing chunks requested by any receiver
+                val missingByPeer = outState.peerAcks.entries
+                    .filter { !it.value.done && it.value.missingSeqs.isNotEmpty() }
+                    .associate { it.key to it.value.missingSeqs.toList() }
+
+                if (missingByPeer.isNotEmpty()) {
+                    // Rotate broker on recovery in case primary broker was dropping frames
+                    brokerIndex++
+                    for ((tid, missingList) in missingByPeer) {
+                        outState.peerAcks[tid]?.missingSeqs = emptyList()
+                        for (mSeq in missingList) {
+                            val chunkBytes = readChunkAtSeq(uri, mSeq, chunkBytesSize) ?: continue
+                            val b64 = Base64.encodeToString(chunkBytes, Base64.NO_WRAP)
+                            waitForBrokerQueueDrain(brokerIndex)
+                            publishOnSingleBroker(
+                                JSONObject().apply {
+                                    put("type", "file-chunk")
+                                    put("target", tid)
+                                    put("id", transferId)
+                                    put("seq", mSeq)
+                                    put("total", actualTotalChunks)
+                                    put("b64", b64)
+                                },
+                                preferredBrokerIndex = brokerIndex,
+                                fallbackToNtfy = useHttpsFallbackOnly
+                            )
+                            delay(24)
+                        }
+                    }
+                    waitForBrokerQueueDrain(brokerIndex)
+                    sendDoneToPendingTargets()
+                    round++
+                    continue
+                }
+
+                // If receiver never sent ANY ACK (older peer), allow clean completion once drained
+                if (outState.peerAcks.values.none { it.receivedAnyAck }) {
+                    break
+                }
+
+                // Receiver supports ACKs but hasn't sent final done yet -> re-ping file-done
+                sendDoneToPendingTargets()
+                round++
+            }
+
+            val anyAckCapableUnconfirmed = outState.peerAcks.values.any { it.receivedAnyAck && !it.done }
+            if (anyAckCapableUnconfirmed) {
+                throw IllegalStateException("Receiver incomplete — tap file to resend")
             }
 
             val elapsedSec = ((System.nanoTime() - startedNanos) / 1_000_000_000.0).coerceAtLeast(0.05)
@@ -941,7 +1429,11 @@ class WebBridgeEngine(
             transferManager.recordExternalOutgoingComplete(transferId, finalSpeed, peerLabel)
         } catch (e: Exception) {
             Log.e(TAG, "Native bridge file send failed for $fileName", e)
-            transferManager.recordExternalOutgoingFailed(transferId, e.message ?: "Transfer failed")
+            transferManager.recordExternalOutgoingFailed(transferId, e.message ?: "Transfer failed — tap to resend")
+        } finally {
+            outgoingTransfers.remove(transferId)
+            activeOutgoingCount.decrementAndGet()
+            onTransferStateChanged?.invoke()
         }
     }
 

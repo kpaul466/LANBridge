@@ -192,7 +192,9 @@ class LanHttpServer(
                         fileSize = entry.fileSize,
                         mimeType = entry.mimeType,
                         peerName = "Offline LAN PC",
-                        caption = itemCaption
+                        caption = itemCaption,
+                        sourceUri = uri.toString(),
+                        targetPeerId = "offline-lan"
                     )
                     transferManager.recordExternalOutgoingComplete(id, 0.0, "Offline LAN PC")
                 }
@@ -455,7 +457,13 @@ class LanHttpServer(
                 transferManager.writeExternalIncomingChunk(handle, chunk)
                 remaining -= read
             }
-            transferManager.finishExternalIncoming(handle)
+            if (contentLength > 0L && remaining > 0L) {
+                throw IllegalStateException("Incomplete upload (${contentLength - remaining} / $contentLength bytes)")
+            }
+            val finishedOk = transferManager.finishExternalIncoming(handle)
+            if (!finishedOk) {
+                throw IllegalStateException("Failed finalizing uploaded file")
+            }
 
             val alertBody = if (!caption.isNullOrBlank()) "$fileName\n\"$caption\"" else fileName
             onIncomingAlert(senderName, "File Received (Offline LAN)", alertBody, "offline-lan")
@@ -792,6 +800,8 @@ class LanHttpServer(
   }
 
   function showPopup(sender, kind, body, downloadUrl) {
+    // Do not popup when the chat window is already open & focused
+    if (!document.hidden && document.hasFocus()) return;
     playChime();
     if ('Notification' in window && Notification.permission === 'granted' && document.hidden) {
       try { new Notification(sender + ' · ' + kind, { body: body }); } catch (e) {}

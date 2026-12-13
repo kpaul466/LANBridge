@@ -16,7 +16,7 @@
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
-    <link rel="stylesheet" href="./style.css?v=20261213a" />
+    <link rel="stylesheet" href="./style.css?v=20261213b" />
     <script src="./qrcode-local.js"></script>
   </head>
   <body>
@@ -505,11 +505,31 @@
       </div>
     </div>
 
+    <!-- FILE ACTIONS & IN-APP PREVIEW MODAL (Tap any file -> Open / Preview or Resend) -->
+    <div id="fileModalBackdrop" class="file-modal-backdrop" hidden>
+      <div class="file-modal" role="dialog" aria-modal="true" aria-label="File Preview and Actions">
+        <div class="file-modal__header">
+          <div class="file-modal__heading">
+            <h3 id="fileModalTitle" class="file-modal__title">File</h3>
+            <p id="fileModalMeta" class="file-modal__meta mono"></p>
+          </div>
+          <button id="closeFileModalBtn" type="button" class="icon-btn" aria-label="Close file preview">✕</button>
+        </div>
+        <div id="fileModalBody" class="file-modal__body"></div>
+        <div class="file-modal__footer">
+          <button id="fileModalResendBtn" type="button" class="btn btn--cyan btn--sm">Resend File</button>
+          <a id="fileModalDownloadBtn" class="btn btn--primary btn--sm" href="#" download hidden>Save / Open Copy</a>
+          <button id="fileModalCloseFootBtn" type="button" class="btn btn--ghost btn--sm">Close</button>
+        </div>
+      </div>
+    </div>
+    <input id="resendFileInput" type="file" hidden />
+
     <!-- REAL-TIME FLOATING HEADS-UP POPUP NOTIFICATIONS (PC / Mobile Web) -->
     <div id="realtimePopupStack" class="popup-stack" aria-live="assertive"></div>
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <script src="./app.js?v=20261213a"></script>
+    <script src="./app.js?v=20261213b"></script>
   </body>
 </html>

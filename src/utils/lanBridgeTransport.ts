@@ -47,6 +47,8 @@ export interface IncomingFileMeta {
   mime: string;
   senderName?: string;
   caption?: string;
+  chunkSize?: number;
+  totalChunks?: number;
 }
 
 export interface IncomingChatMessage {
@@ -63,8 +65,50 @@ export interface TransportCallbacks {
   onIncomingFileMeta: (meta: IncomingFileMeta, peerId: string, peerName: string) => void;
   onIncomingFileChunk: (transferId: string, chunk: Uint8Array) => void;
   onIncomingFileDone: (transferId: string) => void;
+  onIncomingFileFail?: (transferId: string, reason: string) => void;
   onIncomingMessage?: (msg: IncomingChatMessage, peerId: string, peerName: string) => void;
   onAppUpdatePush?: (payload: { versionCode: number; versionName: string; apkUrl: string }) => void;
+}
+
+const MQTT_CHUNK_BYTES = 16 * 1024;
+const P2P_CHUNK_BYTES = 64 * 1024;
+const HTTPS_FALLBACK_CHUNK_BYTES = 2048;
+const WINDOW_CHUNKS = 16;
+const MAX_WS_BUFFERED_BYTES = 256 * 1024;
+const MAX_RECOVERY_ROUNDS = 6;
+const INCOMING_IDLE_TIMEOUT_MS = 28000;
+
+interface IncomingFileSession {
+  id: string;
+  peerId: string;
+  expectedSize: number;
+  chunkSize: number;
+  totalChunks: number;
+  nextSeq: number;
+  receivedBytes: number;
+  receivedSeqs: Set<number>;
+  pendingChunks: Map<number, Uint8Array>;
+  chunksSinceAck: number;
+  doneReceived: boolean;
+  finalized: boolean;
+  isIndexed: boolean;
+  idleTimer: number | null;
+}
+
+interface PeerAckState {
+  ackSeq: number;
+  receivedBytes: number;
+  done: boolean;
+  missing: number[];
+  error: string | null;
+  ackCapable: boolean;
+  lastUpdateAt: number;
+}
+
+interface OutgoingTransferState {
+  id: string;
+  peers: Map<string, PeerAckState>;
+  waiters: Array<() => void>;
 }
 
 /* ===================== MINIMAL MQTT 3.1.1 CODEC ===================== */
@@ -214,6 +258,10 @@ export class LanBridgeTransport {
   private seenMsgQueue: string[] = [];
   private heartbeatTimer: number | null = null;
   private pruneTimer: number | null = null;
+  private preferredBrokerIndex = 0;
+  private activeOutgoingCount = 0;
+  private incomingSessions = new Map<string, IncomingFileSession>();
+  private outgoingTransfers = new Map<string, OutgoingTransferState>();
 
   constructor(
     roomId: string,
@@ -387,29 +435,24 @@ export class LanBridgeTransport {
     return { id, timestamp };
   }
 
+  public hasActiveTransfers(): boolean {
+    return this.activeOutgoingCount > 0 || this.incomingSessions.size > 0;
+  }
+
   public async sendFile(
     file: File,
     transferId: string,
     targetPeerId: string | null,
     onProgress: (progressPct: number, speedMbps: number) => void,
     caption?: string
-  ): Promise<{ finalSpeedMbps: number }> {
+  ): Promise<{ finalSpeedMbps: number; ok: boolean; error?: string }> {
     const targets = targetPeerId
       ? ([this.peers.get(targetPeerId)].filter(Boolean) as BridgePeer[])
       : Array.from(this.peers.values());
 
     if (targets.length === 0) {
-      return { finalSpeedMbps: 0 };
+      return { finalSpeedMbps: 0, ok: false, error: 'No connected peer available' };
     }
-
-    const meta: IncomingFileMeta = {
-      id: transferId,
-      name: file.name,
-      size: file.size,
-      mime: file.type || 'application/octet-stream',
-      senderName: this.localName,
-      caption: caption?.trim() || undefined,
-    };
 
     const p2pTargets: BridgePeer[] = [];
     const localTargets: BridgePeer[] = [];
@@ -425,96 +468,200 @@ export class LanBridgeTransport {
       }
     }
 
-    // 1. Send metadata
-    for (const p of p2pTargets) {
-      const dc = this.rtcSessions.get(p.id)?.dc;
-      if (dc?.readyState === 'open') {
-        dc.send(JSON.stringify({ t: 'file-meta', meta }));
-      }
-    }
-    for (const p of localTargets) {
-      this.bc?.postMessage({ type: 'file-meta', from: this.clientId, target: p.id, meta });
-    }
-    for (const p of relayTargets) {
-      this.publishSignal({ type: 'file-meta', target: p.id, meta });
-    }
-
-    // 2. Stream chunks (64 KB for P2P/local, 24 KB over MQTT, 2 KB emergency HTTPS fallback if all WSS blocked)
     const hasMqttBroker = this.brokers.some((b) => b.ready);
     const useHttpsChunkFallback = relayTargets.length > 0 && !hasMqttBroker;
-    const chunkSize = useHttpsChunkFallback ? 2048 : relayTargets.length > 0 ? 24 * 1024 : 64 * 1024;
-    const startedAt = performance.now();
-    let offset = 0;
+    const chunkSize = useHttpsChunkFallback
+      ? HTTPS_FALLBACK_CHUNK_BYTES
+      : relayTargets.length > 0
+        ? MQTT_CHUNK_BYTES
+        : P2P_CHUNK_BYTES;
+    const totalChunks = file.size > 0 ? Math.ceil(file.size / chunkSize) : 0;
+
+    const meta: IncomingFileMeta = {
+      id: transferId,
+      name: file.name,
+      size: file.size,
+      mime: file.type || 'application/octet-stream',
+      senderName: this.localName,
+      caption: caption?.trim() || undefined,
+      chunkSize,
+      totalChunks,
+    };
+
+    const outgoingState: OutgoingTransferState | null =
+      relayTargets.length > 0
+        ? {
+            id: transferId,
+            peers: new Map(
+              relayTargets.map((p) => [
+                p.id,
+                {
+                  ackSeq: -1,
+                  receivedBytes: 0,
+                  done: false,
+                  missing: [],
+                  error: null,
+                  ackCapable: false,
+                  lastUpdateAt: Date.now(),
+                },
+              ])
+            ),
+            waiters: [],
+          }
+        : null;
+
+    if (outgoingState) {
+      this.outgoingTransfers.set(transferId, outgoingState);
+    }
+
+    this.activeOutgoingCount += 1;
     let latestSpeed = 0;
 
-    while (offset < file.size) {
-      const sliceBuf = await file.slice(offset, offset + chunkSize).arrayBuffer();
-      const chunkBytes = new Uint8Array(sliceBuf);
-
-      if (p2pTargets.length > 0) {
-        const packed = packBinaryChunk(transferId, chunkBytes);
-        for (const p of p2pTargets) {
-          const dc = this.rtcSessions.get(p.id)?.dc;
-          if (dc?.readyState === 'open') {
-            await this.waitForDcDrain(dc);
-            dc.send(packed);
-          }
+    try {
+      // 1. Send metadata
+      for (const p of p2pTargets) {
+        const dc = this.rtcSessions.get(p.id)?.dc;
+        if (dc?.readyState === 'open') {
+          dc.send(JSON.stringify({ t: 'file-meta', meta }));
         }
       }
-
-      if (localTargets.length > 0 && this.bc) {
-        for (const p of localTargets) {
-          this.bc.postMessage({
-            type: 'file-chunk',
-            from: this.clientId,
-            target: p.id,
-            id: transferId,
-            chunk: chunkBytes,
-          });
-        }
+      for (const p of localTargets) {
+        this.bc?.postMessage({ type: 'file-meta', from: this.clientId, target: p.id, meta });
+      }
+      for (const p of relayTargets) {
+        this.publishSignal({ type: 'file-meta', target: p.id, meta }, true, false);
       }
 
       if (relayTargets.length > 0) {
-        const b64 = bytesToBase64(chunkBytes);
-        for (const p of relayTargets) {
-          this.publishSignal(
-            { type: 'file-chunk', target: p.id, id: transferId, b64 },
-            useHttpsChunkFallback
-          );
+        // Give receiver a brief head-start to initialize file session & send initial ACK
+        await this.sleep(80);
+      }
+
+      // 2. Stream indexed chunks with sliding-window backpressure
+      const startedAt = performance.now();
+      let sentBytes = 0;
+
+      for (let seq = 0; seq < totalChunks; seq++) {
+        if (this.destroyed) {
+          return { finalSpeedMbps: latestSpeed, ok: false, error: 'Connection closed' };
         }
-        // Smooth pacing over public relay
-        await new Promise((r) => setTimeout(r, useHttpsChunkFallback ? 45 : 18));
+        const start = seq * chunkSize;
+        const end = Math.min(start + chunkSize, file.size);
+        const sliceBuf = await file.slice(start, end).arrayBuffer();
+        const chunkBytes = new Uint8Array(sliceBuf);
+
+        if (p2pTargets.length > 0) {
+          const packed = packBinaryChunk(transferId, chunkBytes);
+          for (const p of p2pTargets) {
+            const dc = this.rtcSessions.get(p.id)?.dc;
+            if (dc?.readyState === 'open') {
+              await this.waitForDcDrain(dc);
+              dc.send(packed);
+            }
+          }
+        }
+
+        if (localTargets.length > 0 && this.bc) {
+          for (const p of localTargets) {
+            this.bc.postMessage({
+              type: 'file-chunk',
+              from: this.clientId,
+              target: p.id,
+              id: transferId,
+              seq,
+              total: totalChunks,
+              chunk: chunkBytes,
+            });
+          }
+        }
+
+        if (relayTargets.length > 0 && outgoingState) {
+          // Sliding-window backpressure for ACK-capable receivers so public brokers never drop chunks
+          await this.waitForWindowRoom(outgoingState, seq);
+          const b64 = bytesToBase64(chunkBytes);
+          for (const p of relayTargets) {
+            await this.publishChunkReliable(
+              { type: 'file-chunk', target: p.id, id: transferId, seq, total: totalChunks, b64 },
+              useHttpsChunkFallback
+            );
+          }
+          await this.sleep(useHttpsChunkFallback ? 42 : 8);
+        }
+
+        sentBytes += chunkBytes.byteLength;
+        const elapsedSec = Math.max((performance.now() - startedAt) / 1000, 0.05);
+        latestSpeed = sentBytes / (1024 * 1024) / elapsedSec;
+        const rawPct = file.size > 0 ? Math.round((sentBytes / file.size) * 100) : 100;
+        // Hold at 99% until relay receiver verifies 100% receipt
+        const pct = relayTargets.length > 0 ? Math.min(99, rawPct) : Math.min(100, rawPct);
+        onProgress(pct, latestSpeed);
       }
 
-      offset += chunkBytes.byteLength;
-      const elapsedSec = Math.max((performance.now() - startedAt) / 1000, 0.05);
-      latestSpeed = offset / (1024 * 1024) / elapsedSec;
-      const pct = file.size > 0 ? Math.min(100, Math.round((offset / file.size) * 100)) : 100;
-      onProgress(pct, latestSpeed);
-    }
+      // 3. Send completion marker
+      for (const p of p2pTargets) {
+        const dc = this.rtcSessions.get(p.id)?.dc;
+        if (dc?.readyState === 'open') {
+          await this.waitForDcDrain(dc);
+          dc.send(JSON.stringify({ t: 'file-done', id: transferId, totalChunks, size: file.size }));
+        }
+      }
+      for (const p of localTargets) {
+        this.bc?.postMessage({
+          type: 'file-done',
+          from: this.clientId,
+          target: p.id,
+          id: transferId,
+          totalChunks,
+          size: file.size,
+        });
+      }
+      for (const p of relayTargets) {
+        this.publishSignal(
+          { type: 'file-done', target: p.id, id: transferId, totalChunks, size: file.size },
+          true,
+          false
+        );
+      }
 
-    // 3. Send completion marker
-    for (const p of p2pTargets) {
-      const dc = this.rtcSessions.get(p.id)?.dc;
-      if (dc?.readyState === 'open') {
-        await this.waitForDcDrain(dc);
-        dc.send(JSON.stringify({ t: 'file-done', id: transferId }));
+      // 4. Verify & automatically retransmit any dropped chunks over public relays
+      if (relayTargets.length > 0 && outgoingState) {
+        const verified = await this.verifyAndRecoverRelayTransfer(
+          file,
+          transferId,
+          chunkSize,
+          totalChunks,
+          relayTargets,
+          outgoingState,
+          useHttpsChunkFallback
+        );
+        if (!verified.ok) {
+          return { finalSpeedMbps: latestSpeed, ok: false, error: verified.error || 'Receiver did not confirm full file' };
+        }
+      }
+
+      onProgress(100, latestSpeed);
+      return { finalSpeedMbps: latestSpeed, ok: true };
+    } finally {
+      this.activeOutgoingCount = Math.max(0, this.activeOutgoingCount - 1);
+      if (outgoingState) {
+        this.outgoingTransfers.delete(transferId);
       }
     }
-    for (const p of localTargets) {
-      this.bc?.postMessage({ type: 'file-done', from: this.clientId, target: p.id, id: transferId });
-    }
-    for (const p of relayTargets) {
-      this.publishSignal({ type: 'file-done', target: p.id, id: transferId });
-    }
-
-    return { finalSpeedMbps: latestSpeed };
   }
 
   public destroy(): void {
     this.destroyed = true;
     if (this.heartbeatTimer !== null) window.clearInterval(this.heartbeatTimer);
     if (this.pruneTimer !== null) window.clearInterval(this.pruneTimer);
+
+    for (const session of this.incomingSessions.values()) {
+      if (session.idleTimer !== null) window.clearTimeout(session.idleTimer);
+    }
+    this.incomingSessions.clear();
+    for (const st of this.outgoingTransfers.values()) {
+      st.waiters.splice(0).forEach((fn) => fn());
+    }
+    this.outgoingTransfers.clear();
 
     this.clearRetainedPresence();
     this.publishSignal({ type: 'leave' });
@@ -558,6 +705,10 @@ export class LanBridgeTransport {
   }
 
   /* ===================== INTERNAL MQTT + HTTPS SSE + BC + WEBRTC ===================== */
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => window.setTimeout(resolve, ms));
+  }
+
   private waitForDcDrain(dc: RTCDataChannel): Promise<void> {
     if (dc.bufferedAmount < 512 * 1024) return Promise.resolve();
     return new Promise((resolve) => {
@@ -570,6 +721,414 @@ export class LanBridgeTransport {
       };
       check();
     });
+  }
+
+  private pickPrimaryBroker(): BrokerLink | null {
+    if (this.brokers.length === 0) return null;
+    for (let offset = 0; offset < this.brokers.length; offset++) {
+      const idx = (this.preferredBrokerIndex + offset) % this.brokers.length;
+      const b = this.brokers[idx];
+      if (b.ready && b.ws?.readyState === WebSocket.OPEN) {
+        this.preferredBrokerIndex = idx;
+        return b;
+      }
+    }
+    return null;
+  }
+
+  private async waitForBrokerDrain(broker: BrokerLink): Promise<void> {
+    let waited = 0;
+    while (
+      !this.destroyed &&
+      broker.ready &&
+      broker.ws?.readyState === WebSocket.OPEN &&
+      broker.ws.bufferedAmount > MAX_WS_BUFFERED_BYTES &&
+      waited < 6000
+    ) {
+      await this.sleep(16);
+      waited += 16;
+    }
+  }
+
+  private async publishChunkReliable(
+    body: Record<string, unknown>,
+    useHttpsFallback: boolean
+  ): Promise<void> {
+    const packet = JSON.stringify({
+      ...body,
+      from: this.clientId,
+      mid: `${this.clientId.slice(-5)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    });
+
+    if (!useHttpsFallback) {
+      const primary = this.pickPrimaryBroker();
+      if (primary && primary.ws?.readyState === WebSocket.OPEN) {
+        await this.waitForBrokerDrain(primary);
+        if (primary.ready && primary.ws?.readyState === WebSocket.OPEN) {
+          try {
+            primary.ws.send(buildMqttPublish(this.topic, packet, false));
+            return;
+          } catch {
+            this.preferredBrokerIndex = (this.preferredBrokerIndex + 1) % Math.max(1, this.brokers.length);
+          }
+        }
+      }
+      // Failover to any other ready broker
+      for (const b of this.brokers) {
+        if (b.ready && b.ws?.readyState === WebSocket.OPEN) {
+          await this.waitForBrokerDrain(b);
+          try {
+            b.ws.send(buildMqttPublish(this.topic, packet, false));
+            return;
+          } catch {
+            // try next
+          }
+        }
+      }
+    }
+
+    if (textEncoder.encode(packet).byteLength <= 3800) {
+      await fetch(`https://ntfy.sh/${this.ntfyTopic}`, {
+        method: 'POST',
+        body: packet,
+      }).catch(() => {});
+    }
+  }
+
+  private waitForAckSignal(state: OutgoingTransferState, timeoutMs: number): Promise<void> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        const idx = state.waiters.indexOf(done);
+        if (idx >= 0) state.waiters.splice(idx, 1);
+        resolve();
+      };
+      const timer = window.setTimeout(done, timeoutMs);
+      state.waiters.push(done);
+    });
+  }
+
+  private notifyAckWaiters(state: OutgoingTransferState): void {
+    const list = state.waiters.splice(0);
+    for (const fn of list) fn();
+  }
+
+  private async waitForWindowRoom(state: OutgoingTransferState, nextSeq: number): Promise<void> {
+    const deadline = Date.now() + 8000;
+    while (!this.destroyed && Date.now() < deadline) {
+      let minAck = Infinity;
+      let hasAckCapable = false;
+      for (const ps of state.peers.values()) {
+        if (ps.ackCapable && !ps.done && !ps.error) {
+          hasAckCapable = true;
+          if (ps.ackSeq < minAck) minAck = ps.ackSeq;
+        }
+      }
+      if (!hasAckCapable || nextSeq - minAck < WINDOW_CHUNKS * 2) return;
+      await this.waitForAckSignal(state, 180);
+    }
+  }
+
+  private async verifyAndRecoverRelayTransfer(
+    file: File,
+    transferId: string,
+    chunkSize: number,
+    totalChunks: number,
+    relayTargets: BridgePeer[],
+    state: OutgoingTransferState,
+    useHttpsFallback: boolean
+  ): Promise<{ ok: boolean; error?: string }> {
+    for (let round = 0; round < MAX_RECOVERY_ROUNDS; round++) {
+      if (this.destroyed) return { ok: false, error: 'Connection closed' };
+
+      // Wait up to 3.5s for ACKs or missing-chunk requests from receivers
+      const waitDeadline = Date.now() + (round === 0 ? 3500 : 4000);
+      while (!this.destroyed && Date.now() < waitDeadline) {
+        const peerStates = Array.from(state.peers.values());
+        const anyError = peerStates.find((ps) => ps.error);
+        if (anyError) return { ok: false, error: anyError.error || 'Receiver reported transfer error' };
+
+        const allDone = peerStates.every((ps) => ps.done);
+        if (allDone) return { ok: true };
+
+        const anyMissing = peerStates.some((ps) => !ps.done && ps.missing.length > 0);
+        if (anyMissing) break;
+
+        await this.waitForAckSignal(state, 250);
+      }
+
+      const peerStates = Array.from(state.peers.values());
+      if (peerStates.every((ps) => ps.done)) return { ok: true };
+
+      // Backward compatibility: if no receiver ever spoke file-ack (legacy peer), accept flushed send after first wait
+      const anyAckCapable = peerStates.some((ps) => ps.ackCapable);
+      if (!anyAckCapable && round >= 0) {
+        return { ok: true };
+      }
+
+      // Collect missing chunk indices per peer and retransmit them
+      let retransmittedAny = false;
+      for (const p of relayTargets) {
+        const ps = state.peers.get(p.id);
+        if (!ps || ps.done || !ps.ackCapable) continue;
+        const missingList = ps.missing.splice(0);
+        if (missingList.length > 0) {
+          retransmittedAny = true;
+          for (const seq of missingList) {
+            if (seq < 0 || seq >= totalChunks) continue;
+            const start = seq * chunkSize;
+            const end = Math.min(start + chunkSize, file.size);
+            const sliceBuf = await file.slice(start, end).arrayBuffer();
+            const b64 = bytesToBase64(new Uint8Array(sliceBuf));
+            await this.publishChunkReliable(
+              { type: 'file-chunk', target: p.id, id: transferId, seq, total: totalChunks, b64 },
+              useHttpsFallback
+            );
+            await this.sleep(useHttpsFallback ? 40 : 12);
+          }
+          // Re-send file-done after retransmitting missing chunks
+          this.publishSignal(
+            { type: 'file-done', target: p.id, id: transferId, totalChunks, size: file.size },
+            true,
+            false
+          );
+        } else {
+          // Re-ping file-done in case previous file-done packet was dropped
+          this.publishSignal(
+            { type: 'file-done', target: p.id, id: transferId, totalChunks, size: file.size },
+            true,
+            false
+          );
+        }
+      }
+
+      if (!retransmittedAny) {
+        await this.waitForAckSignal(state, 1800);
+        if (Array.from(state.peers.values()).every((ps) => ps.done)) return { ok: true };
+      }
+    }
+
+    const finalStates = Array.from(state.peers.values());
+    if (finalStates.every((ps) => ps.done || !ps.ackCapable)) {
+      return { ok: true };
+    }
+    return { ok: false, error: 'Transfer incomplete — receiver did not receive all chunks. Tap Resend.' };
+  }
+
+  private startIncomingSession(meta: IncomingFileMeta, peerId: string, peerName: string): void {
+    const existing = this.incomingSessions.get(meta.id);
+    if (existing) {
+      if (existing.idleTimer !== null) window.clearTimeout(existing.idleTimer);
+    }
+    const chunkSize = Number(meta.chunkSize) > 0 ? Number(meta.chunkSize) : MQTT_CHUNK_BYTES;
+    const totalChunks =
+      typeof meta.totalChunks === 'number' && meta.totalChunks >= 0
+        ? meta.totalChunks
+        : meta.size > 0
+          ? Math.ceil(meta.size / chunkSize)
+          : 0;
+
+    const session: IncomingFileSession = {
+      id: meta.id,
+      peerId,
+      expectedSize: Math.max(0, Number(meta.size) || 0),
+      chunkSize,
+      totalChunks,
+      nextSeq: 0,
+      receivedBytes: 0,
+      receivedSeqs: new Set<number>(),
+      pendingChunks: new Map<number, Uint8Array>(),
+      chunksSinceAck: 0,
+      doneReceived: false,
+      finalized: false,
+      isIndexed: typeof meta.totalChunks === 'number',
+      idleTimer: null,
+    };
+    this.incomingSessions.set(meta.id, session);
+    this.resetIncomingWatchdog(session);
+    this.callbacks.onIncomingFileMeta(meta, peerId, peerName);
+
+    // Send initial ACK so sender knows we speak reliable v2.3 protocol
+    this.sendFileAck(session, false);
+  }
+
+  private resetIncomingWatchdog(session: IncomingFileSession): void {
+    if (session.idleTimer !== null) window.clearTimeout(session.idleTimer);
+    session.idleTimer = window.setTimeout(() => {
+      if (session.finalized || this.destroyed) return;
+      session.finalized = true;
+      this.incomingSessions.delete(session.id);
+      this.sendFileAck(session, false, undefined, 'Transfer timed out before all chunks arrived');
+      this.callbacks.onIncomingFileFail?.(session.id, 'Transfer timed out — incomplete file discarded');
+    }, INCOMING_IDLE_TIMEOUT_MS);
+  }
+
+  private handleIncomingChunk(transferId: string, bytes: Uint8Array, seq: number | null, total: number | null): void {
+    const session = this.incomingSessions.get(transferId);
+    if (!session) {
+      // Legacy fallback without registered session
+      this.callbacks.onIncomingFileChunk(transferId, bytes);
+      return;
+    }
+    if (session.finalized) return;
+    this.resetIncomingWatchdog(session);
+
+    if (typeof total === 'number' && total > 0 && session.totalChunks === 0) {
+      session.totalChunks = total;
+    }
+
+    if (seq === null || !Number.isFinite(seq) || seq < 0) {
+      // Legacy unindexed sender
+      session.receivedBytes += bytes.byteLength;
+      this.callbacks.onIncomingFileChunk(transferId, bytes);
+      return;
+    }
+
+    session.isIndexed = true;
+    // Deduplicate strictly per-transfer by sequence index
+    if (seq < session.nextSeq || session.receivedSeqs.has(seq)) {
+      return;
+    }
+    session.receivedSeqs.add(seq);
+    session.pendingChunks.set(seq, bytes);
+    session.chunksSinceAck += 1;
+
+    // Flush any contiguous in-order chunks to the consumer
+    while (session.pendingChunks.has(session.nextSeq)) {
+      const nextBytes = session.pendingChunks.get(session.nextSeq)!;
+      session.pendingChunks.delete(session.nextSeq);
+      session.receivedBytes += nextBytes.byteLength;
+      session.nextSeq += 1;
+      this.callbacks.onIncomingFileChunk(transferId, nextBytes);
+    }
+
+    if (session.doneReceived) {
+      this.tryFinalizeOrRequestMissing(session);
+    } else if (session.chunksSinceAck >= WINDOW_CHUNKS) {
+      session.chunksSinceAck = 0;
+      this.sendFileAck(session, false);
+    }
+  }
+
+  private handleIncomingDone(transferId: string, totalChunks: number | null, expectedSize: number | null): void {
+    const session = this.incomingSessions.get(transferId);
+    if (!session) {
+      this.callbacks.onIncomingFileDone(transferId);
+      return;
+    }
+    if (session.finalized) return;
+    if (typeof totalChunks === 'number' && totalChunks >= 0) {
+      session.totalChunks = totalChunks;
+    }
+    if (typeof expectedSize === 'number' && expectedSize >= 0) {
+      session.expectedSize = expectedSize;
+    }
+    session.doneReceived = true;
+    this.resetIncomingWatchdog(session);
+    this.tryFinalizeOrRequestMissing(session);
+  }
+
+  private tryFinalizeOrRequestMissing(session: IncomingFileSession): void {
+    if (session.finalized) return;
+
+    if (!session.isIndexed) {
+      // Legacy unindexed sender: verify byte count before finalizing
+      session.finalized = true;
+      if (session.idleTimer !== null) window.clearTimeout(session.idleTimer);
+      this.incomingSessions.delete(session.id);
+      if (session.expectedSize > 0 && session.receivedBytes < session.expectedSize) {
+        this.sendFileAck(session, false, undefined, 'Incomplete file received');
+        this.callbacks.onIncomingFileFail?.(
+          session.id,
+          `Incomplete file (${session.receivedBytes}/${session.expectedSize} bytes)`
+        );
+      } else {
+        this.sendFileAck(session, true);
+        this.callbacks.onIncomingFileDone(session.id);
+      }
+      return;
+    }
+
+    const allSeqsReceived = session.nextSeq >= session.totalChunks && session.pendingChunks.size === 0;
+    const sizeComplete = session.expectedSize <= 0 || session.receivedBytes >= session.expectedSize;
+
+    if (allSeqsReceived && sizeComplete) {
+      session.finalized = true;
+      if (session.idleTimer !== null) window.clearTimeout(session.idleTimer);
+      this.incomingSessions.delete(session.id);
+      this.sendFileAck(session, true);
+      this.callbacks.onIncomingFileDone(session.id);
+      return;
+    }
+
+    // Request up to 64 missing chunk indices at a time
+    const missing: number[] = [];
+    for (let s = session.nextSeq; s < session.totalChunks && missing.length < 64; s++) {
+      if (!session.receivedSeqs.has(s)) {
+        missing.push(s);
+      }
+    }
+    if (missing.length > 0) {
+      this.sendFileAck(session, false, missing);
+    }
+  }
+
+  private sendFileAck(
+    session: IncomingFileSession,
+    done: boolean,
+    missing?: number[],
+    error?: string
+  ): void {
+    this.publishSignal(
+      {
+        type: 'file-ack',
+        target: session.peerId,
+        id: session.id,
+        ackSeq: session.nextSeq - 1,
+        receivedBytes: session.receivedBytes,
+        done,
+        ...(missing && missing.length > 0 ? { missing } : {}),
+        ...(error ? { error } : {}),
+      },
+      true,
+      false
+    );
+  }
+
+  private handleIncomingFileAck(peerId: string, msg: Record<string, unknown>): void {
+    const id = typeof msg.id === 'string' ? msg.id : '';
+    if (!id) return;
+    const st = this.outgoingTransfers.get(id);
+    if (!st) return;
+    const ps = st.peers.get(peerId);
+    if (!ps) return;
+    ps.ackCapable = true;
+    ps.lastUpdateAt = Date.now();
+    if (typeof msg.ackSeq === 'number' && msg.ackSeq > ps.ackSeq) {
+      ps.ackSeq = msg.ackSeq;
+    }
+    if (typeof msg.receivedBytes === 'number' && msg.receivedBytes > ps.receivedBytes) {
+      ps.receivedBytes = msg.receivedBytes;
+    }
+    if (msg.done === true) {
+      ps.done = true;
+      ps.missing = [];
+    }
+    if (Array.isArray(msg.missing)) {
+      const nums = msg.missing
+        .map((n) => Number(n))
+        .filter((n) => Number.isInteger(n) && n >= 0);
+      if (nums.length > 0) {
+        ps.missing = Array.from(new Set([...ps.missing, ...nums]));
+      }
+    }
+    if (typeof msg.error === 'string' && msg.error.trim()) {
+      ps.error = msg.error.trim();
+    }
+    this.notifyAckWaiters(st);
   }
 
   private emitPeers(newlyDetected?: BridgePeer): void {
@@ -954,10 +1513,15 @@ export class LanBridgeTransport {
     }
     if (!msg || typeof msg.from !== 'string' || msg.from === this.clientId) return;
     if (msg.target && msg.target !== this.clientId) return;
-    if (typeof msg.mid === 'string' && this.markSeen(msg.mid)) return;
 
     const peerId = msg.from;
     const msgType = String(msg.type || '');
+
+    // Do NOT run fixed-size seenMsgIds cache on file-chunk / file-ack (large files have >1000 chunks
+    // and chunks are deduplicated per-transfer strictly by seq index!).
+    if (msgType !== 'file-chunk' && msgType !== 'file-ack') {
+      if (typeof msg.mid === 'string' && this.markSeen(msg.mid)) return;
+    }
 
     if (msgType === 'hello' || msgType === 'hello-ack') {
       const prev = this.peers.get(peerId);
@@ -1057,19 +1621,30 @@ export class LanBridgeTransport {
     if (msgType === 'file-meta' && msg.meta) {
       const peer = this.peers.get(peerId);
       if (peer) peer.lastSeen = Date.now();
-      this.callbacks.onIncomingFileMeta(msg.meta as IncomingFileMeta, peerId, peer?.name || 'Connected Device');
+      this.startIncomingSession(msg.meta as IncomingFileMeta, peerId, peer?.name || 'Connected Device');
       return;
     }
 
     if (msgType === 'file-chunk' && typeof msg.id === 'string' && typeof msg.b64 === 'string') {
       const peer = this.peers.get(peerId);
       if (peer) peer.lastSeen = Date.now();
-      this.callbacks.onIncomingFileChunk(msg.id, base64ToBytes(msg.b64));
+      const seq = typeof msg.seq === 'number' ? msg.seq : null;
+      const total = typeof msg.total === 'number' ? msg.total : null;
+      this.handleIncomingChunk(msg.id, base64ToBytes(msg.b64), seq, total);
       return;
     }
 
     if (msgType === 'file-done' && typeof msg.id === 'string') {
-      this.callbacks.onIncomingFileDone(msg.id);
+      const total = typeof msg.totalChunks === 'number' ? msg.totalChunks : null;
+      const expectedSize = typeof msg.size === 'number' ? msg.size : null;
+      this.handleIncomingDone(msg.id, total, expectedSize);
+      return;
+    }
+
+    if (msgType === 'file-ack') {
+      const peer = this.peers.get(peerId);
+      if (peer) peer.lastSeen = Date.now();
+      this.handleIncomingFileAck(peerId, msg);
       return;
     }
 

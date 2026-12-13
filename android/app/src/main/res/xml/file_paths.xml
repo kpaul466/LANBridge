@@ -3,4 +3,7 @@
     <cache-path
         name="apk_updates"
         path="updates/" />
+    <external-path
+        name="lanbridge_downloads"
+        path="Download/LANBridge/" />
 </paths>
