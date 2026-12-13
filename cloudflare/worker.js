@@ -42,6 +42,7 @@ export default {
           service: 'lanbridge-cloudflare-worker',
           relay: 'durable-objects-ws',
           wsPath: '/ws',
+          apkProxy: true,
           timestamp: Date.now(),
         }),
         {
@@ -53,6 +54,123 @@ export default {
           },
         }
       );
+    }
+
+    // GitHub Release metadata proxy: GET /api/release?repo=owner/repo (fallback when mobile ISP fails github.com DNS)
+    if (path === '/api/release') {
+      const repo = String(url.searchParams.get('repo') || '').trim();
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+        return new Response(JSON.stringify({ ok: false, error: 'Invalid repo parameter' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS },
+        });
+      }
+      try {
+        const directRes = await fetch(
+          `https://github.com/${repo}/releases/latest/download/version.json`,
+          {
+            redirect: 'follow',
+            headers: { 'User-Agent': 'LANBridge-Cloudflare-Worker/1.0', Accept: 'application/json' },
+          }
+        );
+        if (directRes.ok) {
+          const text = await directRes.text();
+          return new Response(text, {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'public, max-age=120',
+              ...CORS_HEADERS,
+            },
+          });
+        }
+        const apiRes = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+          headers: {
+            'User-Agent': 'LANBridge-Cloudflare-Worker/1.0',
+            Accept: 'application/vnd.github+json',
+          },
+        });
+        if (!apiRes.ok) {
+          return new Response(JSON.stringify({ ok: false, error: `Upstream HTTP ${apiRes.status}` }), {
+            status: 502,
+            headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS },
+          });
+        }
+        const data = await apiRes.json();
+        const body = String(data.body || '');
+        const match = body.match(/<!--\s*LANBRIDGE_VERSION:(\{.*?\})\s*-->/);
+        let versionCode = -1;
+        let versionName = String(data.name || '').replace(/^.*v/i, '').trim();
+        if (match && match[1]) {
+          try {
+            const meta = JSON.parse(match[1]);
+            if (Number(meta.versionCode) > 0) versionCode = Number(meta.versionCode);
+            if (meta.versionName) versionName = String(meta.versionName);
+          } catch (_e) {}
+        }
+        const apkAsset = Array.isArray(data.assets)
+          ? data.assets.find((a) => a && typeof a.name === 'string' && a.name.endsWith('.apk'))
+          : null;
+        return new Response(
+          JSON.stringify({
+            versionCode,
+            versionName: versionName || `1.${Math.max(1, versionCode)}.0`,
+            apkUrl:
+              (apkAsset && apkAsset.browser_download_url) ||
+              `https://github.com/${repo}/releases/latest/download/app-release.apk`,
+          }),
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'public, max-age=120',
+              ...CORS_HEADERS,
+            },
+          }
+        );
+      } catch (err) {
+        return new Response(JSON.stringify({ ok: false, error: String(err && err.message || 'proxy error') }), {
+          status: 502,
+          headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS },
+        });
+      }
+    }
+
+    // GitHub APK download stream proxy: GET /api/apk?repo=owner/repo
+    if (path === '/api/apk') {
+      const repo = String(url.searchParams.get('repo') || '').trim();
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+        return new Response(JSON.stringify({ ok: false, error: 'Invalid repo parameter' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS },
+        });
+      }
+      try {
+        const upstream = await fetch(
+          `https://github.com/${repo}/releases/latest/download/app-release.apk`,
+          {
+            redirect: 'follow',
+            headers: { 'User-Agent': 'LANBridge-Cloudflare-Worker/1.0' },
+          }
+        );
+        if (!upstream.ok) {
+          return new Response(JSON.stringify({ ok: false, error: `Upstream HTTP ${upstream.status}` }), {
+            status: 502,
+            headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS },
+          });
+        }
+        const headers = new Headers(CORS_HEADERS);
+        headers.set('Content-Type', 'application/vnd.android.package-archive');
+        headers.set('Content-Disposition', 'attachment; filename="lanbridge-update.apk"');
+        const contentLen = upstream.headers.get('Content-Length');
+        if (contentLen) headers.set('Content-Length', contentLen);
+        return new Response(upstream.body, { status: 200, headers });
+      } catch (err) {
+        return new Response(JSON.stringify({ ok: false, error: String(err && err.message || 'apk proxy error') }), {
+          status: 502,
+          headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS },
+        });
+      }
     }
 
     // WebSocket room relay: wss://<worker>/ws?room=ROOMCODE (or /api/ws?room=ROOMCODE)

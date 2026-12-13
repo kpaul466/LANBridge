@@ -137,12 +137,14 @@ class WebBridgeEngine(
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
+        .dns(ResilientDns)
         .pingInterval(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
     // Dedicated long-lived HTTPS streaming client (ntfy.sh NDJSON)
     private val streamClient = OkHttpClient.Builder()
+        .dns(ResilientDns)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
@@ -151,6 +153,7 @@ class WebBridgeEngine(
 
     // Dedicated short-timeout POST client
     private val postClient = OkHttpClient.Builder()
+        .dns(ResilientDns)
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)

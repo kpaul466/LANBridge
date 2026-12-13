@@ -18,6 +18,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -767,6 +768,7 @@ private fun LanBridgeMessagingApp(
                                             state = updateState,
                                             onDownloadNow = { updateManager.startDownloadNow() },
                                             onInstallNow = { updateManager.launchApkInstaller() },
+                                            onOpenInBrowser = { updateManager.openDownloadInBrowser() },
                                             onDismiss = { updateManager.dismissNotice() }
                                         )
                                     }
@@ -1117,6 +1119,21 @@ private fun LanBridgeMessagingApp(
                                         actionLabel = "Grant",
                                         onAction = { permissionLauncher.launch(missingPermissions.toTypedArray()) }
                                     )
+                                }
+                            }
+
+                            // Live Update Banner inside Settings tab so tapping "Check Update" shows instant progress/retry
+                            if (updateState.status != UpdateStateStatus.IDLE) {
+                                item {
+                                    Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+                                        AppUpdateBannerCard(
+                                            state = updateState,
+                                            onDownloadNow = { updateManager.startDownloadNow() },
+                                            onInstallNow = { updateManager.launchApkInstaller() },
+                                            onOpenInBrowser = { updateManager.openDownloadInBrowser() },
+                                            onDismiss = { updateManager.dismissNotice() }
+                                        )
+                                    }
                                 }
                             }
 
@@ -2562,11 +2579,12 @@ private fun AppUpdateBannerCard(
     state: AppUpdateState,
     onDownloadNow: () -> Unit,
     onInstallNow: () -> Unit,
+    onOpenInBrowser: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val accent = when (state.status) {
         UpdateStateStatus.ERROR -> RoseError
-        UpdateStateStatus.READY_TO_INSTALL -> EmeraldSuccess
+        UpdateStateStatus.READY_TO_INSTALL, UpdateStateStatus.UP_TO_DATE -> EmeraldSuccess
         else -> AmberScanning
     }
 
@@ -2591,7 +2609,7 @@ private fun AppUpdateBannerCard(
                             UpdateStateStatus.DOWNLOADING -> "Downloading Update v${state.latestVersionName} (${state.downloadProgress}%)"
                             UpdateStateStatus.READY_TO_INSTALL -> "Update Ready · v${state.latestVersionName}"
                             UpdateStateStatus.ERROR -> "Update Check Failed"
-                            else -> "Up to date"
+                            else -> "Up to date · v${state.installedVersionName}"
                         },
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
@@ -2628,23 +2646,64 @@ private fun AppUpdateBannerCard(
 
             if (state.status == UpdateStateStatus.UPDATE_AVAILABLE || state.status == UpdateStateStatus.READY_TO_INSTALL) {
                 Spacer(modifier = Modifier.height(10.dp))
-                Button(
-                    onClick = if (state.status == UpdateStateStatus.READY_TO_INSTALL) onInstallNow else onDownloadNow,
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (state.status == UpdateStateStatus.READY_TO_INSTALL) WaAccent else AmberScanning,
-                        contentColor = Color(0xFF041C16)
-                    )
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = if (state.status == UpdateStateStatus.READY_TO_INSTALL) {
-                            "Install Update v${state.latestVersionName}"
-                        } else {
-                            "Download & Install v${state.latestVersionName}"
-                        },
-                        fontWeight = FontWeight.Bold
-                    )
+                    Button(
+                        onClick = if (state.status == UpdateStateStatus.READY_TO_INSTALL) onInstallNow else onDownloadNow,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (state.status == UpdateStateStatus.READY_TO_INSTALL) WaAccent else AmberScanning,
+                            contentColor = Color(0xFF041C16)
+                        )
+                    ) {
+                        Text(
+                            text = if (state.status == UpdateStateStatus.READY_TO_INSTALL) {
+                                "Install v${state.latestVersionName}"
+                            } else {
+                                "Download & Install"
+                            },
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    if (state.status == UpdateStateStatus.UPDATE_AVAILABLE && !state.apkUrl.isNullOrBlank()) {
+                        OutlinedButton(
+                            onClick = onOpenInBrowser,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, WaCardBorder)
+                        ) {
+                            Text(text = "Browser", color = TextPrimary, fontSize = 12.sp)
+                        }
+                    }
+                }
+            } else if (state.status == UpdateStateStatus.ERROR) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onDownloadNow,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AmberScanning,
+                            contentColor = Color(0xFF041C16)
+                        )
+                    ) {
+                        Text(text = "Retry Update", fontWeight = FontWeight.Bold)
+                    }
+                    if (!state.apkUrl.isNullOrBlank()) {
+                        OutlinedButton(
+                            onClick = onOpenInBrowser,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, WaCardBorder)
+                        ) {
+                            Text(text = "Open Browser", color = TextPrimary, fontSize = 12.sp)
+                        }
+                    }
                 }
             }
         }
