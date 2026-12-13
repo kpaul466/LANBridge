@@ -301,25 +301,15 @@ class MainActivity : ComponentActivity() {
         }
 
         val dataUri: Uri? = intent.data
-        if (dataUri != null && dataUri.scheme == "lanbridge" && dataUri.host == "pair") {
-            val room = dataUri.getQueryParameter("room")
-            if (!room.isNullOrBlank()) {
-                val gh = dataUri.getQueryParameter("gh")?.takeIf { it.contains("/") }
-                val latestCode = dataUri.getQueryParameter("latestCode")?.toIntOrNull()
-                    ?: dataUri.getQueryParameter("v")?.toIntOrNull()
-                val latestName = dataUri.getQueryParameter("latestName")?.takeIf { it.isNotBlank() }
-                val apkUrl = dataUri.getQueryParameter("apkUrl")?.takeIf { it.startsWith("https://") }
-                    ?: gh?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
-                LanBridgeRuntime.activatePairedSession(
-                    this,
-                    ScannedPairingPayload(
-                        roomCode = room.uppercase(),
-                        githubRepo = gh,
-                        latestVersionCode = latestCode,
-                        latestVersionName = latestName,
-                        apkUrl = apkUrl
-                    )
-                )
+        if (dataUri != null) {
+            val isLanBridgeScheme = dataUri.scheme == "lanbridge" && dataUri.host == "pair"
+            val isHttpsPairLink = (dataUri.scheme == "https" || dataUri.scheme == "http") &&
+                !dataUri.getQueryParameter("room").isNullOrBlank()
+            if (isLanBridgeScheme || isHttpsPairLink) {
+                val parsed = parseQrPairingPayload(dataUri.toString())
+                if (parsed != null) {
+                    LanBridgeRuntime.activatePairedSession(this, parsed)
+                }
             }
         }
 

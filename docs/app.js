@@ -1139,19 +1139,26 @@
 
   function buildQrScanUrl(roomId) {
     var repo = detectGitHubRepo();
-    var url = new URL(window.location.href);
+    var hasRealRepo = !isFallbackGitHubRepo(repo);
+    var url = new URL(window.location.origin + window.location.pathname);
     url.searchParams.set('room', roomId);
     url.searchParams.set('pair', '1');
-    url.searchParams.set('gh', repo.user + '/' + repo.repo);
+    if (hasRealRepo) {
+      url.searchParams.set('gh', repo.user + '/' + repo.repo);
+      url.searchParams.set('apkUrl', state.latestRelease.apkUrl || getApkDownloadUrl());
+    }
     url.searchParams.set('v', String(state.latestRelease.versionCode));
     url.searchParams.set('latestName', state.latestRelease.versionName);
     return url.toString();
   }
 
   function buildCleanPairingUrl(roomId) {
-    var url = new URL(window.location.href);
+    var repo = detectGitHubRepo();
+    var url = new URL(window.location.origin + window.location.pathname);
     url.searchParams.set('room', roomId);
-    url.searchParams.delete('pair');
+    if (!isFallbackGitHubRepo(repo)) {
+      url.searchParams.set('gh', repo.user + '/' + repo.repo);
+    }
     return url.toString();
   }
 
@@ -1319,19 +1326,14 @@
               'Checking if LANBridge app is installed... Redirecting to app or downloading from GitHub.';
           }
 
-          // Step 1: Ask Android to open installed LANBridge app via Intent URI
-          // (Android automatically follows S.browser_fallback_url -> GitHub APK if not installed)
-          state.androidFallbackTimers.push(
-            setTimeout(function () {
-              if (appOpened || state.userChoseMobileWeb) return;
-              try {
-                window.location.href = intentUri;
-              } catch (e) {}
-            }, 120)
-          );
+          // Step 1: Immediately check for installed LANBridge app via Android Intent URI
+          // (Android opens LANBridge if installed, or follows S.browser_fallback_url -> GitHub APK if not)
+          try {
+            window.location.href = intentUri;
+          } catch (e) {}
 
           // Step 2: If browser stayed on this page (Chrome blocked automatic intent://),
-          // count down briefly then automatically download APK from GitHub unless user taps Open App
+          // wait briefly then automatically download APK from GitHub unless user taps Open App
           state.androidFallbackTimers.push(
             setTimeout(function () {
               if (appOpened || document.hidden || state.userChoseMobileWeb) return;
@@ -1351,9 +1353,9 @@
                   document.removeEventListener('visibilitychange', onVisChange);
                   if (appOpened || document.hidden || state.userChoseMobileWeb) return;
                   triggerGitHubApkDownload(apkUrl, roomId);
-                }, 2000)
+                }, 1800)
               );
-            }, 1100)
+            }, 950)
           );
         }
         return true;
@@ -4052,9 +4054,25 @@
 
   async function init() {
     el.deviceNameInput.value = state.deviceName;
-    await loadReleaseConfigOnly();
+    if (isFallbackGitHubRepo()) {
+      await loadReleaseConfigOnly();
+    } else {
+      loadReleaseConfigOnly();
+    }
     syncApkAndQrLinks();
     el.apkVersionLabel.textContent = 'v' + state.latestRelease.versionName;
+
+    // Fast-path Android QR scan handoff BEFORE waiting on IndexedDB
+    var earlyParams = new URLSearchParams(window.location.search);
+    var earlyUrlRoom = sanitizeRoomCode(earlyParams.get('room'));
+    if (
+      /Android/i.test(navigator.userAgent) &&
+      earlyUrlRoom.length >= 4 &&
+      earlyParams.get('web') !== '1'
+    ) {
+      state.roomId = earlyUrlRoom;
+      handleAndroidHandoff(earlyUrlRoom);
+    }
 
     await openLocalDb();
     await migrateLegacyLocalStorageHistory();

@@ -703,13 +703,10 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   })();
 
   const pairingUrl = (() => {
-    const url = new URL(window.location.href);
+    const url = new URL(window.location.origin + window.location.pathname);
     url.searchParams.set('room', roomId);
-    url.searchParams.delete('pair');
     if (!isPlaceholderRepo) {
       url.searchParams.set('gh', `${githubUser}/${githubRepo}`);
-    } else {
-      url.searchParams.delete('gh');
     }
     return url.toString();
   })();
@@ -717,6 +714,9 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   const qrScanUrl = (() => {
     const url = new URL(pairingUrl);
     url.searchParams.set('pair', '1');
+    if (!isPlaceholderRepo) {
+      url.searchParams.set('apkUrl', latestRelease.apkUrl);
+    }
     url.searchParams.set('v', String(latestRelease.versionCode));
     url.searchParams.set('latestName', latestRelease.versionName);
     return url.toString();
@@ -735,7 +735,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     if (qrHeroCanvasRef.current && peers.length === 0) {
       QRCode.toCanvas(qrHeroCanvasRef.current, qrScanUrl, {
         width: 268,
-        margin: 1,
+        margin: 2,
         errorCorrectionLevel: 'M',
         color: { dark: '#090D16', light: '#FFFFFF' },
       }).catch((err) => console.error('Hero QR render error:', err));
@@ -743,12 +743,41 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   }, [qrScanUrl, showQrPanel, peers.length]);
 
   useEffect(() => {
-    if (!isAndroidBrowser || !isPairScanLanding || isPlaceholderRepo) return;
-    const timer = window.setTimeout(() => {
+    const params = new URLSearchParams(window.location.search);
+    const hasRoomParam = Boolean(params.get('room')?.trim());
+    const forceWeb = params.get('web') === '1';
+    if (!isAndroidBrowser || (!isPairScanLanding && !hasRoomParam) || forceWeb) return;
+
+    let appOpened = false;
+    const markOpened = () => {
+      appOpened = true;
+    };
+    const onVisChange = () => {
+      if (document.hidden) appOpened = true;
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    window.addEventListener('pagehide', markOpened, { once: true });
+    window.addEventListener('blur', markOpened, { once: true });
+
+    try {
       window.location.href = androidIntentUri;
-    }, 350);
-    return () => window.clearTimeout(timer);
-  }, [isAndroidBrowser, isPairScanLanding, isPlaceholderRepo, androidIntentUri]);
+    } catch {
+      // ignore
+    }
+
+    const fallbackTimer = window.setTimeout(() => {
+      if (!appOpened && !document.hidden && !isPlaceholderRepo) {
+        window.location.assign(latestRelease.apkUrl);
+      }
+    }, 2200);
+
+    return () => {
+      window.clearTimeout(fallbackTimer);
+      document.removeEventListener('visibilitychange', onVisChange);
+      window.removeEventListener('pagehide', markOpened);
+      window.removeEventListener('blur', markOpened);
+    };
+  }, [isAndroidBrowser, isPairScanLanding, isPlaceholderRepo, androidIntentUri, latestRelease.apkUrl]);
 
   useEffect(() => {
     if (history.length > 0) {

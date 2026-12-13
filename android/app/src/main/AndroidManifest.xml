@@ -100,6 +100,16 @@
                     android:host="pair" />
             </intent-filter>
 
+            <!-- Direct HTTPS QR link on Cloudflare Workers so installed phones open LANBridge directly -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="lanbridge.techspot.workers.dev" />
+            </intent-filter>
+
             <!-- Appear in Android system Share sheet for single file sharing -->
             <intent-filter android:label="Share via LANBridge">
                 <action android:name="android.intent.action.SEND" />
