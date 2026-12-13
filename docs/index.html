@@ -8,14 +8,16 @@
       name="description"
       content="Zero-config QR-paired P2P local network file transfer with instant device detection, custom device names, IndexedDB history, PC output folder selection, and 1-hour persistent sessions."
     />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
-      rel="stylesheet"
-    />
-    <link rel="stylesheet" href="./style.css?v=20261212b" />
-    <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+    <meta name="theme-color" content="#090D16" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="LANBridge" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="stylesheet" href="./style.css?v=20261213a" />
+    <script src="./qrcode-local.js"></script>
   </head>
   <body>
     <div id="appShell" class="wa-shell">
@@ -163,6 +165,22 @@
           </div>
 
           <div class="wa-chat-header__right">
+            <!-- Installable PC PWA Button (auto-hides once installed in standalone mode) -->
+            <button
+              id="installPwaBtn"
+              type="button"
+              class="btn btn--primary btn--sm"
+              title="Install LANBridge as an offline-ready PC desktop app"
+              hidden
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+              <span>Install App</span>
+            </button>
+
             <!-- PC Output Folder Quick Button -->
             <button
               id="chooseFolderBtn"
@@ -204,10 +222,22 @@
           <span id="detectedBannerText" class="wa-detected-text">1 device detected</span>
         </div>
 
+        <!-- Offline Mode & Local Wi-Fi Direct Banner -->
+        <div id="offlineBanner" class="wa-offline-banner" hidden>
+          <div class="wa-offline-banner__left">
+            <span class="wa-offline-dot" aria-hidden="true"></span>
+            <span>Offline Mode — App running from local cache. Connect directly to your phone's local Wi-Fi URL without internet.</span>
+          </div>
+          <button id="offlineOpenSettingsBtn" type="button" class="btn btn--amber btn--sm">
+            Offline LAN Connect
+          </button>
+        </div>
+
         <!-- Local DB History Filter Bar -->
         <div class="wa-filter-bar">
           <div class="tab-group" role="tablist" aria-label="Transfer history filter">
             <button type="button" class="tab-btn tab-btn--active" data-history-tab="all">All</button>
+            <button type="button" class="tab-btn" data-history-tab="messages">Messages</button>
             <button type="button" class="tab-btn" data-history-tab="received">Received</button>
             <button type="button" class="tab-btn" data-history-tab="sent">Sent</button>
           </div>
@@ -262,7 +292,7 @@
           <ul id="queueList" class="wa-staged-chips"></ul>
         </section>
 
-        <!-- Bottom Composer Bar (Unrestricted Any File Picker + Media Picker + Send) -->
+        <!-- Bottom Composer Bar (Real-time Messages + Unrestricted Any File Picker + Media Picker + Send) -->
         <footer class="wa-composer">
           <input id="fileInput" type="file" multiple hidden />
           <input id="mediaInput" type="file" accept="image/*,video/*" multiple hidden />
@@ -293,9 +323,14 @@
             <span>Media</span>
           </button>
 
-          <button id="composerDropTrigger" type="button" class="wa-composer-input">
-            <span id="composerPrompt">Drop any file here or click to browse all file types...</span>
-          </button>
+          <input
+            id="messageInput"
+            type="text"
+            class="wa-composer-text-input"
+            placeholder="Type a message or caption to send along with files..."
+            autocomplete="off"
+            aria-label="Message or file caption"
+          />
 
           <button id="sendQueueBtn" type="button" class="btn btn--primary wa-send-btn" disabled>
             <span>Send</span>
@@ -388,6 +423,43 @@
             </div>
           </section>
 
+          <!-- Real-Time Popups & Sound -->
+          <section class="settings-card">
+            <div class="wa-field-label">Real-Time Popups &amp; Alerts</div>
+            <p id="settingsPopupStatus" class="settings-value">In-app heads-up popups active</p>
+            <div class="settings-btn-row">
+              <button id="settingsDesktopNotifBtn" type="button" class="btn btn--cyan btn--sm">
+                Enable Desktop Popups
+              </button>
+              <button id="settingsSoundToggle" type="button" class="btn btn--ghost btn--sm">
+                Sound: ON
+              </button>
+            </div>
+            <p class="settings-hint">Receive floating heads-up popups with Quick Reply when messages or files arrive.</p>
+          </section>
+
+          <!-- Offline PC App & No-Internet Local Wi-Fi Mode -->
+          <section class="settings-card">
+            <div class="wa-field-label">Install PC App &amp; Offline Wi-Fi Mode</div>
+            <p id="settingsPwaStatus" class="settings-value">Installable offline-ready PC app</p>
+            <div class="settings-btn-row" style="margin-bottom: 10px;">
+              <button id="settingsInstallPwaBtn" type="button" class="btn btn--primary btn--sm">
+                Install PC App
+              </button>
+            </div>
+            <form id="offlineLanForm" class="wa-device-name-form">
+              <input
+                id="offlineLanInput"
+                type="text"
+                class="wa-name-input mono"
+                placeholder="Phone Wi-Fi IP e.g. 192.168.1.24:8765"
+                autocomplete="off"
+              />
+              <button type="submit" class="btn btn--amber btn--sm">Open LAN</button>
+            </form>
+            <p class="settings-hint">No internet? Connect PC &amp; phone to the same Wi-Fi or hotspot, enter the Offline LAN IP shown in the Android app, and transfer with zero internet.</p>
+          </section>
+
           <!-- Android APK Download -->
           <section class="settings-card">
             <div class="wa-field-label">Android App</div>
@@ -433,8 +505,11 @@
       </div>
     </div>
 
+    <!-- REAL-TIME FLOATING HEADS-UP POPUP NOTIFICATIONS (PC / Mobile Web) -->
+    <div id="realtimePopupStack" class="popup-stack" aria-live="assertive"></div>
+
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <script src="./app.js?v=20261212b"></script>
+    <script src="./app.js?v=20261213a"></script>
   </body>
 </html>

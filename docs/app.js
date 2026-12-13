@@ -110,9 +110,19 @@
     mediaInput: document.getElementById('mediaInput'),
     attachMediaBtn: document.getElementById('attachMediaBtn'),
     attachFileBtn: document.getElementById('attachFileBtn'),
-    composerDropTrigger: document.getElementById('composerDropTrigger'),
-    composerPrompt: document.getElementById('composerPrompt'),
+    messageInput: document.getElementById('messageInput'),
     sendQueueBtn: document.getElementById('sendQueueBtn'),
+    installPwaBtn: document.getElementById('installPwaBtn'),
+    offlineBanner: document.getElementById('offlineBanner'),
+    offlineOpenSettingsBtn: document.getElementById('offlineOpenSettingsBtn'),
+    settingsPopupStatus: document.getElementById('settingsPopupStatus'),
+    settingsDesktopNotifBtn: document.getElementById('settingsDesktopNotifBtn'),
+    settingsSoundToggle: document.getElementById('settingsSoundToggle'),
+    settingsPwaStatus: document.getElementById('settingsPwaStatus'),
+    settingsInstallPwaBtn: document.getElementById('settingsInstallPwaBtn'),
+    offlineLanForm: document.getElementById('offlineLanForm'),
+    offlineLanInput: document.getElementById('offlineLanInput'),
+    realtimePopupStack: document.getElementById('realtimePopupStack'),
     toast: document.getElementById('toast'),
   };
 
@@ -152,6 +162,10 @@
     pruneTimer: null,
     sessionClockTimer: null,
     wakeLock: null,
+    deferredInstallPrompt: null,
+    isStandalone: false,
+    soundEnabled: loadSoundPreference(),
+    savedLanHost: loadSavedLanHost(),
   };
 
   /* ===================== MQTT 3.1.1 + BINARY CODEC ===================== */
@@ -284,6 +298,214 @@
       if (saved && saved.trim()) return saved.trim().slice(0, 32);
     } catch (e) {}
     return detectDefaultDeviceName();
+  }
+
+  function loadSoundPreference() {
+    try {
+      return localStorage.getItem('lanbridge_popup_sound') !== 'off';
+    } catch (e) {
+      return true;
+    }
+  }
+
+  function loadSavedLanHost() {
+    try {
+      return localStorage.getItem('lanbridge_offline_lan_host') || '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function playNotificationChime() {
+    if (!state.soundEnabled) return;
+    try {
+      var AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      var ctx = new AudioCtx();
+      var osc = ctx.createOscillator();
+      var gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(660, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(990, ctx.currentTime + 0.11);
+      gain.gain.setValueAtTime(0.001, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.11, ctx.currentTime + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.24);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.25);
+    } catch (e) {}
+  }
+
+  function triggerDesktopNotification(title, body) {
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    if (document.visibilityState === 'visible' && document.hasFocus()) return;
+    try {
+      var n = new Notification(title, {
+        body: body,
+        icon: './icons/pwa-192x192.png',
+        badge: './icons/pwa-192x192.png',
+        silent: !state.soundEnabled,
+      });
+      n.onclick = function () {
+        try {
+          window.focus();
+        } catch (e) {}
+        n.close();
+      };
+    } catch (e) {}
+  }
+
+  function showRealtimePopup(opts) {
+    if (!el.realtimePopupStack) return;
+    playNotificationChime();
+    triggerDesktopNotification(
+      (opts.senderName || 'LANBridge') + ' · ' + (opts.kindLabel || 'New Message'),
+      opts.body || ''
+    );
+
+    var card = document.createElement('div');
+    card.className = 'popup-card';
+
+    var head = document.createElement('div');
+    head.className = 'popup-card__head';
+
+    var sender = document.createElement('div');
+    sender.className = 'popup-card__sender';
+    var av = document.createElement('span');
+    av.className = 'popup-card__avatar';
+    av.textContent = initials(opts.senderName || 'LB');
+    var meta = document.createElement('div');
+    meta.className = 'popup-card__meta';
+    var nameEl = document.createElement('span');
+    nameEl.className = 'popup-card__name';
+    nameEl.textContent = opts.senderName || 'Connected Device';
+    var kindEl = document.createElement('span');
+    kindEl.className = 'popup-card__kind';
+    kindEl.textContent = opts.kindLabel || 'New Message';
+    meta.appendChild(nameEl);
+    meta.appendChild(kindEl);
+    sender.appendChild(av);
+    sender.appendChild(meta);
+
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'popup-card__close';
+    closeBtn.textContent = '✕';
+    closeBtn.setAttribute('aria-label', 'Dismiss popup');
+
+    head.appendChild(sender);
+    head.appendChild(closeBtn);
+    card.appendChild(head);
+
+    var bodyEl = document.createElement('div');
+    bodyEl.className = 'popup-card__body';
+    bodyEl.textContent = opts.body || '';
+    card.appendChild(bodyEl);
+
+    var replyForm = document.createElement('form');
+    replyForm.className = 'popup-card__reply-form';
+    var replyInput = document.createElement('input');
+    replyInput.type = 'text';
+    replyInput.className = 'popup-card__reply-input';
+    replyInput.placeholder = 'Quick reply to ' + (opts.senderName || 'device') + '...';
+    var replyBtn = document.createElement('button');
+    replyBtn.type = 'submit';
+    replyBtn.className = 'btn btn--primary btn--sm';
+    replyBtn.textContent = 'Reply';
+    replyForm.appendChild(replyInput);
+    replyForm.appendChild(replyBtn);
+    card.appendChild(replyForm);
+
+    var dismissTimer = setTimeout(dismiss, 9500);
+    function dismiss() {
+      clearTimeout(dismissTimer);
+      if (card.parentNode) card.parentNode.removeChild(card);
+    }
+
+    replyInput.addEventListener('focus', function () {
+      clearTimeout(dismissTimer);
+    });
+    closeBtn.addEventListener('click', dismiss);
+    replyForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var txt = replyInput.value.trim();
+      if (!txt) return;
+      sendChatMessage(txt, opts.peerId || null, []);
+      dismiss();
+    });
+
+    el.realtimePopupStack.insertBefore(card, el.realtimePopupStack.firstChild);
+    while (el.realtimePopupStack.children.length > 3) {
+      el.realtimePopupStack.removeChild(el.realtimePopupStack.lastChild);
+    }
+  }
+
+  function updatePwaInstallUi() {
+    var standalone =
+      (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+      window.navigator.standalone === true;
+    state.isStandalone = standalone;
+    if (standalone) {
+      el.installPwaBtn.hidden = true;
+      el.settingsInstallPwaBtn.hidden = true;
+      el.settingsPwaStatus.textContent = 'Installed PC App (Offline-ready standalone mode)';
+    } else if (state.deferredInstallPrompt) {
+      el.installPwaBtn.hidden = false;
+      el.settingsInstallPwaBtn.hidden = false;
+      el.settingsPwaStatus.textContent = 'Ready to install as standalone PC app';
+    } else {
+      el.installPwaBtn.hidden = false;
+      el.settingsInstallPwaBtn.hidden = false;
+      el.settingsPwaStatus.textContent = 'Install via button or browser menu (works offline)';
+    }
+  }
+
+  async function triggerPwaInstall() {
+    if (state.deferredInstallPrompt) {
+      state.deferredInstallPrompt.prompt();
+      try {
+        var choice = await state.deferredInstallPrompt.userChoice;
+        if (choice && choice.outcome === 'accepted') {
+          state.deferredInstallPrompt = null;
+          showToast('LANBridge PC App installed!');
+        }
+      } catch (e) {}
+      updatePwaInstallUi();
+      return;
+    }
+    var isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+    if (isIos) {
+      showToast('Safari: Tap Share -> Add to Home Screen');
+    } else {
+      showToast('In Chrome/Edge: Click the Install icon in the address bar or menu -> Install LANBridge');
+    }
+  }
+
+  function updateOnlineOfflineUi() {
+    var online = navigator.onLine !== false;
+    el.offlineBanner.hidden = online;
+    if (!online) {
+      el.statusText.textContent = 'Offline Mode · Local LAN Ready';
+    }
+  }
+
+  function updateDesktopNotifUi() {
+    if (typeof Notification === 'undefined') {
+      el.settingsPopupStatus.textContent = 'In-app real-time popups active';
+      el.settingsDesktopNotifBtn.hidden = true;
+      return;
+    }
+    if (Notification.permission === 'granted') {
+      el.settingsPopupStatus.textContent = 'In-app + OS Desktop popups enabled';
+      el.settingsDesktopNotifBtn.textContent = 'Desktop Popups: ON';
+    } else if (Notification.permission === 'denied') {
+      el.settingsPopupStatus.textContent = 'OS notifications blocked in browser settings';
+      el.settingsDesktopNotifBtn.textContent = 'Notifications Blocked';
+    } else {
+      el.settingsPopupStatus.textContent = 'In-app popups active · Enable OS popups below';
+      el.settingsDesktopNotifBtn.textContent = 'Enable Desktop Popups';
+    }
   }
 
   function saveDeviceName(raw) {
@@ -781,6 +1003,15 @@
 
   function drawQrOnSingleCanvas(canvas, payload) {
     if (!canvas) return;
+    if (window.LANBridgeQR && typeof window.LANBridgeQR.toCanvas === 'function') {
+      window.LANBridgeQR.toCanvas(canvas, payload, {
+        width: canvas.width,
+        margin: 2,
+        errorCorrectionLevel: 'M',
+        color: { dark: '#090D16', light: '#FFFFFF' },
+      }).catch(function () {});
+      return;
+    }
     var ctx = canvas.getContext('2d');
     if (!ctx) return;
 
@@ -998,6 +1229,8 @@
             registerIncomingFileMeta(m.meta, peerId, peer ? peer.name : 'Connected Device');
           } else if (m.t === 'file-done' && m.id) {
             registerIncomingFileDone(String(m.id));
+          } else if (m.t === 'chat-msg' && m.text) {
+            registerIncomingMessage(m, peerId, peer ? peer.name : 'Connected Device');
           }
         } catch (e) {}
       } else if (ev.data instanceof ArrayBuffer) {
@@ -1170,6 +1403,10 @@
       registerIncomingFileChunk(String(msg.id), base64ToBytes(String(msg.b64)));
     } else if (t === 'file-done' && msg.id) {
       registerIncomingFileDone(String(msg.id));
+    } else if (t === 'chat-msg' && msg.text) {
+      var p3 = state.peers.get(peerId);
+      if (p3) p3.lastSeen = Date.now();
+      registerIncomingMessage(msg, peerId, p3 ? p3.name : 'Connected Device');
     }
   }
 
@@ -1340,6 +1577,9 @@
         registerIncomingFileChunk(msg.id, msg.chunk);
       } else if (msg.type === 'file-done') {
         registerIncomingFileDone(msg.id);
+      } else if (msg.type === 'chat-msg' && msg.text) {
+        var peerMsg = state.peers.get(msg.from);
+        registerIncomingMessage(msg, msg.from, peerMsg ? peerMsg.name : 'Browser Tab');
       }
     };
     bc.postMessage({
@@ -1579,7 +1819,7 @@
         (peer.transport === 'p2p' ? 'P2P Direct' : 'Connected') +
         ' · 1h hold';
       el.pushUpdateBtn.hidden = !isPeerOutdated(peer);
-      el.composerPrompt.textContent = 'Drop any file or click to send to ' + peer.name + '...';
+      el.messageInput.placeholder = 'Type a message or caption to send to ' + peer.name + '...';
     } else {
       el.activeAvatar.className = 'wa-avatar wa-avatar--all';
       el.activeAvatar.textContent = 'ALL';
@@ -1589,10 +1829,10 @@
           ? count + (count === 1 ? ' device detected' : ' devices detected') + ' · 1h keep-alive active'
           : 'Scan the big QR code below with your Android phone';
       el.pushUpdateBtn.hidden = true;
-      el.composerPrompt.textContent =
+      el.messageInput.placeholder =
         count > 0
-          ? 'Drop any file here or click to pick any file type for all devices...'
-          : 'Pick any files now — ready to send immediately once a device connects...';
+          ? 'Type a message or caption to send along with files...'
+          : 'Type a message or pick files — sends as soon as a device connects...';
     }
 
     renderQueueList();
@@ -1615,7 +1855,8 @@
     var readyCount = state.queue.filter(function (i) {
       return i.status === 'queued';
     }).length;
-    el.sendQueueBtn.disabled = readyCount === 0 || state.peers.size === 0;
+    var hasMessageText = Boolean(el.messageInput && el.messageInput.value.trim().length > 0);
+    el.sendQueueBtn.disabled = (readyCount === 0 && !hasMessageText) || state.peers.size === 0;
 
     el.queueList.innerHTML = '';
     pending.forEach(function (item) {
@@ -1648,7 +1889,11 @@
 
   function renderHistoryList() {
     var filtered = state.history.filter(function (item) {
-      if (state.historyTab !== 'all' && item.direction !== state.historyTab) return false;
+      if (state.historyTab === 'messages') {
+        if (item.kind !== 'message' && !item.caption) return false;
+      } else if (state.historyTab !== 'all' && item.direction !== state.historyTab) {
+        return false;
+      }
       if (state.selectedTargetId && item.peerId && item.peerId !== state.selectedTargetId) return false;
       return true;
     });
@@ -1677,7 +1922,7 @@
           : 'wa-bubble-row wa-bubble-row--received';
 
       var bubble = document.createElement('div');
-      bubble.className = 'wa-bubble';
+      bubble.className = item.kind === 'message' ? 'wa-bubble wa-bubble--message' : 'wa-bubble';
 
       var peerHeader = document.createElement('div');
       peerHeader.className = 'wa-bubble__peer';
@@ -1687,51 +1932,81 @@
           : 'Sent to: ' + (item.peerName || 'Connected Device');
       bubble.appendChild(peerHeader);
 
-      var main = document.createElement('div');
-      main.className = 'wa-bubble__main';
+      if (item.kind === 'message') {
+        var msgBody = document.createElement('div');
+        msgBody.className = 'wa-bubble__msg';
+        msgBody.textContent = item.text || item.name || '';
+        bubble.appendChild(msgBody);
 
-      var info = document.createElement('div');
-      info.className = 'wa-bubble__info';
-      var name = document.createElement('span');
-      name.className = 'wa-bubble__name';
-      name.textContent = item.name;
-      var meta = document.createElement('div');
-      meta.className = 'wa-bubble__meta';
-      meta.textContent =
-        formatBytes(item.size) +
-        (item.status === 'completed'
-          ? ' · ' + (item.speedMbps || 0).toFixed(2) + ' MB/s'
-          : ' · ' + item.progress + '%');
-      info.appendChild(name);
-      info.appendChild(meta);
+        var actionsRow = document.createElement('div');
+        actionsRow.className = 'wa-bubble__actions-row';
+        var copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'wa-bubble__copy';
+        copyBtn.textContent = 'Copy message';
+        copyBtn.addEventListener('click', function () {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(item.text || item.name || '').then(function () {
+              showToast('Message copied');
+            });
+          }
+        });
+        actionsRow.appendChild(copyBtn);
+        bubble.appendChild(actionsRow);
+      } else {
+        var main = document.createElement('div');
+        main.className = 'wa-bubble__main';
 
-      if (item.direction === 'received' && item.savedTo && item.status === 'completed') {
-        var saved = document.createElement('div');
-        saved.className = 'wa-bubble__saved';
-        saved.textContent = 'Saved to ' + item.savedTo;
-        info.appendChild(saved);
-      }
-      main.appendChild(info);
+        var info = document.createElement('div');
+        info.className = 'wa-bubble__info';
+        var name = document.createElement('span');
+        name.className = 'wa-bubble__name';
+        name.textContent = item.name;
+        var meta = document.createElement('div');
+        meta.className = 'wa-bubble__meta';
+        meta.textContent =
+          formatBytes(item.size) +
+          (item.status === 'completed'
+            ? ' · ' + (item.speedMbps || 0).toFixed(2) + ' MB/s'
+            : ' · ' + item.progress + '%');
+        info.appendChild(name);
+        info.appendChild(meta);
 
-      if (item.direction === 'received' && item.blobUrl) {
-        var dl = document.createElement('a');
-        dl.className = 'btn btn--cyan btn--sm';
-        dl.href = item.blobUrl;
-        dl.download = item.name;
-        dl.textContent = 'Save Copy';
-        main.appendChild(dl);
-      }
+        if (item.direction === 'received' && item.savedTo && item.status === 'completed') {
+          var saved = document.createElement('div');
+          saved.className = 'wa-bubble__saved';
+          saved.textContent = 'Saved to ' + item.savedTo;
+          info.appendChild(saved);
+        }
+        main.appendChild(info);
 
-      bubble.appendChild(main);
+        if (item.direction === 'received' && item.blobUrl) {
+          var dl = document.createElement('a');
+          dl.className = 'btn btn--cyan btn--sm';
+          dl.href = item.blobUrl;
+          dl.download = item.name;
+          dl.textContent = 'Save Copy';
+          main.appendChild(dl);
+        }
 
-      if (item.status !== 'completed') {
-        var track = document.createElement('div');
-        track.className = 'progress-track';
-        var fill = document.createElement('div');
-        fill.className = 'progress-fill';
-        fill.style.width = item.progress + '%';
-        track.appendChild(fill);
-        bubble.appendChild(track);
+        bubble.appendChild(main);
+
+        if (item.caption) {
+          var cap = document.createElement('div');
+          cap.className = 'wa-bubble__caption';
+          cap.textContent = item.caption;
+          bubble.appendChild(cap);
+        }
+
+        if (item.status !== 'completed') {
+          var track = document.createElement('div');
+          track.className = 'progress-track';
+          var fill = document.createElement('div');
+          fill.className = 'progress-fill';
+          fill.style.width = item.progress + '%';
+          track.appendChild(fill);
+          bubble.appendChild(track);
+        }
       }
 
       var foot = document.createElement('div');
@@ -1744,6 +2019,8 @@
         item.status === 'completed'
           ? item.direction === 'sent'
             ? '✓✓ Sent'
+            : item.kind === 'message'
+            ? '✓ Received'
             : '✓ Saved in Local DB'
           : 'Transferring...';
       foot.appendChild(timeSpan);
@@ -1759,22 +2036,131 @@
     }
   }
 
-  /* ===================== INCOMING & OUTGOING FILE TRANSFERS ===================== */
+  /* ===================== REAL-TIME MESSAGES & FILE TRANSFERS ===================== */
+  function registerIncomingMessage(msg, peerId, peerName) {
+    var text = String(msg.text || '').trim();
+    if (!text) return;
+    var msgId = String(msg.id || 'msg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6));
+    if (state.history.some(function (h) { return h.id === msgId; })) return;
+    persistOneHourSession(state.roomId, true);
+    var senderName = (msg.senderName && String(msg.senderName).trim()) || peerName || 'Connected Device';
+    var rec = {
+      id: msgId,
+      kind: 'message',
+      name: text.slice(0, 60),
+      text: text,
+      size: text.length,
+      direction: 'received',
+      peerId: peerId,
+      peerName: senderName,
+      savedTo: 'Local DB',
+      speedMbps: 0,
+      progress: 100,
+      status: 'completed',
+      timestamp: Number(msg.timestamp) || Date.now(),
+      blobUrl: null,
+    };
+    state.history.unshift(rec);
+    dbPutTransfer(rec);
+    renderHistoryList();
+    showRealtimePopup({
+      peerId: peerId,
+      senderName: senderName,
+      kindLabel: 'New Message',
+      body: text,
+    });
+  }
+
+  function sendChatMessage(text, overrideTargetId, attachedFiles) {
+    var cleaned = String(text || '').trim();
+    if (!cleaned || state.peers.size === 0) return;
+    persistOneHourSession(state.roomId, true);
+
+    var targetId = overrideTargetId !== undefined ? overrideTargetId : state.selectedTargetId;
+    var selectedPeer = targetId ? state.peers.get(targetId) : null;
+    var targets = selectedPeer ? [selectedPeer] : Array.from(state.peers.values());
+    var targetName = selectedPeer ? selectedPeer.name : 'All Connected (' + state.peers.size + ')';
+    var msgId = 'msg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    var ts = Date.now();
+
+    targets.forEach(function (p) {
+      if (p.transport === 'local') {
+        state.bc && state.bc.postMessage({
+          type: 'chat-msg',
+          id: msgId,
+          from: localClientId,
+          target: p.id,
+          senderName: state.deviceName,
+          text: cleaned,
+          attachedFiles: attachedFiles || [],
+          timestamp: ts,
+        });
+      } else {
+        var rtc = state.rtcSessions.get(p.id);
+        if (rtc && rtc.dc && rtc.dc.readyState === 'open') {
+          try {
+            rtc.dc.send(JSON.stringify({
+              t: 'chat-msg',
+              id: msgId,
+              senderName: state.deviceName,
+              text: cleaned,
+              attachedFiles: attachedFiles || [],
+              timestamp: ts,
+            }));
+          } catch (e) {}
+        }
+        publishSignal({
+          type: 'chat-msg',
+          id: msgId,
+          target: p.id,
+          senderName: state.deviceName,
+          text: cleaned,
+          attachedFiles: attachedFiles || [],
+          timestamp: ts,
+        }, true, false);
+      }
+    });
+
+    var rec = {
+      id: msgId,
+      kind: 'message',
+      name: cleaned.slice(0, 60),
+      text: cleaned,
+      size: cleaned.length,
+      direction: 'sent',
+      peerId: selectedPeer ? selectedPeer.id : null,
+      peerName: targetName,
+      savedTo: 'Sent',
+      speedMbps: 0,
+      progress: 100,
+      status: 'completed',
+      timestamp: ts,
+      blobUrl: null,
+    };
+    state.history.unshift(rec);
+    dbPutTransfer(rec);
+    renderHistoryList();
+  }
+
   function registerIncomingFileMeta(meta, peerId, peerName) {
     if (!meta || !meta.id) return;
     persistOneHourSession(state.roomId, true);
     var senderName = (meta.senderName && String(meta.senderName).trim()) || peerName || 'Connected Device';
+    var caption = meta.caption ? String(meta.caption).trim() : '';
     state.incomingBuffers.set(meta.id, {
       chunks: [],
       name: meta.name || 'file',
       size: Number(meta.size) || 0,
       mime: meta.mime || 'application/octet-stream',
+      caption: caption,
       received: 0,
       startedAt: performance.now(),
     });
     state.history.unshift({
       id: meta.id,
+      kind: 'file',
       name: meta.name || 'file',
+      caption: caption,
       size: Number(meta.size) || 0,
       direction: 'received',
       peerId: peerId,
@@ -1829,7 +2215,15 @@
     }
     if (completedItem) {
       await dbPutTransfer(completedItem);
-      showToast('Received "' + completedItem.name + '" from ' + completedItem.peerName + ' (' + savedTo + ')');
+      showRealtimePopup({
+        peerId: completedItem.peerId,
+        senderName: completedItem.peerName,
+        kindLabel: 'File Received · ' + formatBytes(completedItem.size),
+        body:
+          completedItem.name +
+          (completedItem.caption ? '\n"' + completedItem.caption + '"' : '') +
+          '\nSaved to ' + savedTo,
+      });
     }
     renderHistoryList();
   }
@@ -1863,26 +2257,39 @@
     if (state.peers.size === 0) return;
     persistOneHourSession(state.roomId, true);
 
+    var captionText = el.messageInput ? el.messageInput.value.trim() : '';
+    var pending = state.queue.filter(function (item) {
+      return item.status === 'queued';
+    });
+
+    if (pending.length === 0) {
+      if (captionText) {
+        sendChatMessage(captionText, undefined, []);
+        el.messageInput.value = '';
+        renderQueueList();
+      }
+      return;
+    }
+
+    if (el.messageInput) el.messageInput.value = '';
     var selectedPeer = state.selectedTargetId ? state.peers.get(state.selectedTargetId) : null;
     var targets = selectedPeer ? [selectedPeer] : Array.from(state.peers.values());
     var targetName = selectedPeer ? selectedPeer.name : 'All Connected (' + state.peers.size + ')';
     var targetPeerId = selectedPeer ? selectedPeer.id : null;
-
-    var pending = state.queue.filter(function (item) {
-      return item.status === 'queued';
-    });
 
     for (var i = 0; i < pending.length; i++) {
       var item = pending[i];
       item.status = 'sending';
       renderQueueList();
 
+      var itemCaption = i === 0 ? captionText : '';
       var metaPayload = {
         id: item.id,
         name: item.file.name,
         size: item.file.size,
         mime: item.file.type || 'application/octet-stream',
         senderName: state.deviceName,
+        caption: itemCaption,
       };
 
       var p2pTargets = [];
@@ -1972,7 +2379,9 @@
 
       var sentRecord = {
         id: item.id,
+        kind: 'file',
         name: item.file.name,
+        caption: itemCaption,
         size: item.file.size,
         direction: 'sent',
         peerId: targetPeerId,
@@ -1994,7 +2403,7 @@
       return row.status !== 'completed';
     });
     renderQueueList();
-    showToast('Files sent to ' + targetName);
+    showToast(captionText ? 'Files + message sent to ' + targetName : 'Files sent to ' + targetName);
   }
 
   /* ===================== ROOM & SETTINGS LIFECYCLE ===================== */
@@ -2141,8 +2550,12 @@
     el.attachMediaBtn.addEventListener('click', function () {
       el.mediaInput.click();
     });
-    el.composerDropTrigger.addEventListener('click', function () {
-      el.fileInput.click();
+    el.messageInput.addEventListener('input', renderQueueList);
+    el.messageInput.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendQueuedFiles();
+      }
     });
     el.fileInput.addEventListener('change', function () {
       enqueueFiles(el.fileInput.files);
@@ -2216,7 +2629,70 @@
         requestScreenWakeLock();
       }
     });
+    // PWA Service Worker + Install Prompt + Offline Mode + Desktop Popups + Offline LAN
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('./sw.js').catch(function () {});
+    }
+    window.addEventListener('beforeinstallprompt', function (e) {
+      e.preventDefault();
+      state.deferredInstallPrompt = e;
+      updatePwaInstallUi();
+    });
+    window.addEventListener('appinstalled', function () {
+      state.deferredInstallPrompt = null;
+      updatePwaInstallUi();
+      showToast('LANBridge installed on this PC!');
+    });
+    el.installPwaBtn.addEventListener('click', triggerPwaInstall);
+    el.settingsInstallPwaBtn.addEventListener('click', triggerPwaInstall);
+    el.offlineOpenSettingsBtn.addEventListener('click', function () {
+      setSettingsOpen(true);
+      setTimeout(function () {
+        el.offlineLanInput && el.offlineLanInput.focus();
+      }, 80);
+    });
+    el.settingsSoundToggle.textContent = state.soundEnabled ? 'Sound: ON' : 'Sound: OFF';
+    el.settingsSoundToggle.addEventListener('click', function () {
+      state.soundEnabled = !state.soundEnabled;
+      try {
+        localStorage.setItem('lanbridge_popup_sound', state.soundEnabled ? 'on' : 'off');
+      } catch (e) {}
+      el.settingsSoundToggle.textContent = state.soundEnabled ? 'Sound: ON' : 'Sound: OFF';
+      if (state.soundEnabled) playNotificationChime();
+    });
+    el.settingsDesktopNotifBtn.addEventListener('click', function () {
+      if (typeof Notification === 'undefined') return;
+      Notification.requestPermission().then(function () {
+        updateDesktopNotifUi();
+        if (Notification.permission === 'granted') {
+          showToast('Desktop popup notifications enabled!');
+        }
+      });
+    });
+    if (state.savedLanHost) {
+      el.offlineLanInput.value = state.savedLanHost;
+    }
+    el.offlineLanForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var raw = el.offlineLanInput.value.trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+      if (!raw) {
+        showToast('Enter the Phone Wi-Fi IP shown in the Android app (e.g. 192.168.1.24:8765)');
+        return;
+      }
+      var hostWithPort = raw.indexOf(':') === -1 ? raw + ':8765' : raw;
+      try {
+        localStorage.setItem('lanbridge_offline_lan_host', hostWithPort);
+      } catch (err) {}
+      window.location.href = 'http://' + hostWithPort + '/';
+    });
+
+    updatePwaInstallUi();
+    updateDesktopNotifUi();
+    updateOnlineOfflineUi();
+    window.addEventListener('offline', updateOnlineOfflineUi);
+
     window.addEventListener('online', function () {
+      updateOnlineOfflineUi();
       if (!state.ntfySource || state.ntfySource.readyState === 2) {
         connectNtfySse();
       }

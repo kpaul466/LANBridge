@@ -3,6 +3,10 @@ import deployPagesYml from '../../.github/workflows/deploy-pages.yml?raw';
 import docsIndexHtml from '../../docs/index.html?raw';
 import docsStyleCss from '../../docs/style.css?raw';
 import docsAppJs from '../../docs/app.js?raw';
+import docsManifest from '../../docs/manifest.webmanifest?raw';
+import docsSwJs from '../../docs/sw.js?raw';
+import docsQrcodeLocalJs from '../../docs/qrcode-local.js?raw';
+import docsIconSvg from '../../docs/icon.svg?raw';
 import docsNojekyll from '../../docs/.nojekyll?raw';
 import androidSettingsGradle from '../../android/settings.gradle.kts?raw';
 import androidRootGradle from '../../android/build.gradle.kts?raw';
@@ -21,6 +25,7 @@ import mainActivityKt from '../../android/app/src/main/java/com/lanbridge/share/
 import lanDiscoveryEngineKt from '../../android/app/src/main/java/com/lanbridge/share/LanDiscoveryEngine.kt?raw';
 import socketTransferManagerKt from '../../android/app/src/main/java/com/lanbridge/share/SocketTransferManager.kt?raw';
 import webBridgeEngineKt from '../../android/app/src/main/java/com/lanbridge/share/WebBridgeEngine.kt?raw';
+import lanHttpServerKt from '../../android/app/src/main/java/com/lanbridge/share/LanHttpServer.kt?raw';
 import appUpdateManagerKt from '../../android/app/src/main/java/com/lanbridge/share/AppUpdateManager.kt?raw';
 import qrScannerScreenKt from '../../android/app/src/main/java/com/lanbridge/share/QrScannerScreen.kt?raw';
 import transferHistoryDbHelperKt from '../../android/app/src/main/java/com/lanbridge/share/TransferHistoryDbHelper.kt?raw';
@@ -77,8 +82,36 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'docs/app.js',
     category: 'GitHub Pages Web',
     language: 'javascript',
-    summary: '4-relay bridge (HTTPS SSE with 60s replay + 3 MQTT-WSS brokers) + native WebRTC P2P, instant "1 device detected" auto-hide QR, IndexedDB, PC folder picker, and Settings drawer.',
+    summary: '4-relay bridge + WebRTC P2P, real-time messages & file captions, heads-up popups with Quick Reply, PWA install & offline SW, IndexedDB, and PC folder picker.',
     content: docsAppJs,
+  },
+  {
+    path: 'docs/manifest.webmanifest',
+    category: 'GitHub Pages Web',
+    language: 'json',
+    summary: 'Installable PC Desktop PWA manifest with standalone window mode and PNG/maskable app icons.',
+    content: docsManifest,
+  },
+  {
+    path: 'docs/sw.js',
+    category: 'GitHub Pages Web',
+    language: 'javascript',
+    summary: 'Offline-first Service Worker caching the entire PC app shell and local QR encoder for no-internet startup.',
+    content: docsSwJs,
+  },
+  {
+    path: 'docs/qrcode-local.js',
+    category: 'GitHub Pages Web',
+    language: 'javascript',
+    summary: 'Self-contained offline QR code canvas encoder bundled locally so zero CDN requests are required.',
+    content: docsQrcodeLocalJs,
+  },
+  {
+    path: 'docs/icon.svg',
+    category: 'GitHub Pages Web',
+    language: 'xml',
+    summary: 'Vector LANBridge app icon.',
+    content: docsIconSvg,
   },
   {
     path: 'docs/.nojekyll',
@@ -168,8 +201,15 @@ export const REPO_FILES: RepoFileEntry[] = [
     path: 'android/app/src/main/java/com/lanbridge/share/WebBridgeEngine.kt',
     category: 'Android Kotlin & Compose',
     language: 'kotlin',
-    summary: '100% native Kotlin OkHttp 4-relay bridge (plain HTTPS SSE with 60s replay + 3 MQTT-WSS brokers, zero WebView) with ordered single-thread incoming file writer.',
+    summary: '100% native Kotlin OkHttp 4-relay bridge supporting real-time messages, file captions, heads-up alerts, and ordered single-thread incoming file writing.',
     content: webBridgeEngineKt,
+  },
+  {
+    path: 'android/app/src/main/java/com/lanbridge/share/LanHttpServer.kt',
+    category: 'Android Kotlin & Compose',
+    language: 'kotlin',
+    summary: 'Zero-internet pure-Kotlin HTTP/1.1 + SSE server (port 8765) serving a complete offline PC web portal over local Wi-Fi or Phone Hotspot.',
+    content: lanHttpServerKt,
   },
   {
     path: 'android/app/src/main/java/com/lanbridge/share/AppUpdateManager.kt',

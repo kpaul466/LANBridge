@@ -69,7 +69,8 @@ class WebBridgeEngine(
     context: Context,
     initialDeviceName: String,
     private val transferManager: SocketTransferManager,
-    private val onUpdatePushReceived: (versionCode: Int, versionName: String, apkUrl: String, githubRepo: String?) -> Unit
+    private val onUpdatePushReceived: (versionCode: Int, versionName: String, apkUrl: String, githubRepo: String?) -> Unit,
+    private val onIncomingAlert: (senderName: String, kindLabel: String, body: String, peerId: String?) -> Unit = { _, _, _, _ -> }
 ) {
     companion object {
         private const val TAG = "WebBridgeEngine"
@@ -130,6 +131,7 @@ class WebBridgeEngine(
     private val brokerConnections = mutableListOf<BrokerConnection>()
     private val peersMap = ConcurrentHashMap<String, WebPeerDevice>()
     private val incomingHandles = ConcurrentHashMap<String, SocketTransferManager.ExternalReceiveHandle>()
+    private val incomingMetaInfo = ConcurrentHashMap<String, Triple<String, String, String?>>()
     private val seenMsgIds = Collections.synchronizedSet(LinkedHashSet<String>())
 
     private var ntfyStreamJob: Job? = null
@@ -234,7 +236,38 @@ class WebBridgeEngine(
         LanBridgeSessionService.stopSession(appContext)
     }
 
-    fun sendFilesToWebPeer(targetPeerId: String?, uris: List<Uri>) {
+    fun sendMessageToWebPeer(targetPeerId: String?, text: String) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
+        val peerLabel = if (targetPeerId != null) {
+            peersMap[targetPeerId]?.name ?: "PC Browser"
+        } else {
+            "All Web Devices (${peersMap.size.coerceAtLeast(1)})"
+        }
+        val msgId = "msg-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(5)}"
+        val ts = System.currentTimeMillis()
+        ioScope.launch {
+            val targets = if (targetPeerId != null) listOf(targetPeerId) else peersMap.keys.toList()
+            targets.forEach { tid ->
+                publishSignal(
+                    JSONObject().apply {
+                        put("type", "chat-msg")
+                        put("id", msgId)
+                        put("target", tid)
+                        put("senderName", localDeviceName)
+                        put("text", cleaned)
+                        put("timestamp", ts)
+                    },
+                    includeNtfy = true
+                )
+            }
+            if (targets.isNotEmpty()) {
+                transferManager.recordMessage(msgId, cleaned, peerLabel, TransferDirection.SENT)
+            }
+        }
+    }
+
+    fun sendFilesToWebPeer(targetPeerId: String?, uris: List<Uri>, caption: String? = null) {
         if (uris.isEmpty()) return
         val peerLabel = if (targetPeerId != null) {
             peersMap[targetPeerId]?.name ?: "PC Browser"
@@ -243,8 +276,9 @@ class WebBridgeEngine(
         }
 
         ioScope.launch {
-            for (uri in uris) {
-                streamUriOverBridge(targetPeerId, peerLabel, uri)
+            uris.forEachIndexed { index, uri ->
+                val itemCaption = if (index == 0) caption?.trim()?.takeIf { it.isNotEmpty() } else null
+                streamUriOverBridge(targetPeerId, peerLabel, uri, itemCaption)
             }
         }
     }
@@ -254,6 +288,7 @@ class WebBridgeEngine(
             transferManager.failExternalIncoming(handle, "Bridge closed")
         }
         incomingHandles.clear()
+        incomingMetaInfo.clear()
         synchronized(this) {
             teardownConnectionsLocked(sendLeave = true)
             activeRoomId = null
@@ -573,6 +608,18 @@ class WebBridgeEngine(
                     emitPeersAndStatus()
                 }
             }
+            "chat-msg" -> {
+                val text = msg.optString("text", "").trim()
+                if (text.isEmpty()) return
+                val msgId = msg.optString("id", "").ifBlank {
+                    "msg-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(5)}"
+                }
+                val sender = msg.optString("senderName", "").trim()
+                    .ifBlank { peersMap[peerId]?.name ?: "PC Browser" }
+                touchPeer(peerId, sender)
+                transferManager.recordMessage(msgId, text, sender, TransferDirection.RECEIVED)
+                onIncomingAlert(sender, "New Message", text, peerId)
+            }
             "file-meta" -> {
                 val meta = msg.optJSONObject("meta") ?: return
                 val id = meta.optString("id", "")
@@ -580,14 +627,16 @@ class WebBridgeEngine(
                 val name = meta.optString("name", "received-file")
                 val size = meta.optLong("size", 0L)
                 val mime = meta.optString("mime", "application/octet-stream")
+                val caption = meta.optString("caption", "").trim().takeIf { it.isNotEmpty() }
                 val sender = meta.optString("senderName", "").trim()
                     .ifBlank { peersMap[peerId]?.name ?: "PC Browser" }
                 touchPeer(peerId, sender)
 
                 incomingWriteScope.launch {
-                    val handle = transferManager.beginExternalIncoming(id, name, size, mime, sender)
+                    val handle = transferManager.beginExternalIncoming(id, name, size, mime, sender, caption)
                     if (handle != null) {
                         incomingHandles[id] = handle
+                        incomingMetaInfo[id] = Triple(sender, name, caption)
                     }
                 }
             }
@@ -604,6 +653,7 @@ class WebBridgeEngine(
                         transferManager.writeExternalIncomingChunk(handle, bytes)
                     } catch (e: Exception) {
                         incomingHandles.remove(id)
+                        incomingMetaInfo.remove(id)
                         transferManager.failExternalIncoming(handle, e.message ?: "Chunk decode failed")
                     }
                 }
@@ -613,7 +663,13 @@ class WebBridgeEngine(
                 if (id.isBlank()) return
                 incomingWriteScope.launch {
                     val handle = incomingHandles.remove(id) ?: return@launch
+                    val info = incomingMetaInfo.remove(id)
                     transferManager.finishExternalIncoming(handle)
+                    if (info != null) {
+                        val (sender, fileName, caption) = info
+                        val body = if (!caption.isNullOrBlank()) "$fileName\n\"$caption\"" else fileName
+                        onIncomingAlert(sender, "File Received", body, peerId)
+                    }
                 }
             }
             "app-update" -> {
@@ -749,7 +805,12 @@ class WebBridgeEngine(
         }
     }
 
-    private suspend fun streamUriOverBridge(targetPeerId: String?, peerLabel: String, uri: Uri) {
+    private suspend fun streamUriOverBridge(
+        targetPeerId: String?,
+        peerLabel: String,
+        uri: Uri,
+        caption: String? = null
+    ) {
         var fileName = "file_${System.currentTimeMillis()}"
         var fileSize = 0L
         val mimeType = appContext.contentResolver.getType(uri) ?: "application/octet-stream"
@@ -770,7 +831,7 @@ class WebBridgeEngine(
         }
 
         val transferId = UUID.randomUUID().toString()
-        transferManager.recordExternalOutgoingStart(transferId, fileName, fileSize, mimeType, peerLabel)
+        transferManager.recordExternalOutgoingStart(transferId, fileName, fileSize, mimeType, peerLabel, caption)
 
         try {
             val targets = if (targetPeerId != null) listOf(targetPeerId) else peersMap.keys.toList()
@@ -785,6 +846,7 @@ class WebBridgeEngine(
                 put("size", fileSize)
                 put("mime", mimeType)
                 put("senderName", localDeviceName)
+                if (!caption.isNullOrBlank()) put("caption", caption)
             }
             targets.forEach { tid ->
                 publishSignal(

@@ -6,8 +6,9 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
 /**
- * Local SQLite database persisting all received & sent file history along with
- * the sending/receiving device name, speed, saved folder location, and timestamp.
+ * Local SQLite database persisting all received & sent files AND real-time messages
+ * along with the sending/receiving device name, optional caption/message text, speed,
+ * saved folder location, and timestamp.
  */
 class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
     context.applicationContext,
@@ -17,7 +18,7 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
 ) {
     companion object {
         private const val DATABASE_NAME = "lanbridge_history.db"
-        private const val DATABASE_VERSION = 1
+        private const val DATABASE_VERSION = 2
         private const val TABLE_TRANSFERS = "transfer_history"
 
         private const val COL_ID = "id"
@@ -32,6 +33,8 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
         private const val COL_SAVED_LOCATION = "saved_location"
         private const val COL_ERROR = "error_message"
         private const val COL_TIMESTAMP = "timestamp_millis"
+        private const val COL_IS_MESSAGE = "is_message"
+        private const val COL_MESSAGE_TEXT = "message_text"
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -49,7 +52,9 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
                 $COL_STATUS TEXT NOT NULL,
                 $COL_SAVED_LOCATION TEXT,
                 $COL_ERROR TEXT,
-                $COL_TIMESTAMP INTEGER NOT NULL
+                $COL_TIMESTAMP INTEGER NOT NULL,
+                $COL_IS_MESSAGE INTEGER NOT NULL DEFAULT 0,
+                $COL_MESSAGE_TEXT TEXT
             )
             """.trimIndent()
         )
@@ -59,7 +64,14 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        onCreate(db)
+        if (oldVersion < 2) {
+            runCatching {
+                db.execSQL("ALTER TABLE $TABLE_TRANSFERS ADD COLUMN $COL_IS_MESSAGE INTEGER NOT NULL DEFAULT 0")
+            }
+            runCatching {
+                db.execSQL("ALTER TABLE $TABLE_TRANSFERS ADD COLUMN $COL_MESSAGE_TEXT TEXT")
+            }
+        }
     }
 
     fun upsertTransfer(record: TransferRecord) {
@@ -76,6 +88,8 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
             put(COL_SAVED_LOCATION, record.savedLocation)
             put(COL_ERROR, record.errorMessage)
             put(COL_TIMESTAMP, record.timestampMillis)
+            put(COL_IS_MESSAGE, if (record.isMessage) 1 else 0)
+            put(COL_MESSAGE_TEXT, record.messageText)
         }
         writableDatabase.insertWithOnConflict(
             TABLE_TRANSFERS,
@@ -97,6 +111,8 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
             "$COL_TIMESTAMP DESC",
             limit.toString()
         ).use { cursor ->
+            val idxIsMsg = cursor.getColumnIndex(COL_IS_MESSAGE)
+            val idxMsgText = cursor.getColumnIndex(COL_MESSAGE_TEXT)
             while (cursor.moveToNext()) {
                 val direction = runCatching {
                     TransferDirection.valueOf(cursor.getString(cursor.getColumnIndexOrThrow(COL_DIRECTION)))
@@ -118,7 +134,9 @@ class TransferHistoryDbHelper(context: Context) : SQLiteOpenHelper(
                         status = status,
                         savedLocation = cursor.getString(cursor.getColumnIndexOrThrow(COL_SAVED_LOCATION)),
                         errorMessage = cursor.getString(cursor.getColumnIndexOrThrow(COL_ERROR)),
-                        timestampMillis = cursor.getLong(cursor.getColumnIndexOrThrow(COL_TIMESTAMP))
+                        timestampMillis = cursor.getLong(cursor.getColumnIndexOrThrow(COL_TIMESTAMP)),
+                        isMessage = idxIsMsg >= 0 && cursor.getInt(idxIsMsg) == 1,
+                        messageText = if (idxMsgText >= 0) cursor.getString(idxMsgText) else null
                     )
                 )
             }

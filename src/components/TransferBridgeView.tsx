@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 import {
   ArrowLeft,
   ArrowUpCircle,
+  Bell,
   Check,
   CheckCheck,
   CheckCircle2,
@@ -12,6 +13,7 @@ import {
   FolderOpen,
   Image,
   Menu,
+  MessageSquare,
   Paperclip,
   QrCode,
   RefreshCw,
@@ -19,11 +21,15 @@ import {
   Send,
   Settings,
   Smartphone,
+  Volume2,
+  VolumeX,
   Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import {
   BridgePeer,
+  IncomingChatMessage,
   IncomingFileMeta,
   LanBridgeTransport,
 } from '../utils/lanBridgeTransport';
@@ -62,7 +68,10 @@ interface OutgoingItem {
 
 interface HistoryItem {
   id: string;
+  kind?: 'file' | 'message';
   name: string;
+  text?: string;
+  caption?: string;
   size: number;
   direction: 'sent' | 'received';
   peerId?: string | null;
@@ -73,6 +82,15 @@ interface HistoryItem {
   status: 'receiving' | 'completed';
   timestamp: number;
   blobUrl?: string | null;
+}
+
+interface RealtimePopupItem {
+  id: string;
+  peerId?: string | null;
+  senderName: string;
+  kindLabel: string;
+  body: string;
+  replyDraft: string;
 }
 
 interface TransferBridgeViewProps {
@@ -328,12 +346,31 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   const [showSettingsDrawer, setShowSettingsDrawer] = useState(false);
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
   const [outgoing, setOutgoing] = useState<OutgoingItem[]>([]);
+  const [messageDraft, setMessageDraft] = useState('');
   const [history, setHistory] = useState<HistoryItem[]>([]);
-  const [historyTab, setHistoryTab] = useState<'all' | 'received' | 'sent'>('all');
+  const [historyTab, setHistoryTab] = useState<'all' | 'messages' | 'received' | 'sent'>('all');
   const [liveSpeedMbps, setLiveSpeedMbps] = useState<number>(0);
   const [isDragging, setIsDragging] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [roomJoinDraft, setRoomJoinDraft] = useState('');
+  const [offlineLanDraft, setOfflineLanDraft] = useState(() => {
+    try {
+      return localStorage.getItem('lanbridge_offline_lan_host') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [soundEnabled, setSoundEnabled] = useState(() => {
+    try {
+      return localStorage.getItem('lanbridge_popup_sound') !== 'off';
+    } catch {
+      return true;
+    }
+  });
+  const [notifPerm, setNotifPerm] = useState<NotificationPermission>(() =>
+    typeof Notification !== 'undefined' ? Notification.permission : 'denied'
+  );
+  const [popups, setPopups] = useState<RealtimePopupItem[]>([]);
   const [userDraft, setUserDraft] = useState(githubUser);
   const [repoDraft, setRepoDraft] = useState(githubRepo);
   const [latestRelease, setLatestRelease] = useState({
@@ -345,6 +382,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   const dbRef = useRef<IDBDatabase | null>(null);
   const outputDirHandleRef = useRef<DirectoryHandleLike | null>(null);
   const deviceNameRef = useRef<string>(deviceName);
+  const soundEnabledRef = useRef<boolean>(soundEnabled);
   const qrSidebarCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const qrHeroCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -355,12 +393,16 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const latestReleaseRef = useRef(latestRelease);
   const incomingBuffersRef = useRef<
-    Map<string, { chunks: Uint8Array[]; name: string; size: number; mime: string; received: number; startedAt: number }>
+    Map<
+      string,
+      { chunks: Uint8Array[]; name: string; caption?: string; size: number; mime: string; received: number; startedAt: number }
+    >
   >(new Map());
 
   latestReleaseRef.current = latestRelease;
   deviceNameRef.current = deviceName;
   outputDirHandleRef.current = outputDirHandle;
+  soundEnabledRef.current = soundEnabled;
 
   const isPlaceholderRepo = githubUser === 'lanbridge-dev' && githubRepo === 'lanbridge-share';
   const isAndroidBrowser = /Android/i.test(navigator.userAgent);
@@ -685,13 +727,66 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     nextUrl.searchParams.set('room', roomId);
     window.history.replaceState({}, '', nextUrl.toString());
 
+    const playChime = () => {
+      if (!soundEnabledRef.current) return;
+      try {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(660, ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(990, ctx.currentTime + 0.11);
+        gain.gain.setValueAtTime(0.001, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.11, ctx.currentTime + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.24);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.25);
+      } catch {
+        // ignore audio context block
+      }
+    };
+
+    const pushRealtimePopup = (senderName: string, kindLabel: string, body: string, peerId?: string | null) => {
+      playChime();
+      if (
+        typeof Notification !== 'undefined' &&
+        Notification.permission === 'granted' &&
+        (document.visibilityState !== 'visible' || !document.hasFocus())
+      ) {
+        try {
+          const n = new Notification(`${senderName} · ${kindLabel}`, {
+            body,
+            icon: '/pwa-192x192.png',
+            silent: !soundEnabledRef.current,
+          });
+          n.onclick = () => {
+            window.focus();
+            n.close();
+          };
+        } catch {
+          // ignore
+        }
+      }
+      const popupId = `pop-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setPopups((prev) => [{ id: popupId, peerId, senderName, kindLabel, body, replyDraft: '' }, ...prev].slice(0, 3));
+      window.setTimeout(() => {
+        setPopups((prev) => prev.filter((p) => p.id !== popupId || p.replyDraft.length > 0));
+      }, 9500);
+    };
+
     const handleIncomingMeta = (meta: IncomingFileMeta, peerId: string, peerName: string) => {
       if (!meta?.id) return;
       setSessionExpiresAt(saveOneHourSession(roomId, true));
       const resolvedSender = meta.senderName?.trim() || peerName || 'Connected Device';
+      const caption = meta.caption?.trim() || undefined;
       incomingBuffersRef.current.set(meta.id, {
         chunks: [],
         name: meta.name || 'received-file',
+        caption,
         size: Number(meta.size) || 0,
         mime: meta.mime || 'application/octet-stream',
         received: 0,
@@ -700,7 +795,9 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
       setHistory((prev) => [
         {
           id: meta.id,
+          kind: 'file',
           name: meta.name || 'received-file',
+          caption,
           size: Number(meta.size) || 0,
           direction: 'received',
           peerId,
@@ -749,10 +846,44 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
             blobUrl,
           };
           dbPutTransfer(dbRef.current, completed);
-          onNotify(`Received "${completed.name}" from ${completed.peerName} (${savedTo})`);
+          pushRealtimePopup(
+            completed.peerName,
+            `File Received · ${formatBytes(completed.size)}`,
+            `${completed.name}${completed.caption ? `\n"${completed.caption}"` : ''}\nSaved to ${savedTo}`,
+            completed.peerId
+          );
           return completed;
         })
       );
+    };
+
+    const handleIncomingMessage = (msg: IncomingChatMessage, peerId: string, peerName: string) => {
+      const cleaned = msg.text.trim();
+      if (!cleaned) return;
+      setSessionExpiresAt(saveOneHourSession(roomId, true));
+      const sender = msg.senderName?.trim() || peerName || 'Connected Device';
+      const rec: HistoryItem = {
+        id: msg.id,
+        kind: 'message',
+        name: cleaned.slice(0, 60),
+        text: cleaned,
+        size: cleaned.length,
+        direction: 'received',
+        peerId,
+        peerName: sender,
+        savedTo: 'Local DB',
+        speedMbps: 0,
+        progress: 100,
+        status: 'completed',
+        timestamp: msg.timestamp || Date.now(),
+        blobUrl: null,
+      };
+      setHistory((prev) => {
+        if (prev.some((h) => h.id === rec.id)) return prev;
+        dbPutTransfer(dbRef.current, rec);
+        return [rec, ...prev];
+      });
+      pushRealtimePopup(sender, 'New Message', cleaned, peerId);
     };
 
     const transport = new LanBridgeTransport(
@@ -788,6 +919,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         onIncomingFileDone: (transferId) => {
           void handleIncomingDone(transferId);
         },
+        onIncomingMessage: handleIncomingMessage,
       }
     );
 
@@ -831,16 +963,57 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     setOutgoing((prev) => [...prev, ...added]);
   }, []);
 
+  const sendDirectMessage = async (text: string, overrideTargetId?: string | null) => {
+    const cleaned = text.trim();
+    if (!cleaned || peers.length === 0 || !transportRef.current) return;
+    setSessionExpiresAt(saveOneHourSession(roomId, true));
+    const targetId = overrideTargetId !== undefined ? overrideTargetId : selectedTargetId;
+    const selectedPeer = targetId ? peers.find((p) => p.id === targetId) || null : null;
+    const targetLabel = selectedPeer ? selectedPeer.name : `All Connected (${peers.length})`;
+    const sent = transportRef.current.sendMessage(cleaned, selectedPeer ? selectedPeer.id : null);
+    if (!sent) return;
+    const sentRecord: HistoryItem = {
+      id: sent.id,
+      kind: 'message',
+      name: cleaned.slice(0, 60),
+      text: cleaned,
+      size: cleaned.length,
+      direction: 'sent',
+      peerId: selectedPeer ? selectedPeer.id : null,
+      peerName: targetLabel,
+      savedTo: 'Sent',
+      speedMbps: 0,
+      progress: 100,
+      status: 'completed',
+      timestamp: sent.timestamp,
+      blobUrl: null,
+    };
+    await dbPutTransfer(dbRef.current, sentRecord);
+    setHistory((prev) => [sentRecord, ...prev]);
+  };
+
   const handleSendQueue = async () => {
     if (peers.length === 0 || !transportRef.current) return;
     setSessionExpiresAt(saveOneHourSession(roomId, true));
+    const captionText = messageDraft.trim();
+    const queuedItems = outgoing.filter((i) => i.status === 'queued');
+
+    if (queuedItems.length === 0) {
+      if (captionText) {
+        setMessageDraft('');
+        await sendDirectMessage(captionText);
+      }
+      return;
+    }
+
+    setMessageDraft('');
     const selectedPeer = selectedTargetId ? peers.find((p) => p.id === selectedTargetId) || null : null;
     const targetLabel = selectedPeer ? selectedPeer.name : `All Connected (${peers.length})`;
     const targetPeerId = selectedPeer ? selectedPeer.id : null;
 
-    const queuedItems = outgoing.filter((i) => i.status === 'queued');
-
-    for (const item of queuedItems) {
+    for (let idx = 0; idx < queuedItems.length; idx++) {
+      const item = queuedItems[idx];
+      const itemCaption = idx === 0 && captionText ? captionText : undefined;
       setOutgoing((prev) =>
         prev.map((row) => (row.id === item.id ? { ...row, status: 'sending', progress: 0 } : row))
       );
@@ -854,12 +1027,15 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
           setOutgoing((prev) =>
             prev.map((row) => (row.id === item.id ? { ...row, progress, speedMbps } : row))
           );
-        }
+        },
+        itemCaption
       );
 
       const sentRecord: HistoryItem = {
         id: item.id,
+        kind: 'file',
         name: item.file.name,
+        caption: itemCaption,
         size: item.file.size,
         direction: 'sent',
         peerId: targetPeerId,
@@ -876,7 +1052,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
       setOutgoing((prev) => prev.filter((row) => row.id !== item.id));
     }
 
-    onNotify(`Files sent to ${targetLabel}`);
+    onNotify(captionText ? `Files + message sent to ${targetLabel}` : `Files sent to ${targetLabel}`);
   };
 
   const handleCopyLink = async () => {
@@ -954,7 +1130,11 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
 
   const filteredHistory = history
     .filter((item) => {
-      if (historyTab !== 'all' && item.direction !== historyTab) return false;
+      if (historyTab === 'messages') {
+        if (item.kind !== 'message' && !item.caption) return false;
+      } else if (historyTab !== 'all' && item.direction !== historyTab) {
+        return false;
+      }
       if (selectedTargetId && item.peerId && item.peerId !== selectedTargetId) return false;
       return true;
     })
@@ -1390,7 +1570,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         {/* Sub-bar: Local DB History Filter Tabs */}
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] bg-[#111827]/45 px-4 py-2">
           <div className="inline-flex gap-1">
-            {(['all', 'received', 'sent'] as const).map((tab) => (
+            {(['all', 'messages', 'received', 'sent'] as const).map((tab) => (
               <button
                 key={tab}
                 type="button"
@@ -1535,43 +1715,71 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                         {isSent ? `Sent to: ${item.peerName}` : `From: ${item.peerName}`}
                       </div>
 
-                      <div className="mt-1.5 flex items-center justify-between gap-3">
-                        <div className="min-w-0 flex-1">
-                          <div className="break-words text-xs font-bold text-slate-100">
-                            {item.name}
+                      {item.kind === 'message' ? (
+                        <div className="mt-1.5 space-y-2">
+                          <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-100">
+                            {item.text || item.name}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard
+                                ?.writeText(item.text || item.name)
+                                .then(() => onNotify('Message copied'));
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] font-semibold text-slate-300 hover:border-sky-400/40 hover:text-sky-300"
+                          >
+                            <Copy className="h-3 w-3" />
+                            Copy
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="mt-1.5 flex items-center justify-between gap-3">
+                            <div className="min-w-0 flex-1">
+                              <div className="break-words text-xs font-bold text-slate-100">
+                                {item.name}
+                              </div>
+                              <div className="mt-0.5 font-mono text-[11px] text-slate-400 tabular-nums">
+                                {formatBytes(item.size)} ·{' '}
+                                {item.status === 'completed'
+                                  ? `${item.speedMbps.toFixed(2)} MB/s`
+                                  : `${item.progress}%`}
+                              </div>
+                              {!isSent && item.status === 'completed' && (
+                                <div className="mt-0.5 text-[11px] font-medium text-emerald-400/90">
+                                  Saved to {item.savedTo}
+                                </div>
+                              )}
+                            </div>
+
+                            {!isSent && item.blobUrl && (
+                              <a
+                                href={item.blobUrl}
+                                download={item.name}
+                                className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-400/15 px-2.5 text-[11px] font-semibold text-sky-300 hover:bg-sky-400/25"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                Save Copy
+                              </a>
+                            )}
                           </div>
-                          <div className="mt-0.5 font-mono text-[11px] text-slate-400 tabular-nums">
-                            {formatBytes(item.size)} ·{' '}
-                            {item.status === 'completed'
-                              ? `${item.speedMbps.toFixed(2)} MB/s`
-                              : `${item.progress}%`}
-                          </div>
-                          {!isSent && item.status === 'completed' && (
-                            <div className="mt-0.5 text-[11px] font-medium text-emerald-400/90">
-                              Saved to {item.savedTo}
+
+                          {item.caption && (
+                            <div className="mt-2 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-2 text-xs leading-relaxed text-slate-100 whitespace-pre-wrap break-words">
+                              {item.caption}
                             </div>
                           )}
-                        </div>
 
-                        {!isSent && item.blobUrl && (
-                          <a
-                            href={item.blobUrl}
-                            download={item.name}
-                            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-400/15 px-2.5 text-[11px] font-semibold text-sky-300 hover:bg-sky-400/25"
-                          >
-                            <Download className="h-3.5 w-3.5" />
-                            Save Copy
-                          </a>
-                        )}
-                      </div>
-
-                      {item.status !== 'completed' && (
-                        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                          <div
-                            className="h-full rounded-full bg-gradient-to-r from-[#6366F1] to-[#38BDF8] transition-all"
-                            style={{ width: `${item.progress}%` }}
-                          />
-                        </div>
+                          {item.status !== 'completed' && (
+                            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                              <div
+                                className="h-full rounded-full bg-gradient-to-r from-[#6366F1] to-[#38BDF8] transition-all"
+                                style={{ width: `${item.progress}%` }}
+                              />
+                            </div>
+                          )}
+                        </>
                       )}
 
                       <div className="mt-2 flex items-center justify-between text-[10px] text-slate-500">
@@ -1585,6 +1793,10 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                             isSent ? (
                               <>
                                 <CheckCheck className="h-3 w-3" /> Sent
+                              </>
+                            ) : item.kind === 'message' ? (
+                              <>
+                                <Check className="h-3 w-3" /> Received
                               </>
                             ) : (
                               <>
@@ -1691,22 +1903,31 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
             <span className="hidden sm:inline">Media</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="h-9 min-w-0 flex-1 truncate rounded-xl border border-white/[0.08] bg-[#090D16] px-3.5 text-left text-xs text-slate-400 transition-colors hover:border-sky-400/40 hover:text-slate-200"
-          >
-            {activePeer
-              ? `Drop any file or click to browse all file types for ${activePeer.name}...`
-              : peers.length > 0
-                ? 'Drop any file here or click to browse all file types for all devices...'
-                : 'Pick any files now — ready to send immediately once a device connects...'}
-          </button>
+          <input
+            type="text"
+            value={messageDraft}
+            onChange={(e) => setMessageDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                void handleSendQueue();
+              }
+            }}
+            placeholder={
+              activePeer
+                ? `Type a message or caption to send to ${activePeer.name}...`
+                : peers.length > 0
+                  ? 'Type a message or caption to send along with files...'
+                  : 'Type a message or pick files — sends once a device connects...'
+            }
+            aria-label="Message or file caption"
+            className="h-9 min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-[#090D16] px-3.5 text-xs text-slate-100 placeholder:text-slate-500 outline-none transition-colors focus:border-sky-400/60"
+          />
 
           <button
             type="button"
-            disabled={readyCount === 0 || peers.length === 0}
-            onClick={handleSendQueue}
+            disabled={(readyCount === 0 && messageDraft.trim().length === 0) || peers.length === 0}
+            onClick={() => void handleSendQueue()}
             className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#6366F1] to-[#06B6D4] px-4 text-xs font-bold text-white transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <span>Send</span>
@@ -1910,7 +2131,94 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                 </div>
               </form>
 
-              {/* 5. Local History Database */}
+              {/* 5. Real-Time Popups & Sound */}
+              <div className="rounded-2xl border border-white/[0.08] bg-[#111827]/75 p-4">
+                <div className="flex items-center gap-2 text-xs font-bold text-slate-100">
+                  <Bell className="h-4 w-4 text-sky-400" />
+                  <span>Real-Time Popups &amp; Alerts</span>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Floating heads-up popups with Quick Reply appear instantly when messages or files arrive.
+                </p>
+                <div className="mt-3 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (typeof Notification === 'undefined') return;
+                      Notification.requestPermission().then((perm) => {
+                        setNotifPerm(perm);
+                        if (perm === 'granted') onNotify('Desktop popup notifications enabled!');
+                      });
+                    }}
+                    className="h-8 flex-1 rounded-lg border border-sky-400/35 bg-sky-400/15 px-3 text-[11px] font-bold text-sky-300 hover:bg-sky-400/25"
+                  >
+                    {notifPerm === 'granted' ? 'Desktop Popups: ON' : 'Enable Desktop Popups'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSoundEnabled((prev) => {
+                        const next = !prev;
+                        try {
+                          localStorage.setItem('lanbridge_popup_sound', next ? 'on' : 'off');
+                        } catch {
+                          // ignore
+                        }
+                        return next;
+                      });
+                    }}
+                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 text-[11px] font-semibold text-slate-200 hover:border-sky-400/40"
+                  >
+                    {soundEnabled ? <Volume2 className="h-3.5 w-3.5 text-emerald-400" /> : <VolumeX className="h-3.5 w-3.5 text-slate-400" />}
+                    {soundEnabled ? 'Sound ON' : 'Muted'}
+                  </button>
+                </div>
+              </div>
+
+              {/* 6. Offline No-Internet Local Wi-Fi Mode */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const cleaned = offlineLanDraft.trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+                  if (!cleaned) {
+                    onNotify('Enter your Phone Wi-Fi IP shown in the Android app (e.g. 192.168.1.24:8765)');
+                    return;
+                  }
+                  const withPort = cleaned.includes(':') ? cleaned : `${cleaned}:8765`;
+                  try {
+                    localStorage.setItem('lanbridge_offline_lan_host', withPort);
+                  } catch {
+                    // ignore
+                  }
+                  window.location.href = `http://${withPort}/`;
+                }}
+                className="rounded-2xl border border-amber-400/25 bg-[#111827]/75 p-4"
+              >
+                <div className="flex items-center gap-2 text-xs font-bold text-slate-100">
+                  <WifiOff className="h-4 w-4 text-amber-400" />
+                  <span>Offline Local Wi-Fi Mode (No Internet)</span>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Connect PC &amp; phone to the same Wi-Fi or Hotspot and enter the Offline LAN IP displayed in the Android app.
+                </p>
+                <div className="mt-3 flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={offlineLanDraft}
+                    onChange={(e) => setOfflineLanDraft(e.target.value)}
+                    placeholder="192.168.1.24:8765"
+                    className="h-9 min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-[#090D16] px-2.5 font-mono text-[11px] text-slate-100 outline-none focus:border-amber-400/60"
+                  />
+                  <button
+                    type="submit"
+                    className="h-9 shrink-0 rounded-lg border border-amber-400/35 bg-amber-400/15 px-3 text-xs font-bold text-amber-300 hover:bg-amber-400/25"
+                  >
+                    Open LAN
+                  </button>
+                </div>
+              </form>
+
+              {/* 7. Local History Database */}
               <div className="rounded-2xl border border-white/[0.08] bg-[#111827]/75 p-4">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs font-bold text-slate-100">
@@ -1922,7 +2230,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                   </span>
                 </div>
                 <p className="mt-1 text-[11px] text-slate-400">
-                  IndexedDB stores every sent and received file along with the sending device name.
+                  IndexedDB stores every sent and received message and file along with the sending device name.
                 </p>
                 <button
                   type="button"
@@ -1935,6 +2243,76 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* REAL-TIME FLOATING HEADS-UP POPUP STACK (Like WhatsApp / Telegram Desktop) */}
+      {popups.length > 0 && (
+        <div
+          aria-live="assertive"
+          className="pointer-events-none fixed right-4 top-4 z-[95] flex w-[min(370px,calc(100vw-32px))] flex-col gap-2.5"
+        >
+          {popups.map((pop) => (
+            <div
+              key={pop.id}
+              className="pointer-events-auto rounded-2xl border border-sky-400/40 bg-[#0F172A]/95 p-3.5 shadow-2xl shadow-black/70 backdrop-blur-xl"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#6366F1] to-[#06B6D4] text-[11px] font-extrabold text-white">
+                    {initials(pop.senderName)}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="truncate text-xs font-bold text-slate-50">{pop.senderName}</div>
+                    <div className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-sky-400">
+                      <MessageSquare className="h-2.5 w-2.5" />
+                      {pop.kindLabel}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPopups((prev) => prev.filter((p) => p.id !== pop.id))}
+                  aria-label="Dismiss notification"
+                  className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <p className="mt-2 max-h-24 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-slate-200">
+                {pop.body}
+              </p>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const reply = pop.replyDraft.trim();
+                  if (!reply) return;
+                  void sendDirectMessage(reply, pop.peerId ?? null);
+                  setPopups((prev) => prev.filter((p) => p.id !== pop.id));
+                }}
+                className="mt-2.5 flex items-center gap-1.5"
+              >
+                <input
+                  type="text"
+                  value={pop.replyDraft}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setPopups((prev) =>
+                      prev.map((p) => (p.id === pop.id ? { ...p, replyDraft: val } : p))
+                    );
+                  }}
+                  placeholder={`Quick reply to ${pop.senderName}...`}
+                  className="h-8 min-w-0 flex-1 rounded-lg border border-white/10 bg-[#090D16] px-2.5 text-xs text-slate-100 outline-none focus:border-sky-400/60"
+                />
+                <button
+                  type="submit"
+                  className="h-8 shrink-0 rounded-lg bg-gradient-to-r from-[#6366F1] to-[#06B6D4] px-3 text-xs font-bold text-white"
+                >
+                  Reply
+                </button>
+              </form>
+            </div>
+          ))}
         </div>
       )}
     </div>

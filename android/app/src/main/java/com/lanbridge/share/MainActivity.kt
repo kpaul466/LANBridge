@@ -12,12 +12,17 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,8 +46,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Devices
@@ -53,9 +60,11 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PermMedia
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Settings
@@ -80,6 +89,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -92,7 +102,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -112,10 +124,21 @@ import com.lanbridge.share.ui.theme.RoseError
 import com.lanbridge.share.ui.theme.TextMuted
 import com.lanbridge.share.ui.theme.TextPrimary
 import com.lanbridge.share.ui.theme.TextSecondary
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.Locale
+import java.util.UUID
+
+private data class RealtimePopupData(
+    val id: String = UUID.randomUUID().toString(),
+    val senderName: String,
+    val kindLabel: String,
+    val body: String,
+    val peerId: String?,
+    val timestampMillis: Long = System.currentTimeMillis()
+)
 
 private enum class AppNavTab(val label: String, val icon: ImageVector) {
     DEVICES("Devices", Icons.Rounded.Devices),
@@ -130,12 +153,16 @@ class MainActivity : ComponentActivity() {
     private lateinit var transferManager: SocketTransferManager
     private lateinit var updateManager: AppUpdateManager
     private lateinit var webBridgeEngine: WebBridgeEngine
+    private lateinit var lanHttpServer: LanHttpServer
 
     private val _pairedRoomCode = MutableStateFlow<String?>(null)
     private val pairedRoomCode = _pairedRoomCode.asStateFlow()
 
     private val _stagedShareUris = MutableStateFlow<List<Uri>>(emptyList())
     private val stagedShareUris = _stagedShareUris.asStateFlow()
+
+    private val _realtimePopup = MutableStateFlow<RealtimePopupData?>(null)
+    private val realtimePopup = _realtimePopup.asStateFlow()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -157,8 +184,30 @@ class MainActivity : ComponentActivity() {
                     autoDownload = true,
                     forceRecheck = false
                 )
+            },
+            onIncomingAlert = { senderName, kindLabel, body, peerId ->
+                _realtimePopup.value = RealtimePopupData(
+                    senderName = senderName,
+                    kindLabel = kindLabel,
+                    body = body,
+                    peerId = peerId
+                )
             }
         )
+        lanHttpServer = LanHttpServer(
+            context = this,
+            initialDeviceName = discoveryEngine.friendlyDeviceName,
+            transferManager = transferManager,
+            onIncomingAlert = { senderName, kindLabel, body, peerId ->
+                _realtimePopup.value = RealtimePopupData(
+                    senderName = senderName,
+                    kindLabel = kindLabel,
+                    body = body,
+                    peerId = peerId
+                )
+            }
+        )
+        lanHttpServer.start()
 
         restoreActiveOneHourSessionIfValid()
         handleIncomingIntent(intent)
@@ -173,14 +222,18 @@ class MainActivity : ComponentActivity() {
                     discoveryEngine = discoveryEngine,
                     transferManager = transferManager,
                     webBridgeEngine = webBridgeEngine,
+                    lanHttpServer = lanHttpServer,
                     updateManager = updateManager,
                     pairedRoomFlow = pairedRoomCode,
                     stagedUrisFlow = stagedShareUris,
+                    realtimePopupFlow = realtimePopup,
+                    onDismissPopup = { _realtimePopup.value = null },
                     onUpdateDeviceName = { newName ->
                         discoveryEngine.updateDeviceName(newName)
                         val resolved = discoveryEngine.friendlyDeviceName
                         transferManager.updateLocalDeviceName(resolved)
                         webBridgeEngine.updateDeviceName(resolved)
+                        lanHttpServer.updateDeviceName(resolved)
                     },
                     onPairingScanned = { payload ->
                         activatePairedSession(payload)
@@ -213,12 +266,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        lanHttpServer.refreshLanAddress()
         if (!pairedRoomCode.value.isNullOrBlank()) {
             webBridgeEngine.reconnectActiveRoom()
         }
     }
 
     override fun onDestroy() {
+        lanHttpServer.destroy()
         webBridgeEngine.destroy()
         updateManager.destroy()
         discoveryEngine.destroy()
@@ -327,9 +382,12 @@ private fun LanBridgeRootScreen(
     discoveryEngine: LanDiscoveryEngine,
     transferManager: SocketTransferManager,
     webBridgeEngine: WebBridgeEngine,
+    lanHttpServer: LanHttpServer,
     updateManager: AppUpdateManager,
     pairedRoomFlow: kotlinx.coroutines.flow.StateFlow<String?>,
     stagedUrisFlow: kotlinx.coroutines.flow.StateFlow<List<Uri>>,
+    realtimePopupFlow: kotlinx.coroutines.flow.StateFlow<RealtimePopupData?>,
+    onDismissPopup: () -> Unit,
     onUpdateDeviceName: (String) -> Unit,
     onPairingScanned: (ScannedPairingPayload) -> Unit,
     onReconnectPairedRoom: () -> Unit,
@@ -339,6 +397,7 @@ private fun LanBridgeRootScreen(
     onClearStagedUris: () -> Unit
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val devices by discoveryEngine.devices.collectAsState()
     val deviceName by discoveryEngine.deviceName.collectAsState()
     val isScanning by discoveryEngine.isScanning.collectAsState()
@@ -349,9 +408,12 @@ private fun LanBridgeRootScreen(
     val receiveFolderUri by transferManager.receiveFolderUri.collectAsState()
     val webPeers by webBridgeEngine.webPeers.collectAsState()
     val webStatus by webBridgeEngine.connectionState.collectAsState()
+    val offlineLanUrl by lanHttpServer.lanUrl.collectAsState()
+    val offlinePcCount by lanHttpServer.connectedPcCount.collectAsState()
     val updateState by updateManager.state.collectAsState()
     val pairedRoom by pairedRoomFlow.collectAsState()
     val stagedUris by stagedUrisFlow.collectAsState()
+    val activePopup by realtimePopupFlow.collectAsState()
 
     var activeTab by remember { mutableStateOf(AppNavTab.DEVICES) }
     var showQrScanner by remember { mutableStateOf(false) }
@@ -359,9 +421,10 @@ private fun LanBridgeRootScreen(
     var showRoomCodeDialog by remember { mutableStateOf(false) }
     var roomCodeDraft by remember { mutableStateOf("") }
     var deviceNameDraft by remember(deviceName) { mutableStateOf(deviceName) }
+    var messageDraft by remember { mutableStateOf("") }
     var directSendTarget by remember { mutableStateOf<LanDevice?>(null) }
     var directWebPeerTarget by remember { mutableStateOf<WebPeerDevice?>(null) }
-    var historyTabIndex by remember { mutableIntStateOf(0) } // 0 = Received, 1 = Sent
+    var historyTabIndex by remember { mutableIntStateOf(0) } // 0 = Received, 1 = Sent, 2 = Messages
 
     val requiredPermissions = remember { buildRequiredRuntimePermissions() }
     var missingPermissions by remember {
@@ -396,9 +459,13 @@ private fun LanBridgeRootScreen(
         if (uris.isNotEmpty()) {
             val lanTarget = directSendTarget
             val webTarget = directWebPeerTarget
+            val caption = messageDraft.trim().takeIf { it.isNotEmpty() }
             when {
                 lanTarget != null -> transferManager.sendFiles(lanTarget, uris)
-                webTarget != null -> webBridgeEngine.sendFilesToWebPeer(webTarget.peerId, uris)
+                webTarget != null -> {
+                    webBridgeEngine.sendFilesToWebPeer(webTarget.peerId, uris, caption)
+                    if (caption != null) messageDraft = ""
+                }
                 else -> {
                     onAddStagedUris(uris)
                     activeTab = AppNavTab.SEND
@@ -435,22 +502,26 @@ private fun LanBridgeRootScreen(
 
     val activeTransfer = transfers.firstOrNull { it.status == TransferStatus.IN_PROGRESS }
     val filteredHistory = transfers.filter {
-        if (historyTabIndex == 0) it.direction == TransferDirection.RECEIVED
-        else it.direction == TransferDirection.SENT
+        when (historyTabIndex) {
+            0 -> it.direction == TransferDirection.RECEIVED
+            1 -> it.direction == TransferDirection.SENT
+            else -> it.isMessage || !it.messageText.isNullOrBlank()
+        }
     }
-    val totalConnected = devices.size + webPeers.size
+    val totalConnected = devices.size + webPeers.size + offlinePcCount
 
-    Scaffold(
-        containerColor = ObsidianCanvas,
-        topBar = {
-            AppHeaderBar(
-                deviceName = deviceName,
-                subtitle = if (totalConnected > 0) {
-                    "$totalConnected connected · ${localIp ?: "LAN"}:$listeningPort"
-                } else {
-                    "${localIp ?: "Waiting for Wi-Fi"}:$listeningPort"
-                },
-                isConnected = totalConnected > 0,
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            containerColor = ObsidianCanvas,
+            topBar = {
+                AppHeaderBar(
+                    deviceName = deviceName,
+                    subtitle = if (totalConnected > 0) {
+                        "$totalConnected connected · ${localIp ?: "LAN"}:$listeningPort"
+                    } else {
+                        "${localIp ?: "Waiting for Wi-Fi"}:$listeningPort"
+                    },
+                    isConnected = totalConnected > 0,
                 onScanQrClick = {
                     val hasCamera = ContextCompat.checkSelfPermission(
                         context,
@@ -633,6 +704,18 @@ private fun LanBridgeRootScreen(
                         }
                     }
 
+                    // Offline Wi-Fi / Hotspot Direct PC Portal Card (Zero Internet Required)
+                    item {
+                        OfflineLanPortalCard(
+                            lanUrl = offlineLanUrl,
+                            connectedPcCount = offlinePcCount,
+                            onCopyUrl = { url ->
+                                clipboard.setText(AnnotatedString(url))
+                            },
+                            onRefreshIp = { lanHttpServer.refreshLanAddress() }
+                        )
+                    }
+
                     // Nearby LAN Devices Discovery Section
                     item {
                         GlassCard {
@@ -705,7 +788,10 @@ private fun LanBridgeRootScreen(
                     item {
                         SelectFilesCard(
                             stagedUris = stagedUris,
+                            messageDraft = messageDraft,
+                            onMessageDraftChange = { messageDraft = it },
                             totalConnectedCount = totalConnected,
+                            canSendMessage = webPeers.isNotEmpty() || offlinePcCount > 0 || !offlineLanUrl.isNullOrBlank(),
                             resolveDisplayName = { uri -> queryDisplayName(context, uri) },
                             onPickMedia = {
                                 directSendTarget = null
@@ -725,16 +811,36 @@ private fun LanBridgeRootScreen(
                             onRemoveUri = onRemoveStagedUri,
                             onClearAll = onClearStagedUris,
                             onSendToAllDevices = {
+                                val caption = messageDraft.trim().takeIf { it.isNotEmpty() }
                                 if (stagedUris.isNotEmpty()) {
                                     if (devices.isNotEmpty()) {
                                         transferManager.sendFilesToMultipleDevices(devices, stagedUris)
                                     }
                                     if (webPeers.isNotEmpty()) {
-                                        webBridgeEngine.sendFilesToWebPeer(null, stagedUris)
+                                        webBridgeEngine.sendFilesToWebPeer(null, stagedUris, caption)
                                     }
-                                    if (devices.isNotEmpty() || webPeers.isNotEmpty()) {
-                                        onClearStagedUris()
+                                    if (offlinePcCount > 0 || (webPeers.isEmpty() && devices.isEmpty() && !offlineLanUrl.isNullOrBlank())) {
+                                        lanHttpServer.shareUrisToOfflinePcs(
+                                            uris = stagedUris,
+                                            caption = caption,
+                                            recordInDb = webPeers.isEmpty() && devices.isEmpty()
+                                        )
                                     }
+                                    onClearStagedUris()
+                                    if (caption != null) messageDraft = ""
+                                } else if (caption != null) {
+                                    val msgId = "msg-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(5)}"
+                                    if (webPeers.isNotEmpty()) {
+                                        webBridgeEngine.sendMessageToWebPeer(null, caption)
+                                    }
+                                    if (offlinePcCount > 0 || webPeers.isEmpty()) {
+                                        lanHttpServer.broadcastMessage(
+                                            msgId = msgId,
+                                            text = caption,
+                                            recordInDb = webPeers.isEmpty()
+                                        )
+                                    }
+                                    messageDraft = ""
                                 }
                             }
                         )
@@ -817,6 +923,11 @@ private fun LanBridgeRootScreen(
                                     selected = historyTabIndex == 1,
                                     onClick = { historyTabIndex = 1 }
                                 )
+                                HistoryTabButton(
+                                    label = "Messages",
+                                    selected = historyTabIndex == 2,
+                                    onClick = { historyTabIndex = 2 }
+                                )
                             }
                         }
                     }
@@ -825,10 +936,10 @@ private fun LanBridgeRootScreen(
                         item {
                             GlassCard {
                                 Text(
-                                    text = if (historyTabIndex == 0) {
-                                        "Incoming files save directly to $receiveFolderLabel and are recorded in local SQLite with the sender’s device name."
-                                    } else {
-                                        "Sent files will appear here along with recipient name and transfer speed."
+                                    text = when (historyTabIndex) {
+                                        0 -> "Incoming files & messages save directly to $receiveFolderLabel and local SQLite with the sender’s device name."
+                                        1 -> "Sent files & messages will appear here along with recipient name and transfer speed."
+                                        else -> "Messages and file captions exchanged with your PC or phone appear here with one-tap copy."
                                     },
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = TextMuted
@@ -837,7 +948,12 @@ private fun LanBridgeRootScreen(
                         }
                     } else {
                         items(filteredHistory, key = { it.id }) { record ->
-                            TransferHistoryRow(record = record)
+                            TransferHistoryRow(
+                                record = record,
+                                onCopyText = { textToCopy ->
+                                    clipboard.setText(AnnotatedString(textToCopy))
+                                }
+                            )
                         }
                     }
                 }
@@ -893,6 +1009,18 @@ private fun LanBridgeRootScreen(
                             isCustomFolder = receiveFolderUri != null,
                             onChooseFolder = { folderPickerLauncher.launch(receiveFolderUri) },
                             onResetDefault = { transferManager.setReceiveFolder(null) }
+                        )
+                    }
+
+                    // Offline Local Wi-Fi / Hotspot Direct Portal
+                    item {
+                        OfflineLanPortalCard(
+                            lanUrl = offlineLanUrl,
+                            connectedPcCount = offlinePcCount,
+                            onCopyUrl = { url ->
+                                clipboard.setText(AnnotatedString(url))
+                            },
+                            onRefreshIp = { lanHttpServer.refreshLanAddress() }
                         )
                     }
 
@@ -1063,6 +1191,45 @@ private fun LanBridgeRootScreen(
                     }
                 }
             )
+        }
+        }
+
+        // Floating Real-Time Heads-Up Popup Notification Overlay (WhatsApp/Telegram style)
+        AnimatedVisibility(
+            visible = activePopup != null,
+            enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
+            exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            activePopup?.let { popup ->
+                RealtimeHeadsUpPopup(
+                    popup = popup,
+                    onQuickReply = { replyText ->
+                        val cleaned = replyText.trim()
+                        if (cleaned.isNotEmpty()) {
+                            val msgId = "reply-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(5)}"
+                            if (popup.peerId == "offline-lan") {
+                                lanHttpServer.broadcastMessage(msgId, cleaned, recordInDb = true)
+                            } else {
+                                if (webPeers.isNotEmpty()) {
+                                    webBridgeEngine.sendMessageToWebPeer(popup.peerId, cleaned)
+                                }
+                                if (offlinePcCount > 0) {
+                                    lanHttpServer.broadcastMessage(msgId, cleaned, recordInDb = webPeers.isEmpty())
+                                }
+                            }
+                        }
+                        onDismissPopup()
+                    },
+                    onCopy = {
+                        clipboard.setText(AnnotatedString(popup.body))
+                    },
+                    onDismiss = onDismissPopup
+                )
+            }
         }
     }
 }
@@ -1246,9 +1413,253 @@ private fun ReceiveFolderCard(
 }
 
 @Composable
+private fun OfflineLanPortalCard(
+    lanUrl: String?,
+    connectedPcCount: Int,
+    onCopyUrl: (String) -> Unit,
+    onRefreshIp: () -> Unit
+) {
+    GlassCard(borderColor = if (connectedPcCount > 0) EmeraldSuccess.copy(alpha = 0.5f) else HairlineBorder) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(EmeraldSuccess.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Router,
+                        contentDescription = null,
+                        tint = EmeraldSuccess,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column {
+                    Text(
+                        text = "Offline Wi-Fi / Hotspot Direct",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = if (connectedPcCount > 0) {
+                            "$connectedPcCount offline PC ${if (connectedPcCount == 1) "browser" else "browsers"} connected · Zero internet"
+                        } else {
+                            "Open this URL on PC with zero internet needed"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (connectedPcCount > 0) EmeraldSuccess else TextSecondary
+                    )
+                }
+            }
+            IconButton(
+                onClick = onRefreshIp,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = "Refresh Local IP",
+                    tint = ElectricCyan,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(ObsidianCanvas.copy(alpha = 0.85f))
+                .border(1.dp, HairlineBorder, RoundedCornerShape(12.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = lanUrl ?: "Connect to Wi-Fi or turn on Phone Hotspot",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (lanUrl != null) ElectricCyan else TextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (lanUrl != null) {
+                Spacer(modifier = Modifier.width(8.dp))
+                OutlinedButton(
+                    onClick = { onCopyUrl(lanUrl) },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        tint = ElectricCyan,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Copy", color = ElectricCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RealtimeHeadsUpPopup(
+    popup: RealtimePopupData,
+    onQuickReply: (String) -> Unit,
+    onCopy: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var replyDraft by remember(popup.id) { mutableStateOf("") }
+
+    LaunchedEffect(popup.id, replyDraft) {
+        if (replyDraft.isEmpty()) {
+            delay(9_000L)
+            onDismiss()
+        }
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.5.dp, ElectricCyan.copy(alpha = 0.75f), RoundedCornerShape(18.dp)),
+        shape = RoundedCornerShape(18.dp),
+        color = Color(0xFF0E1729),
+        shadowElevation = 16.dp
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(AccentGradientBrush),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.NotificationsActive,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = popup.senderName,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = popup.kindLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ElectricCyan
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onCopy,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "Copy",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Dismiss",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Text(
+                text = popup.body,
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextPrimary,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = replyDraft,
+                    onValueChange = { replyDraft = it },
+                    placeholder = { Text("Quick reply...", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                )
+                Button(
+                    onClick = { onQuickReply(replyDraft) },
+                    enabled = replyDraft.isNotBlank(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ElectricCyan,
+                        contentColor = Color(0xFF06131F)
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Send,
+                        contentDescription = "Reply",
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SelectFilesCard(
     stagedUris: List<Uri>,
+    messageDraft: String,
+    onMessageDraftChange: (String) -> Unit,
     totalConnectedCount: Int,
+    canSendMessage: Boolean,
     resolveDisplayName: (Uri) -> String,
     onPickMedia: () -> Unit,
     onPickDocuments: () -> Unit,
@@ -1257,7 +1668,7 @@ private fun SelectFilesCard(
     onClearAll: () -> Unit,
     onSendToAllDevices: () -> Unit
 ) {
-    GlassCard(borderColor = if (stagedUris.isNotEmpty()) CyanBorderGlow else HairlineBorder) {
+    GlassCard(borderColor = if (stagedUris.isNotEmpty() || messageDraft.isNotBlank()) CyanBorderGlow else HairlineBorder) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1265,12 +1676,12 @@ private fun SelectFilesCard(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Select Files to Send",
+                    text = "Send Messages & Files",
                     style = MaterialTheme.typography.titleMedium,
                     color = TextPrimary
                 )
                 Text(
-                    text = "Pick multiple files or share to LANBridge from any app",
+                    text = "Type a live message or attach a caption along with multiple files",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )
@@ -1283,6 +1694,22 @@ private fun SelectFilesCard(
         }
 
         Spacer(modifier = Modifier.height(14.dp))
+
+        OutlinedTextField(
+            value = messageDraft,
+            onValueChange = onMessageDraftChange,
+            modifier = Modifier.fillMaxWidth(),
+            label = {
+                Text(
+                    if (stagedUris.isNotEmpty()) "Message / Caption with files (optional)"
+                    else "Type a message to send in real time..."
+                )
+            },
+            maxLines = 4,
+            shape = RoundedCornerShape(14.dp)
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1344,28 +1771,46 @@ private fun SelectFilesCard(
                     }
                 }
             }
+        }
 
-            Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
-            Button(
-                onClick = onSendToAllDevices,
-                enabled = totalConnectedCount > 0,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = ElectricCyan,
-                    contentColor = Color(0xFF06131F)
-                )
-            ) {
-                Text(
-                    text = if (totalConnectedCount == 0) {
-                        "Pair with PC or LAN device first (${stagedUris.size} queued)"
-                    } else {
-                        "Send ${stagedUris.size} ${if (stagedUris.size == 1) "File" else "Files"} to All ($totalConnectedCount)"
-                    },
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
+        val hasPayload = stagedUris.isNotEmpty() || messageDraft.isNotBlank()
+        val canDeliver = if (stagedUris.isNotEmpty()) {
+            totalConnectedCount > 0 || canSendMessage
+        } else {
+            canSendMessage
+        }
+
+        Button(
+            onClick = onSendToAllDevices,
+            enabled = hasPayload && canDeliver,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = ElectricCyan,
+                contentColor = Color(0xFF06131F)
+            )
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Send,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = when {
+                    stagedUris.isNotEmpty() && messageDraft.isNotBlank() ->
+                        "Send ${stagedUris.size} ${if (stagedUris.size == 1) "File" else "Files"} + Message"
+                    stagedUris.isNotEmpty() ->
+                        "Send ${stagedUris.size} ${if (stagedUris.size == 1) "File" else "Files"} Now"
+                    messageDraft.isNotBlank() ->
+                        "Send Real-Time Message"
+                    else ->
+                        "Type a Message or Pick Files"
+                },
+                fontWeight = FontWeight.SemiBold
+            )
         }
     }
 }
@@ -1859,55 +2304,110 @@ private fun HistoryTabButton(label: String, selected: Boolean, onClick: () -> Un
 }
 
 @Composable
-private fun TransferHistoryRow(record: TransferRecord) {
-    GlassCard {
+private fun TransferHistoryRow(
+    record: TransferRecord,
+    onCopyText: (String) -> Unit
+) {
+    GlassCard(borderColor = if (record.isMessage) ElectricCyan.copy(alpha = 0.32f) else HairlineBorder) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
                 modifier = Modifier.weight(1f),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.Top
             ) {
-                val icon = when (record.status) {
-                    TransferStatus.COMPLETED -> Icons.Rounded.CheckCircle
-                    TransferStatus.FAILED -> Icons.Rounded.ErrorOutline
-                    TransferStatus.IN_PROGRESS -> {
-                        if (record.direction == TransferDirection.SENT) Icons.Rounded.Upload
-                        else Icons.Rounded.Download
-                    }
+                val icon = when {
+                    record.isMessage -> Icons.Rounded.ChatBubbleOutline
+                    record.status == TransferStatus.COMPLETED -> Icons.Rounded.CheckCircle
+                    record.status == TransferStatus.FAILED -> Icons.Rounded.ErrorOutline
+                    record.direction == TransferDirection.SENT -> Icons.Rounded.Upload
+                    else -> Icons.Rounded.Download
                 }
-                val tint = when (record.status) {
-                    TransferStatus.COMPLETED -> EmeraldSuccess
-                    TransferStatus.FAILED -> RoseError
-                    TransferStatus.IN_PROGRESS -> ElectricCyan
+                val tint = when {
+                    record.isMessage -> ElectricCyan
+                    record.status == TransferStatus.COMPLETED -> EmeraldSuccess
+                    record.status == TransferStatus.FAILED -> RoseError
+                    else -> ElectricCyan
                 }
                 Icon(
                     imageVector = icon,
                     contentDescription = null,
                     tint = tint,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier
+                        .padding(top = 2.dp)
+                        .size(22.dp)
                 )
                 Spacer(modifier = Modifier.width(12.dp))
-                Column {
-                    Text(
-                        text = record.fileName,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = if (record.direction == TransferDirection.RECEIVED) {
-                            "From: ${record.peerName} · ${formatBytes(record.fileSize)} · ${record.savedLocation ?: "Downloads/LANBridge"}"
-                        } else {
-                            "To: ${record.peerName} · ${formatBytes(record.fileSize)} · ${String.format(Locale.US, "%.2f", record.speedMbps)} MB/s"
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TextSecondary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                Column(modifier = Modifier.weight(1f)) {
+                    if (record.isMessage) {
+                        Text(
+                            text = if (record.direction == TransferDirection.RECEIVED) {
+                                "Message from ${record.peerName}"
+                            } else {
+                                "Message to ${record.peerName}"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ElectricCyan
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = record.messageText ?: record.fileName,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextPrimary
+                        )
+                    } else {
+                        Text(
+                            text = record.fileName,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (record.direction == TransferDirection.RECEIVED) {
+                                "From: ${record.peerName} · ${formatBytes(record.fileSize)} · ${record.savedLocation ?: "Downloads/LANBridge"}"
+                            } else {
+                                "To: ${record.peerName} · ${formatBytes(record.fileSize)} · ${String.format(Locale.US, "%.2f", record.speedMbps)} MB/s"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (!record.messageText.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(ElectricCyan.copy(alpha = 0.1f))
+                                    .border(1.dp, ElectricCyan.copy(alpha = 0.28f), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = record.messageText,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            val copyable = record.messageText?.takeIf { it.isNotBlank() }
+            if (copyable != null) {
+                IconButton(
+                    onClick = { onCopyText(copyable) },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = "Copy message",
+                        tint = ElectricCyan,
+                        modifier = Modifier.size(16.dp)
                     )
                 }
             }

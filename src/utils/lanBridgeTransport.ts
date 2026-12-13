@@ -45,6 +45,15 @@ export interface IncomingFileMeta {
   size: number;
   mime: string;
   senderName?: string;
+  caption?: string;
+}
+
+export interface IncomingChatMessage {
+  id: string;
+  text: string;
+  senderName?: string;
+  attachedFiles?: string[];
+  timestamp?: number;
 }
 
 export interface TransportCallbacks {
@@ -53,6 +62,7 @@ export interface TransportCallbacks {
   onIncomingFileMeta: (meta: IncomingFileMeta, peerId: string, peerName: string) => void;
   onIncomingFileChunk: (transferId: string, chunk: Uint8Array) => void;
   onIncomingFileDone: (transferId: string) => void;
+  onIncomingMessage?: (msg: IncomingChatMessage, peerId: string, peerName: string) => void;
   onAppUpdatePush?: (payload: { versionCode: number; versionName: string; apkUrl: string }) => void;
 }
 
@@ -303,11 +313,75 @@ export class LanBridgeTransport {
     this.publishSignal({ type: 'app-update', target: peerId, payload }, true, false);
   }
 
+  public sendMessage(
+    text: string,
+    targetPeerId: string | null,
+    attachedFiles: string[] = []
+  ): { id: string; timestamp: number } | null {
+    const cleaned = text.trim();
+    if (!cleaned) return null;
+    const targets = targetPeerId
+      ? ([this.peers.get(targetPeerId)].filter(Boolean) as BridgePeer[])
+      : Array.from(this.peers.values());
+    if (targets.length === 0) return null;
+
+    const id = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const timestamp = Date.now();
+
+    for (const peer of targets) {
+      if (peer.transport === 'local') {
+        this.bc?.postMessage({
+          type: 'chat-msg',
+          id,
+          from: this.clientId,
+          target: peer.id,
+          senderName: this.localName,
+          text: cleaned,
+          attachedFiles,
+          timestamp,
+        });
+      } else {
+        const rtc = this.rtcSessions.get(peer.id);
+        if (rtc?.dc?.readyState === 'open') {
+          try {
+            rtc.dc.send(
+              JSON.stringify({
+                t: 'chat-msg',
+                id,
+                senderName: this.localName,
+                text: cleaned,
+                attachedFiles,
+                timestamp,
+              })
+            );
+          } catch {
+            // fall through to signaling
+          }
+        }
+        this.publishSignal(
+          {
+            type: 'chat-msg',
+            id,
+            target: peer.id,
+            senderName: this.localName,
+            text: cleaned,
+            attachedFiles,
+            timestamp,
+          },
+          true,
+          false
+        );
+      }
+    }
+    return { id, timestamp };
+  }
+
   public async sendFile(
     file: File,
     transferId: string,
     targetPeerId: string | null,
-    onProgress: (progressPct: number, speedMbps: number) => void
+    onProgress: (progressPct: number, speedMbps: number) => void,
+    caption?: string
   ): Promise<{ finalSpeedMbps: number }> {
     const targets = targetPeerId
       ? ([this.peers.get(targetPeerId)].filter(Boolean) as BridgePeer[])
@@ -323,6 +397,7 @@ export class LanBridgeTransport {
       size: file.size,
       mime: file.type || 'application/octet-stream',
       senderName: this.localName,
+      caption: caption?.trim() || undefined,
     };
 
     const p2pTargets: BridgePeer[] = [];
@@ -548,6 +623,19 @@ export class LanBridgeTransport {
         this.callbacks.onIncomingFileChunk(msg.id, bytes);
       } else if (msg.type === 'file-done') {
         this.callbacks.onIncomingFileDone(msg.id);
+      } else if (msg.type === 'chat-msg' && typeof msg.text === 'string') {
+        const p = this.peers.get(msg.from);
+        this.callbacks.onIncomingMessage?.(
+          {
+            id: String(msg.id || `msg-${Date.now()}`),
+            text: msg.text,
+            senderName: msg.senderName || p?.name,
+            attachedFiles: Array.isArray(msg.attachedFiles) ? msg.attachedFiles : undefined,
+            timestamp: Number(msg.timestamp) || Date.now(),
+          },
+          msg.from,
+          p?.name || 'Browser Tab'
+        );
       }
     };
 
@@ -936,6 +1024,23 @@ export class LanBridgeTransport {
       return;
     }
 
+    if (msgType === 'chat-msg' && typeof msg.text === 'string') {
+      const peer = this.peers.get(peerId);
+      if (peer) peer.lastSeen = Date.now();
+      this.callbacks.onIncomingMessage?.(
+        {
+          id: typeof msg.id === 'string' ? msg.id : `msg-${Date.now()}`,
+          text: msg.text,
+          senderName: typeof msg.senderName === 'string' ? msg.senderName : peer?.name,
+          attachedFiles: Array.isArray(msg.attachedFiles) ? (msg.attachedFiles as string[]) : undefined,
+          timestamp: typeof msg.timestamp === 'number' ? msg.timestamp : Date.now(),
+        },
+        peerId,
+        peer?.name || 'Connected Device'
+      );
+      return;
+    }
+
     if (msgType === 'app-update' && msg.payload) {
       this.callbacks.onAppUpdatePush?.(
         msg.payload as { versionCode: number; versionName: string; apkUrl: string }
@@ -1004,6 +1109,18 @@ export class LanBridgeTransport {
             this.callbacks.onIncomingFileMeta(msg.meta, peerId, peer?.name || 'Connected Device');
           } else if (msg.t === 'file-done' && msg.id) {
             this.callbacks.onIncomingFileDone(String(msg.id));
+          } else if (msg.t === 'chat-msg' && typeof msg.text === 'string') {
+            this.callbacks.onIncomingMessage?.(
+              {
+                id: String(msg.id || `msg-${Date.now()}`),
+                text: msg.text,
+                senderName: typeof msg.senderName === 'string' ? msg.senderName : peer?.name,
+                attachedFiles: Array.isArray(msg.attachedFiles) ? msg.attachedFiles : undefined,
+                timestamp: Number(msg.timestamp) || Date.now(),
+              },
+              peerId,
+              peer?.name || 'Connected Device'
+            );
           } else if (msg.t === 'app-update' && msg.apkUrl) {
             this.callbacks.onAppUpdatePush?.({
               versionCode: Number(msg.versionCode || 0),

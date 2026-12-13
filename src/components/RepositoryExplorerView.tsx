@@ -61,6 +61,26 @@ export const RepositoryExplorerView: React.FC<RepositoryExplorerViewProps> = ({
         for (const file of REPO_FILES) {
           rootFolder.file(file.path, file.content);
         }
+        // Bundle generated PNG icons into docs/icons/ for installable GitHub Pages PWA
+        const pwaIcons = [
+          'pwa-192x192.png',
+          'pwa-512x512.png',
+          'pwa-maskable-512x512.png',
+          'apple-touch-icon.png',
+        ];
+        await Promise.all(
+          pwaIcons.map(async (iconName) => {
+            try {
+              const res = await fetch(`./${iconName}`);
+              if (res.ok) {
+                const buf = await res.arrayBuffer();
+                rootFolder.file(`docs/icons/${iconName}`, buf);
+              }
+            } catch {
+              // Ignore if unavailable during offline export
+            }
+          })
+        );
         // Ensure GitHub Pages opens the QR homepage even if source is set to /(root) instead of /docs
         rootFolder.file('.nojekyll', '');
         rootFolder.file(

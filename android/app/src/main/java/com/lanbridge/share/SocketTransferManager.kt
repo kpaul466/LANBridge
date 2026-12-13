@@ -56,7 +56,9 @@ data class TransferRecord(
     val status: TransferStatus = TransferStatus.IN_PROGRESS,
     val savedLocation: String? = null,
     val errorMessage: String? = null,
-    val timestampMillis: Long = System.currentTimeMillis()
+    val timestampMillis: Long = System.currentTimeMillis(),
+    val isMessage: Boolean = false,
+    val messageText: String? = null
 )
 
 class SocketTransferManager(
@@ -176,12 +178,42 @@ class SocketTransferManager(
         internal val onAbort: () -> Unit
     )
 
+    fun recordMessage(
+        id: String,
+        text: String,
+        peerName: String,
+        direction: TransferDirection
+    ) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
+        val record = TransferRecord(
+            id = id,
+            fileName = cleaned.take(60),
+            fileSize = cleaned.toByteArray(Charsets.UTF_8).size.toLong(),
+            mimeType = "text/plain",
+            peerName = peerName,
+            direction = direction,
+            progressPercent = 100,
+            speedMbps = 0.0,
+            status = TransferStatus.COMPLETED,
+            savedLocation = if (direction == TransferDirection.RECEIVED) "Local DB" else "Sent",
+            isMessage = true,
+            messageText = cleaned
+        )
+        addOrUpdateRecord(record)
+        historyDb.upsertTransfer(record)
+        if (direction == TransferDirection.RECEIVED) {
+            notificationHelper.notifyIncomingMessage(id, peerName, cleaned)
+        }
+    }
+
     fun beginExternalIncoming(
         transferId: String,
         rawFileName: String,
         fileSize: Long,
         mimeType: String,
-        peerName: String
+        peerName: String,
+        caption: String? = null
     ): ExternalReceiveHandle? {
         return try {
             val safeName = sanitizeFileName(rawFileName)
@@ -196,7 +228,8 @@ class SocketTransferManager(
                     direction = TransferDirection.RECEIVED,
                     progressPercent = 0,
                     speedMbps = 0.0,
-                    status = TransferStatus.IN_PROGRESS
+                    status = TransferStatus.IN_PROGRESS,
+                    messageText = caption?.trim()?.takeIf { it.isNotEmpty() }
                 )
             )
             val sink = openDownloadSink(safeName, safeMime)
@@ -261,7 +294,8 @@ class SocketTransferManager(
         fileName: String,
         fileSize: Long,
         mimeType: String,
-        peerName: String
+        peerName: String,
+        caption: String? = null
     ) {
         addOrUpdateRecord(
             TransferRecord(
@@ -273,7 +307,8 @@ class SocketTransferManager(
                 direction = TransferDirection.SENT,
                 progressPercent = 0,
                 speedMbps = 0.0,
-                status = TransferStatus.IN_PROGRESS
+                status = TransferStatus.IN_PROGRESS,
+                messageText = caption?.trim()?.takeIf { it.isNotEmpty() }
             )
         )
     }

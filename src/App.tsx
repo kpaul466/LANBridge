@@ -8,6 +8,8 @@ import { Download } from 'lucide-react';
 import { TransferBridgeView } from './components/TransferBridgeView';
 import { AndroidArchitectureView } from './components/AndroidArchitectureView';
 import { RepositoryExplorerView } from './components/RepositoryExplorerView';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
 
 type ActiveTab = 'bridge' | 'android' | 'repository';
 
@@ -112,16 +114,19 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: Single Primary Action */}
-          <a
-            href={apkDownloadUrl}
-            download
-            className="inline-flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-xl bg-gradient-to-r from-[#6366F1] to-[#06B6D4] px-3.5 text-xs font-semibold text-white transition-opacity hover:opacity-95"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Download APK</span>
-            <span className="font-mono text-[11px] opacity-90">v1.1.0</span>
-          </a>
+          {/* Zone 3: Install PC App + Primary Action */}
+          <div className="flex shrink-0 items-center gap-2">
+            <PWAInstallButton onNotify={notify} />
+            <a
+              href={apkDownloadUrl}
+              download
+              className="inline-flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-xl bg-gradient-to-r from-[#6366F1] to-[#06B6D4] px-3.5 text-xs font-semibold text-white transition-opacity hover:opacity-95"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Download APK</span>
+              <span className="font-mono text-[11px] opacity-90">v1.1.0</span>
+            </a>
+          </div>
         </div>
       </header>
 
@@ -181,6 +186,9 @@ export default function App() {
           </div>
         </div>
       </footer>
+
+      {/* Offline Connectivity Indicator */}
+      <OfflineIndicator />
 
       {/* Toast Feedback */}
       {toastMessage && (
