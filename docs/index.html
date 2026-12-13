@@ -9,6 +9,7 @@
       content="Zero-config QR-paired P2P local network file transfer with instant device detection, custom device names, IndexedDB history, PC output folder selection, and single persistent sessions."
     />
     <meta name="theme-color" content="#060B14" />
+    <meta name="lanbridge-github-repo" content="" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -497,10 +498,10 @@
             <p class="settings-hint">No internet? Connect PC &amp; phone to the same Wi-Fi or hotspot, enter the Offline LAN IP shown in the Android app, and transfer with zero internet.</p>
           </section>
 
-          <!-- Android APK Download -->
+          <!-- Android APK Download (GitHub Releases) -->
           <section class="settings-card">
-            <div class="wa-field-label">Android App</div>
-            <div class="settings-btn-row">
+            <div class="wa-field-label">Android App (GitHub Releases)</div>
+            <div class="settings-btn-row" style="margin-bottom: 10px;">
               <a
                 id="apkLink"
                 class="btn btn--primary btn--sm"
@@ -510,6 +511,17 @@
                 Download APK <span id="apkVersionLabel" class="mono">v1.1.0</span>
               </a>
             </div>
+            <form id="githubRepoForm" class="wa-device-name-form">
+              <input
+                id="githubRepoInput"
+                type="text"
+                class="wa-name-input mono"
+                placeholder="GitHub repo e.g. owner/LANBridge"
+                autocomplete="off"
+              />
+              <button type="submit" class="btn btn--ghost btn--sm">Save</button>
+            </form>
+            <p class="settings-hint">APK downloads and automatic app updates always come directly from this GitHub repository&apos;s latest release.</p>
           </section>
         </div>
       </aside>
@@ -601,6 +613,6 @@
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <script src="./app.js?v=20261213d"></script>
+    <script src="./app.js?v=20261213e"></script>
   </body>
 </html>

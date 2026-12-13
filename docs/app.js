@@ -16,6 +16,7 @@
   var LEGACY_HISTORY_KEY = 'lanbridge_file_history_v1';
   var DEVICE_NAME_KEY = 'lanbridge_device_name_v1';
   var SESSION_STORAGE_KEY = 'lanbridge_active_session_v1';
+  var GITHUB_REPO_STORAGE_KEY = 'lanbridge_github_repo_v1';
   var ONE_HOUR_MS = 60 * 60 * 1000;
   var DEFAULT_LATEST_VERSION = { versionCode: 2, versionName: '1.1.0' };
   var DB_NAME = 'LANBridgeLocalDB';
@@ -82,6 +83,8 @@
     menuOpenSettingsBtn: document.getElementById('menuOpenSettingsBtn'),
     apkLink: document.getElementById('apkLink'),
     apkVersionLabel: document.getElementById('apkVersionLabel'),
+    githubRepoForm: document.getElementById('githubRepoForm'),
+    githubRepoInput: document.getElementById('githubRepoInput'),
     deviceNameForm: document.getElementById('deviceNameForm'),
     deviceNameInput: document.getElementById('deviceNameInput'),
     androidHandoff: document.getElementById('androidHandoff'),
@@ -183,6 +186,7 @@
     ntfyTopic: '',
     sessionExpiresAt: 0,
     deviceName: loadDeviceName(),
+    configuredGitHubRepo: null,
     latestRelease: {
       versionCode: DEFAULT_LATEST_VERSION.versionCode,
       versionName: DEFAULT_LATEST_VERSION.versionName,
@@ -943,11 +947,38 @@
   }
 
   /* ===================== GITHUB REPO & QR HELPERS ===================== */
+  function parseGitHubRepoSpec(raw) {
+    if (!raw) return null;
+    var cleaned = String(raw).trim();
+    if (!cleaned) return null;
+    var urlMatch = cleaned.match(/github\.com[:/]([^/\s]+)\/([^/\s#?]+?)(?:\.git)?\/?$/i);
+    if (urlMatch) {
+      cleaned = urlMatch[1].trim() + '/' + urlMatch[2].trim();
+    }
+    var parts = cleaned.split('/');
+    if (parts.length !== 2) return null;
+    var user = parts[0].trim();
+    var repo = parts[1].replace(/\.git$/i, '').trim();
+    if (!user || !repo) return null;
+    if (user.toLowerCase() === FALLBACK_GITHUB_USER && repo.toLowerCase() === FALLBACK_GITHUB_REPO) {
+      return null;
+    }
+    return { user: user, repo: repo };
+  }
+
+  function saveConfiguredGitHubRepo(spec) {
+    if (!spec) return;
+    state.configuredGitHubRepo = spec;
+    try {
+      localStorage.setItem(GITHUB_REPO_STORAGE_KEY, spec.user + '/' + spec.repo);
+    } catch (e) {}
+  }
+
   function detectGitHubRepo() {
-    var ghParam = new URLSearchParams(window.location.search).get('gh');
-    if (ghParam && ghParam.indexOf('/') !== -1) {
-      var parts = ghParam.split('/');
-      if (parts[0] && parts[1]) return { user: parts[0].trim(), repo: parts[1].trim() };
+    var ghParam = parseGitHubRepoSpec(new URLSearchParams(window.location.search).get('gh'));
+    if (ghParam) {
+      saveConfiguredGitHubRepo(ghParam);
+      return ghParam;
     }
     var host = window.location.hostname;
     var path = window.location.pathname;
@@ -957,7 +988,59 @@
       var repo = segments[0] || FALLBACK_GITHUB_REPO;
       if (user && repo) return { user: user, repo: repo };
     }
+    var metaEl = document.querySelector('meta[name="lanbridge-github-repo"]');
+    var fromMeta = parseGitHubRepoSpec(metaEl && metaEl.getAttribute('content'));
+    if (fromMeta) return fromMeta;
+    if (state.configuredGitHubRepo) return state.configuredGitHubRepo;
+    try {
+      var fromStorage = parseGitHubRepoSpec(localStorage.getItem(GITHUB_REPO_STORAGE_KEY));
+      if (fromStorage) return fromStorage;
+    } catch (e) {}
     return { user: FALLBACK_GITHUB_USER, repo: FALLBACK_GITHUB_REPO };
+  }
+
+  function syncApkAndQrLinks() {
+    var repo = detectGitHubRepo();
+    var apkUrl = state.latestRelease.apkUrl || getApkDownloadUrl();
+    if (apkUrl.indexOf('/' + FALLBACK_GITHUB_USER + '/' + FALLBACK_GITHUB_REPO + '/') !== -1) {
+      apkUrl = getApkDownloadUrl();
+      state.latestRelease.apkUrl = apkUrl;
+    }
+    el.apkLink.href = apkUrl;
+    if (el.githubRepoInput) {
+      var isFallback = repo.user === FALLBACK_GITHUB_USER && repo.repo === FALLBACK_GITHUB_REPO;
+      el.githubRepoInput.value = isFallback ? '' : repo.user + '/' + repo.repo;
+    }
+    if (state.roomId) {
+      drawAllQrCanvases(buildQrScanUrl(state.roomId));
+      var updatedIntent = buildAndroidIntentUri(state.roomId);
+      el.androidIntentBtn.href = updatedIntent;
+      el.androidDirectApkBtn.href = apkUrl;
+      el.androidPairOpenAppBtn.href = updatedIntent;
+      el.androidPairApkBtn.href = apkUrl;
+    }
+  }
+
+  function loadReleaseConfigAndFetchLatest() {
+    return fetch('./release-config.json', { cache: 'no-store' })
+      .then(function (res) {
+        if (!res.ok) return null;
+        return res.json();
+      })
+      .then(function (cfg) {
+        var parsed = parseGitHubRepoSpec(cfg && (cfg.githubRepo || cfg.apkUrl));
+        if (parsed) {
+          saveConfiguredGitHubRepo(parsed);
+          state.latestRelease.apkUrl =
+            'https://github.com/' + parsed.user + '/' + parsed.repo + '/releases/latest/download/app-release.apk';
+          syncApkAndQrLinks();
+        }
+      })
+      .catch(function () {})
+      .then(function () {
+        syncApkAndQrLinks();
+        return fetchLatestReleaseInfo();
+      });
   }
 
   function getApkDownloadUrl() {
@@ -3862,7 +3945,7 @@
 
   async function init() {
     el.deviceNameInput.value = state.deviceName;
-    el.apkLink.href = getApkDownloadUrl();
+    syncApkAndQrLinks();
     el.apkVersionLabel.textContent = 'v' + state.latestRelease.versionName;
 
     await openLocalDb();
@@ -3871,7 +3954,24 @@
     var savedFolderHandle = await dbLoadSetting('outputDirHandle');
     if (savedFolderHandle) state.outputDirHandle = savedFolderHandle;
     updateOutputFolderUi();
-    fetchLatestReleaseInfo();
+    loadReleaseConfigAndFetchLatest();
+
+    if (el.githubRepoForm) {
+      el.githubRepoForm.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var parsed = parseGitHubRepoSpec(el.githubRepoInput && el.githubRepoInput.value);
+        if (!parsed) {
+          showToast('Enter a valid GitHub repo like owner/LANBridge');
+          return;
+        }
+        saveConfiguredGitHubRepo(parsed);
+        state.latestRelease.apkUrl =
+          'https://github.com/' + parsed.user + '/' + parsed.repo + '/releases/latest/download/app-release.apk';
+        syncApkAndQrLinks();
+        fetchLatestReleaseInfo();
+        showToast('GitHub release repo set to ' + parsed.user + '/' + parsed.repo);
+      });
+    }
 
     function setSessionMenuOpen(open) {
       if (!el.sessionMenuDropdown) return;

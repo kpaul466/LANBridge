@@ -1,0 +1,12 @@
+{
+  "name": "lanbridge",
+  "compatibility_date": "2026-01-01",
+  "assets": {
+    "directory": "./docs",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "single-page-application"
+  },
+  "build": {
+    "command": "node scripts/sync-github-repo.mjs"
+  }
+}

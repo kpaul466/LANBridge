@@ -1,16 +1,23 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import {execSync} from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const isCloudflareBuild = Boolean(
+    process.env.CF_PAGES || process.env.WORKERS_CI || process.env.CLOUDFLARE
+  );
+
   return {
     plugins: [
       react(),
       tailwindcss(),
-      VitePWA({
+      ...(!isCloudflareBuild
+        ? [
+            VitePWA({
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
@@ -83,6 +90,8 @@ export default defineConfig(() => {
           type: 'module',
         },
       }),
+          ]
+        : []),
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
@@ -99,6 +108,33 @@ export default defineConfig(() => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+        },
+      },
+      // On Cloudflare Pages / Cloudflare Workers CI builds, mirror /docs into dist/
+      // so Cloudflare deploys the exact same static portal as GitHub Pages even when
+      // the Cloudflare dashboard build output directory is configured to "dist".
+      {
+        name: 'sync-docs-for-cloudflare-deploy',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error || !isCloudflareBuild) {
+            return;
+          }
+          const docsDir = path.resolve(__dirname, 'docs');
+          const distDir = path.resolve(__dirname, 'dist');
+          if (!fs.existsSync(docsDir)) {
+            return;
+          }
+          try {
+            execSync('node scripts/sync-github-repo.mjs', {
+              cwd: __dirname,
+              stdio: 'inherit',
+            });
+          } catch {
+            // Non-fatal if already synced
+          }
+          fs.rmSync(distDir, {recursive: true, force: true});
+          fs.cpSync(docsDir, distDir, {recursive: true, force: true});
         },
       },
     ],
