@@ -288,17 +288,39 @@ fun parseQrPairingPayload(raw: String): ScannedPairingPayload? {
         val cleanRoom = queryRoom.uppercase().filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(16)
         if (cleanRoom.length < 4) return null
 
-        val ghParam = uri.getQueryParameter("gh")?.takeIf { it.contains("/") }
+        val ghParam = uri.getQueryParameter("gh")?.trim()
+            ?.takeIf { it.contains("/") && it != "lanbridge-dev/lanbridge-share" }
             ?: inferGitHubRepoFromUrl(uri)
         val latestCode = uri.getQueryParameter("latestCode")?.toIntOrNull()
             ?: uri.getQueryParameter("v")?.toIntOrNull()
         val latestName = uri.getQueryParameter("latestName")?.takeIf { it.isNotBlank() }
-        val apkUrl = uri.getQueryParameter("apkUrl")?.takeIf { it.startsWith("https://") }
-            ?: ghParam?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
         val explicitRelay = uri.getQueryParameter("relay")?.trim()?.takeIf {
             it.startsWith("wss://") || it.startsWith("ws://") || it.startsWith("https://") || it.startsWith("http://")
         }
         val inferredCfRelay = uri.host?.lowercase()?.takeIf { it.endsWith(".workers.dev") }?.let { "wss://$it/ws" }
+        val resolvedRelay = explicitRelay ?: inferredCfRelay
+        val explicitApkUrl = uri.getQueryParameter("apkUrl")?.trim()?.takeIf {
+            (it.startsWith("https://") || it.startsWith("http://")) &&
+                !it.contains("lanbridge-dev/lanbridge-share")
+        }
+        val inferredWorkerOrigin = resolvedRelay?.let { relay ->
+            runCatching {
+                val httpRelay = relay
+                    .replaceFirst("wss://", "https://", ignoreCase = true)
+                    .replaceFirst("ws://", "http://", ignoreCase = true)
+                val parsedRelay = Uri.parse(httpRelay)
+                val host = parsedRelay.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
+                val scheme = parsedRelay.scheme ?: "https"
+                val port = if (parsedRelay.port > 0) ":${parsedRelay.port}" else ""
+                "$scheme://$host$port"
+            }.getOrNull()
+        }
+        val apkUrl = explicitApkUrl
+            ?: if (inferredWorkerOrigin != null && ghParam != null) {
+                "$inferredWorkerOrigin/api/apk?repo=${Uri.encode(ghParam)}"
+            } else {
+                ghParam?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
+            }
 
         return ScannedPairingPayload(
             roomCode = cleanRoom,
@@ -306,7 +328,7 @@ fun parseQrPairingPayload(raw: String): ScannedPairingPayload? {
             latestVersionCode = latestCode,
             latestVersionName = latestName,
             apkUrl = apkUrl,
-            relayUrl = explicitRelay ?: inferredCfRelay
+            relayUrl = resolvedRelay
         )
     }
 

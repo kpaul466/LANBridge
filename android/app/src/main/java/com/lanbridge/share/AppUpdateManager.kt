@@ -180,7 +180,11 @@ class AppUpdateManager(context: Context) {
     @Volatile private var lastRequestedRepo: String? = null
 
     fun getSavedGitHubRepo(): String? {
-        return prefs.getString("last_github_repo", null)?.takeIf { it.contains("/") }
+        val saved = prefs.getString("last_github_repo", null)?.trim()
+            ?.takeIf { it.contains("/") && it != "lanbridge-dev/lanbridge-share" }
+        if (saved != null) return saved
+        return BuildConfig.GITHUB_REPO.trim()
+            .takeIf { it.contains("/") && it != "lanbridge-dev/lanbridge-share" }
     }
 
     private fun getSavedCloudflareHttpOrigin(): String? {
@@ -231,10 +235,18 @@ class AppUpdateManager(context: Context) {
             val installedCode = BuildConfig.VERSION_CODE
             var resolvedCode = advertisedVersionCode ?: installedCode
             var resolvedName = advertisedVersionName?.takeIf { it.isNotBlank() } ?: BuildConfig.VERSION_NAME
-            var resolvedApkUrl = advertisedApkUrl?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
-                ?: effectiveRepo?.let {
-                    "https://github.com/$it/releases/latest/download/app-release.apk"
+            val cfOrigin = getSavedCloudflareHttpOrigin()
+            var resolvedApkUrl = advertisedApkUrl?.trim()?.takeIf {
+                (it.startsWith("https://") || it.startsWith("http://")) &&
+                    !it.contains("lanbridge-dev/lanbridge-share")
+            } ?: effectiveRepo?.let { repo ->
+                if (!cfOrigin.isNullOrBlank()) {
+                    val encoded = runCatching { URLEncoder.encode(repo, "UTF-8") }.getOrDefault(repo)
+                    "$cfOrigin/api/apk?repo=$encoded"
+                } else {
+                    "https://github.com/$repo/releases/latest/download/app-release.apk"
                 }
+            }
 
             if (!hasActiveInternet()) {
                 _state.value = AppUpdateState(
@@ -365,7 +377,8 @@ class AppUpdateManager(context: Context) {
     fun openDownloadInBrowser() {
         val repo = lastRequestedRepo ?: getSavedGitHubRepo()
         val cfOrigin = getSavedCloudflareHttpOrigin()
-        val targetUrl = _state.value.apkUrl
+        val stateUrl = _state.value.apkUrl?.takeIf { !it.contains("lanbridge-dev/lanbridge-share") }
+        val targetUrl = stateUrl
             ?: (if (cfOrigin != null && !repo.isNullOrBlank()) "$cfOrigin/api/apk?repo=${URLEncoder.encode(repo, "UTF-8")}" else null)
             ?: repo?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
             ?: return
@@ -435,27 +448,7 @@ class AppUpdateManager(context: Context) {
     private fun fetchLatestReleaseWithFallbacks(githubRepo: String): Pair<RemoteReleaseInfo?, String?> {
         var lastErr: String? = null
 
-        // 1. Direct GitHub version.json (uses OkHttp + ResilientDns DoH fallback)
-        val versionJsonUrl = "https://github.com/$githubRepo/releases/latest/download/version.json"
-        runCatching {
-            val jsonText = httpGetText(versionJsonUrl)
-            parseVersionJson(jsonText, githubRepo)?.let { return it to null }
-        }.onFailure { err ->
-            lastErr = err.message
-            Log.w(TAG, "Direct version.json check failed: ${err.message}")
-        }
-
-        // 2. Direct GitHub Releases API JSON (uses OkHttp + ResilientDns DoH fallback)
-        val apiUrl = "https://api.github.com/repos/$githubRepo/releases/latest"
-        runCatching {
-            val bodyText = httpGetText(apiUrl)
-            parseGitHubApiRelease(bodyText, githubRepo)?.let { return it to null }
-        }.onFailure { err ->
-            lastErr = err.message
-            Log.w(TAG, "Direct GitHub API check failed: ${err.message}")
-        }
-
-        // 3. Cloudflare Worker edge proxy fallback (if configured — bypasses ISP GitHub blocks completely)
+        // 1. Cloudflare Worker edge proxy FIRST when configured (bypasses ISP GitHub DNS blocks completely)
         val cfOrigin = getSavedCloudflareHttpOrigin()
         if (!cfOrigin.isNullOrBlank()) {
             val encodedRepo = runCatching { URLEncoder.encode(githubRepo, "UTF-8") }.getOrDefault(githubRepo)
@@ -470,6 +463,26 @@ class AppUpdateManager(context: Context) {
                 lastErr = err.message
                 Log.w(TAG, "Cloudflare Worker release proxy failed: ${err.message}")
             }
+        }
+
+        // 2. Direct GitHub Actions version.json (uses OkHttp + ResilientDns DoH fallback)
+        val versionJsonUrl = "https://github.com/$githubRepo/releases/latest/download/version.json"
+        runCatching {
+            val jsonText = httpGetText(versionJsonUrl)
+            parseVersionJson(jsonText, githubRepo)?.let { return it to null }
+        }.onFailure { err ->
+            lastErr = err.message
+            Log.w(TAG, "Direct version.json check failed: ${err.message}")
+        }
+
+        // 3. Direct GitHub Releases API JSON (uses OkHttp + ResilientDns DoH fallback)
+        val apiUrl = "https://api.github.com/repos/$githubRepo/releases/latest"
+        runCatching {
+            val bodyText = httpGetText(apiUrl)
+            parseGitHubApiRelease(bodyText, githubRepo)?.let { return it to null }
+        }.onFailure { err ->
+            lastErr = err.message
+            Log.w(TAG, "Direct GitHub API check failed: ${err.message}")
         }
 
         return null to (lastErr ?: "network error")
@@ -544,13 +557,23 @@ class AppUpdateManager(context: Context) {
         val targetFile = File(updatesDir, "lanbridge-update-v$targetCode.apk")
 
         val candidateUrls = ArrayList<String>()
-        candidateUrls.add(primaryApkUrl)
+        if (primaryApkUrl.isNotBlank() && !primaryApkUrl.contains("lanbridge-dev/lanbridge-share")) {
+            candidateUrls.add(primaryApkUrl)
+        }
         val cfOrigin = getSavedCloudflareHttpOrigin()
-        if (!cfOrigin.isNullOrBlank() && !githubRepo.isNullOrBlank()) {
-            val encodedRepo = runCatching { URLEncoder.encode(githubRepo, "UTF-8") }.getOrDefault(githubRepo)
+        val effectiveRepo = githubRepo?.takeIf { it.contains("/") && it != "lanbridge-dev/lanbridge-share" }
+            ?: getSavedGitHubRepo()
+        if (!cfOrigin.isNullOrBlank() && !effectiveRepo.isNullOrBlank()) {
+            val encodedRepo = runCatching { URLEncoder.encode(effectiveRepo, "UTF-8") }.getOrDefault(effectiveRepo)
             val proxyApkUrl = "$cfOrigin/api/apk?repo=$encodedRepo"
             if (!candidateUrls.contains(proxyApkUrl)) {
                 candidateUrls.add(proxyApkUrl)
+            }
+        }
+        if (!effectiveRepo.isNullOrBlank()) {
+            val directGitHubApkUrl = "https://github.com/$effectiveRepo/releases/latest/download/app-release.apk"
+            if (!candidateUrls.contains(directGitHubApkUrl)) {
+                candidateUrls.add(directGitHubApkUrl)
             }
         }
 
@@ -559,9 +582,14 @@ class AppUpdateManager(context: Context) {
             for (attempt in 1..2) {
                 try {
                     if (index > 0) {
+                        val viaLabel = if (candidateUrl.contains("/api/apk")) {
+                            "Cloudflare Worker"
+                        } else {
+                            "GitHub Releases (DoH)"
+                        }
                         _state.value = _state.value.copy(
                             downloadProgress = 0,
-                            message = "Retrying download via Cloudflare Worker..."
+                            message = "Retrying download via $viaLabel..."
                         )
                     } else if (attempt > 1) {
                         _state.value = _state.value.copy(

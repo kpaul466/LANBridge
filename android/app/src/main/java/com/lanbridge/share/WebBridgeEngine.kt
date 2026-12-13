@@ -888,9 +888,12 @@ class WebBridgeEngine(
                 }
                 val advCode = msg.optInt("latestVersionCode", 0)
                 val advName = msg.optString("latestVersionName", "")
-                val advApkUrl = msg.optString("apkUrl", "")
-                val advRepo = msg.optString("githubRepo", "").takeIf { it.contains("/") }
-                if (advCode > BuildConfig.VERSION_CODE && advApkUrl.startsWith("https://")) {
+                val advApkUrl = msg.optString("apkUrl", "").trim()
+                    .takeIf { (it.startsWith("https://") || it.startsWith("http://")) && !it.contains("lanbridge-dev/lanbridge-share") }
+                    .orEmpty()
+                val advRepo = msg.optString("githubRepo", "").trim()
+                    .takeIf { it.contains("/") && it != "lanbridge-dev/lanbridge-share" }
+                if (advCode > BuildConfig.VERSION_CODE && (advApkUrl.isNotEmpty() || advRepo != null || BuildConfig.GITHUB_REPO.contains("/"))) {
                     onUpdatePushReceived(advCode, advName, advApkUrl, advRepo)
                 }
             }
@@ -964,9 +967,12 @@ class WebBridgeEngine(
                 val payload = msg.optJSONObject("payload") ?: return
                 val vCode = payload.optInt("versionCode", 0)
                 val vName = payload.optString("versionName", "")
-                val apkUrl = payload.optString("apkUrl", "")
-                val ghRepo = payload.optString("githubRepo", "").takeIf { it.contains("/") }
-                if (apkUrl.startsWith("https://")) {
+                val apkUrl = payload.optString("apkUrl", "").trim()
+                    .takeIf { (it.startsWith("https://") || it.startsWith("http://")) && !it.contains("lanbridge-dev/lanbridge-share") }
+                    .orEmpty()
+                val ghRepo = payload.optString("githubRepo", "").trim()
+                    .takeIf { it.contains("/") && it != "lanbridge-dev/lanbridge-share" }
+                if (apkUrl.isNotEmpty() || (vCode > BuildConfig.VERSION_CODE && (ghRepo != null || BuildConfig.GITHUB_REPO.contains("/")))) {
                     onUpdatePushReceived(vCode, vName, apkUrl, ghRepo)
                 }
             }
@@ -1074,6 +1080,10 @@ class WebBridgeEngine(
             put("deviceKey", stableDeviceKey)
             put("versionCode", BuildConfig.VERSION_CODE)
             put("versionName", BuildConfig.VERSION_NAME)
+            val bakedRepo = BuildConfig.GITHUB_REPO.trim()
+            if (bakedRepo.contains("/") && bakedRepo != "lanbridge-dev/lanbridge-share") {
+                put("githubRepo", bakedRepo)
+            }
         }
         publishSignal(payload, includeNtfy = sendNtfy, retainPresence = targetId == null)
     }

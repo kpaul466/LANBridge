@@ -1,5 +1,5 @@
 /* LANBridge Offline-First Service Worker (GitHub Pages & Cloudflare Workers PWA) */
-const CACHE_NAME = 'lanbridge-pwa-v4';
+const CACHE_NAME = 'lanbridge-pwa-v5';
 const PRECACHE_ASSETS = [
   './',
   './index.html',
@@ -35,7 +35,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   // Never intercept live signaling/API streams or cross-origin requests
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.includes('/api/') || url.pathname === '/ws') return;
+  if (url.pathname.includes('/api/') || url.pathname === '/ws' || url.pathname.startsWith('/download/')) return;
 
   // Navigation requests: network-first with instant offline cache fallback
   if (req.mode === 'navigate') {

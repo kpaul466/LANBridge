@@ -424,6 +424,17 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     >
   >(new Map());
 
+  const [cfHttpOrigin, setCfHttpOrigin] = useState<string>(() => {
+    try {
+      if (window.location.hostname.endsWith('.workers.dev')) {
+        return window.location.origin;
+      }
+    } catch {
+      // ignore
+    }
+    return '';
+  });
+
   latestReleaseRef.current = latestRelease;
   deviceNameRef.current = deviceName;
   outputDirHandleRef.current = outputDirHandle;
@@ -433,6 +444,24 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   const isPlaceholderRepo = githubUser === 'lanbridge-dev' && githubRepo === 'lanbridge-share';
   const isAndroidBrowser = /Android/i.test(navigator.userAgent);
   const isPairScanLanding = new URLSearchParams(window.location.search).get('pair') === '1';
+
+  const resolvedCfHttpOrigin = (() => {
+    if (cfHttpOrigin) return cfHttpOrigin;
+    if (cfRelayUrl) {
+      try {
+        const httpUrl = cfRelayUrl.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://');
+        return new URL(httpUrl).origin;
+      } catch {
+        return '';
+      }
+    }
+    return '';
+  })();
+
+  const effectiveApkDownloadUrl =
+    resolvedCfHttpOrigin && !isPlaceholderRepo
+      ? `${resolvedCfHttpOrigin}/api/apk?repo=${encodeURIComponent(`${githubUser}/${githubRepo}`)}`
+      : latestRelease.apkUrl || apkDownloadUrl;
 
   useEffect(() => {
     setUserDraft(githubUser);
@@ -486,28 +515,36 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     return () => window.clearInterval(id);
   }, []);
 
-  // Auto-detect same-origin Cloudflare Worker (/api/health -> relay: 'durable-objects-ws')
+  // Auto-detect same-origin Cloudflare Worker (/api/health -> relay: 'durable-objects-ws' + githubRepo)
   useEffect(() => {
-    if (cfRelayUrlRef.current) return;
     let cancelled = false;
     fetch('./api/health', { cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (cancelled || !data || data.relay !== 'durable-objects-ws' || cfRelayUrlRef.current) return;
-        const autoUrl = `${window.location.protocol === 'https:' ? 'wss://' : 'ws://'}${window.location.host}/ws`;
-        setCfRelayUrl(autoUrl);
-        setCfRelayDraft(autoUrl);
-        try {
-          localStorage.setItem(CF_RELAY_STORAGE_KEY, autoUrl);
-        } catch {
-          // ignore
+        if (cancelled || !data || data.relay !== 'durable-objects-ws') return;
+        setCfHttpOrigin(window.location.origin);
+        if (!cfRelayUrlRef.current) {
+          const autoUrl = `${window.location.protocol === 'https:' ? 'wss://' : 'ws://'}${window.location.host}/ws`;
+          setCfRelayUrl(autoUrl);
+          setCfRelayDraft(autoUrl);
+          try {
+            localStorage.setItem(CF_RELAY_STORAGE_KEY, autoUrl);
+          } catch {
+            // ignore
+          }
+        }
+        if (typeof data.githubRepo === 'string' && data.githubRepo.includes('/') && isPlaceholderRepo) {
+          const [u, r] = data.githubRepo.split('/');
+          if (u && r && !(u === 'lanbridge-dev' && r === 'lanbridge-share')) {
+            onUpdateRepoConfig(u.trim(), r.trim());
+          }
         }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [isPlaceholderRepo, onUpdateRepoConfig]);
 
   // Dynamically apply Cloudflare Worker relay URL changes without dropping room session
   useEffect(() => {
@@ -542,60 +579,84 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     }
   }, [peers.length]);
 
-  // Fetch authoritative latest GitHub Release version for post-scan update checks
+  // Fetch authoritative latest GitHub Actions Release version (via Cloudflare Worker /api/release when available, fallback to GitHub API)
   useEffect(() => {
-    setLatestRelease((prev) => ({ ...prev, apkUrl: apkDownloadUrl }));
+    const baseApkUrl =
+      resolvedCfHttpOrigin && !isPlaceholderRepo
+        ? `${resolvedCfHttpOrigin}/api/apk?repo=${encodeURIComponent(`${githubUser}/${githubRepo}`)}`
+        : apkDownloadUrl;
+    setLatestRelease((prev) => ({ ...prev, apkUrl: baseApkUrl }));
     if (isPlaceholderRepo) return;
 
     let cancelled = false;
-    fetch(`https://api.github.com/repos/${githubUser}/${githubRepo}/releases/latest`, {
-      headers: { Accept: 'application/vnd.github+json' },
-    })
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
-      .then((data) => {
-        if (cancelled) return;
-        const body = String(data.body || '');
-        const match = body.match(/<!--\s*LANBRIDGE_VERSION:(\{.*?\})\s*-->/);
-        let versionCode = DEFAULT_VERSION.versionCode;
-        let versionName = DEFAULT_VERSION.versionName;
-        if (match?.[1]) {
-          try {
-            const parsed = JSON.parse(match[1]);
-            if (Number(parsed.versionCode) > 0) versionCode = Number(parsed.versionCode);
-            if (parsed.versionName) versionName = String(parsed.versionName);
-          } catch {
-            // ignore malformed tag
-          }
-        }
-        let resolvedApkUrl = apkDownloadUrl;
-        if (Array.isArray(data.assets)) {
-          const apkAsset = data.assets.find((a: { name?: string }) => a.name?.endsWith('.apk'));
-          if (apkAsset?.browser_download_url) resolvedApkUrl = apkAsset.browser_download_url;
-        }
-        setLatestRelease({ versionCode, versionName, apkUrl: resolvedApkUrl });
+    const slug = `${githubUser}/${githubRepo}`;
+    const cfFetch = resolvedCfHttpOrigin
+      ? fetch(`${resolvedCfHttpOrigin}/api/release?repo=${encodeURIComponent(slug)}`, { cache: 'no-store' })
+          .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+          .then((data) => {
+            if (cancelled || !Number(data?.versionCode)) return;
+            setLatestRelease({
+              versionCode: Number(data.versionCode),
+              versionName: String(data.versionName || DEFAULT_VERSION.versionName),
+              apkUrl: baseApkUrl,
+            });
+          })
+      : Promise.reject(new Error('No CF origin'));
+
+    cfFetch.catch(() => {
+      fetch(`https://api.github.com/repos/${githubUser}/${githubRepo}/releases/latest`, {
+        headers: { Accept: 'application/vnd.github+json' },
       })
-      .catch(() => {});
+        .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+        .then((data) => {
+          if (cancelled) return;
+          const body = String(data.body || '');
+          const match = body.match(/<!--\s*LANBRIDGE_VERSION:(\{.*?\})\s*-->/);
+          let versionCode = DEFAULT_VERSION.versionCode;
+          let versionName = DEFAULT_VERSION.versionName;
+          if (match?.[1]) {
+            try {
+              const parsed = JSON.parse(match[1]);
+              if (Number(parsed.versionCode) > 0) versionCode = Number(parsed.versionCode);
+              if (parsed.versionName) versionName = String(parsed.versionName);
+            } catch {
+              // ignore malformed tag
+            }
+          }
+          let resolvedApkUrl = baseApkUrl;
+          if (!resolvedCfHttpOrigin && Array.isArray(data.assets)) {
+            const apkAsset = data.assets.find((a: { name?: string }) => a.name?.endsWith('.apk'));
+            if (apkAsset?.browser_download_url) resolvedApkUrl = apkAsset.browser_download_url;
+          }
+          setLatestRelease({ versionCode, versionName, apkUrl: resolvedApkUrl });
+        })
+        .catch(() => {});
+    });
 
     return () => {
       cancelled = true;
     };
-  }, [githubUser, githubRepo, apkDownloadUrl, isPlaceholderRepo]);
+  }, [githubUser, githubRepo, apkDownloadUrl, isPlaceholderRepo, resolvedCfHttpOrigin]);
 
   const androidIntentUri = (() => {
     const params = new URLSearchParams();
     params.set('room', roomId);
-    params.set('gh', `${githubUser}/${githubRepo}`);
+    if (!isPlaceholderRepo) {
+      params.set('gh', `${githubUser}/${githubRepo}`);
+      params.set('apkUrl', effectiveApkDownloadUrl);
+    }
     params.set('latestCode', String(latestRelease.versionCode));
     params.set('latestName', latestRelease.versionName);
-    params.set('apkUrl', latestRelease.apkUrl);
     if (cfRelayUrl) params.set('relay', cfRelayUrl);
-    return `intent://pair?${params.toString()}#Intent;scheme=lanbridge;package=${ANDROID_PACKAGE_ID};S.browser_fallback_url=${encodeURIComponent(latestRelease.apkUrl)};end`;
+    const fallbackUrl = !isPlaceholderRepo ? effectiveApkDownloadUrl : window.location.href;
+    return `intent://pair?${params.toString()}#Intent;scheme=lanbridge;package=${ANDROID_PACKAGE_ID};S.browser_fallback_url=${encodeURIComponent(fallbackUrl)};end`;
   })();
 
   const pairingUrl = (() => {
     const url = new URL(window.location.href);
     url.searchParams.set('room', roomId);
     url.searchParams.delete('pair');
+    url.searchParams.delete('apkUrl');
     if (!isPlaceholderRepo) {
       url.searchParams.set('gh', `${githubUser}/${githubRepo}`);
     } else {
@@ -614,6 +675,9 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     url.searchParams.set('pair', '1');
     url.searchParams.set('v', String(latestRelease.versionCode));
     url.searchParams.set('latestName', latestRelease.versionName);
+    if (!isPlaceholderRepo && resolvedCfHttpOrigin) {
+      url.searchParams.set('apkUrl', effectiveApkDownloadUrl);
+    }
     if (cfRelayUrl) url.searchParams.set('relay', cfRelayUrl);
     return url.toString();
   })();
@@ -749,13 +813,13 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
       transportRef.current.sendUpdatePush(peer.id, {
         versionCode: rel.versionCode,
         versionName: rel.versionName,
-        apkUrl: rel.apkUrl,
-        githubRepo: `${githubUser}/${githubRepo}`,
+        apkUrl: isPlaceholderRepo ? '' : rel.apkUrl,
+        githubRepo: isPlaceholderRepo ? '' : `${githubUser}/${githubRepo}`,
       });
       transportRef.current.markPeerUpdatePushed(peer.id);
       onNotify(`Update v${rel.versionName} pushed to ${peer.name}`);
     },
-    [onNotify, githubUser, githubRepo]
+    [onNotify, githubUser, githubRepo, isPlaceholderRepo]
   );
 
   // Keep transport release advertisement in sync & push updates to already-connected outdated Android peers
@@ -763,8 +827,8 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     transportRef.current?.updateReleaseInfo({
       versionCode: latestRelease.versionCode,
       versionName: latestRelease.versionName,
-      apkUrl: latestRelease.apkUrl,
-      githubRepo: `${githubUser}/${githubRepo}`,
+      apkUrl: isPlaceholderRepo ? '' : latestRelease.apkUrl,
+      githubRepo: isPlaceholderRepo ? '' : `${githubUser}/${githubRepo}`,
     });
     peers.forEach((peer) => {
       if (
@@ -776,7 +840,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         pushUpdateToPeer(peer);
       }
     });
-  }, [latestRelease, peers, pushUpdateToPeer, githubUser, githubRepo]);
+  }, [latestRelease, peers, pushUpdateToPeer, githubUser, githubRepo, isPlaceholderRepo]);
 
   // Core room connection: Dual-Broker MQTT-over-WSS + Native WebRTC P2P + Relay Fallback + BroadcastChannel
   useEffect(() => {
@@ -981,6 +1045,13 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
           void handleIncomingDone(transferId);
         },
         onIncomingMessage: handleIncomingMessage,
+        onPeerGithubRepo: (repoSlug) => {
+          if (!isPlaceholderRepo) return;
+          const [u, r] = repoSlug.split('/');
+          if (u && r && !(u === 'lanbridge-dev' && r === 'lanbridge-share')) {
+            onUpdateRepoConfig(u.trim(), r.trim());
+          }
+        },
       },
       cfRelayUrlRef.current || null
     );
@@ -989,8 +1060,8 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     transport.updateReleaseInfo({
       versionCode: latestReleaseRef.current.versionCode,
       versionName: latestReleaseRef.current.versionName,
-      apkUrl: latestReleaseRef.current.apkUrl,
-      githubRepo: `${githubUser}/${githubRepo}`,
+      apkUrl: isPlaceholderRepo ? '' : latestReleaseRef.current.apkUrl,
+      githubRepo: isPlaceholderRepo ? '' : `${githubUser}/${githubRepo}`,
     });
 
     const handleVisibility = () => {
@@ -1336,7 +1407,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                   Open App / APK
                 </a>
                 <a
-                  href={latestRelease.apkUrl}
+                  href={effectiveApkDownloadUrl}
                   download
                   className="inline-flex h-8 items-center justify-center rounded-lg border border-white/10 bg-white/[0.05] px-3 text-[11px] font-medium text-slate-200"
                 >
@@ -2248,7 +2319,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                     Save Target
                   </button>
                   <a
-                    href={latestRelease.apkUrl}
+                    href={effectiveApkDownloadUrl}
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 text-[11px] font-semibold text-slate-200 hover:border-sky-400/40"

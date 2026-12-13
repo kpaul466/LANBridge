@@ -366,12 +366,15 @@ class MainActivity : ComponentActivity() {
         if (dataUri != null && dataUri.scheme == "lanbridge" && dataUri.host == "pair") {
             val room = dataUri.getQueryParameter("room")
             if (!room.isNullOrBlank()) {
-                val gh = dataUri.getQueryParameter("gh")?.takeIf { it.contains("/") }
+                val gh = dataUri.getQueryParameter("gh")?.trim()
+                    ?.takeIf { it.contains("/") && it != "lanbridge-dev/lanbridge-share" }
                 val latestCode = dataUri.getQueryParameter("latestCode")?.toIntOrNull()
                     ?: dataUri.getQueryParameter("v")?.toIntOrNull()
                 val latestName = dataUri.getQueryParameter("latestName")?.takeIf { it.isNotBlank() }
-                val apkUrl = dataUri.getQueryParameter("apkUrl")?.takeIf { it.startsWith("https://") }
-                    ?: gh?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
+                val apkUrl = dataUri.getQueryParameter("apkUrl")?.trim()?.takeIf {
+                    (it.startsWith("https://") || it.startsWith("http://")) &&
+                        !it.contains("lanbridge-dev/lanbridge-share")
+                } ?: gh?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
                 val relay = dataUri.getQueryParameter("relay")?.trim()?.takeIf { it.isNotBlank() }
                 activatePairedSession(
                     ScannedPairingPayload(

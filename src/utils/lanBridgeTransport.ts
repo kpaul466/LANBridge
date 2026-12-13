@@ -84,6 +84,7 @@ export interface TransportCallbacks {
   onIncomingFileDone: (transferId: string) => void;
   onIncomingMessage?: (msg: IncomingChatMessage, peerId: string, peerName: string) => void;
   onAppUpdatePush?: (payload: { versionCode: number; versionName: string; apkUrl: string }) => void;
+  onPeerGithubRepo?: (repo: string) => void;
 }
 
 /* ===================== MINIMAL MQTT 3.1.1 CODEC ===================== */
@@ -1155,6 +1156,9 @@ export class LanBridgeTransport {
         lastSeen: Date.now(),
       };
       this.peers.set(peerId, updated);
+      if (typeof msg.githubRepo === 'string' && msg.githubRepo.includes('/')) {
+        this.callbacks.onPeerGithubRepo?.(msg.githubRepo.trim());
+      }
       this.emitPeers(isNew ? updated : undefined);
 
       if (msgType === 'hello') {

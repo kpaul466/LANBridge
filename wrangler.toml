@@ -17,3 +17,9 @@ class_name = "RoomRelay"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["RoomRelay"]
+
+# GitHub repository ("owner/repo") where GitHub Actions publishes app-release.apk & version.json.
+# Set this here or in Cloudflare Dashboard -> Workers -> Settings -> Variables (GITHUB_REPO).
+[vars]
+GITHUB_REPO = ""
+

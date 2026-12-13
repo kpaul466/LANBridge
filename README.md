@@ -77,5 +77,6 @@ npx wrangler deploy
 What gets deployed automatically:
 - **Static PC PWA Portal** served from `./docs` at `https://<your-worker>.workers.dev/`
 - **Durable Objects WebSocket Room Relay** at `wss://<your-worker>.workers.dev/ws?room=<ROOM>` with instant presence replay and automatic disconnect cleanup
-- **Auto-Detection (`/api/health`)**: Opening your `*.workers.dev` URL automatically enables the Cloudflare Worker relay and embeds `&relay=` into the QR code so the Android app connects directly to your edge worker on scan.
+- **GitHub Actions APK Edge Proxy (`/api/apk` & `/api/release`)**: Set `GITHUB_REPO = "<YOUR_USERNAME>/<YOUR_REPO>"` under `[vars]` in `wrangler.toml` (or in Cloudflare Dashboard → Workers → Settings → Variables) before deploying. Every QR scan and Download APK button will stream the signed `app-release.apk` directly from your GitHub Actions Releases through Cloudflare's edge (immune to mobile ISP DNS issues with `github.com`).
+- **Auto-Detection (`/api/health`)**: Opening your `*.workers.dev` URL automatically enables the Cloudflare Worker relay, loads your `GITHUB_REPO`, and embeds both into the QR code so Android downloads or updates immediately on scan.
 
