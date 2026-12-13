@@ -28,6 +28,7 @@ object LanBridgeRuntime {
     private const val PREFS_NAME = "lanbridge_prefs"
     private const val KEY_PAIRED_ROOM = "paired_room_code"
     private const val KEY_PORTAL_BASE_URL = "portal_base_url"
+    private const val KEY_SHOW_NOTIFICATION_PANEL = "show_notification_panel"
     private const val DEFAULT_PORTAL_BASE_URL = "https://lanbridge.techspot.workers.dev/"
     private const val ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     private const val POST_TRANSFER_CLOSE_DELAY_MS = 750L
@@ -64,6 +65,9 @@ object LanBridgeRuntime {
     private val _pendingOpenPeer = MutableStateFlow<Pair<String?, String?>?>(null)
     val pendingOpenPeer: StateFlow<Pair<String?, String?>?> = _pendingOpenPeer.asStateFlow()
 
+    private val _showInNotificationPanel = MutableStateFlow(false)
+    val showInNotificationPanel: StateFlow<Boolean> = _showInNotificationPanel.asStateFlow()
+
     @Volatile
     var isAppInForeground: Boolean = false
         private set
@@ -88,6 +92,7 @@ object LanBridgeRuntime {
         if (initialized) return
         val ctx = context.applicationContext
         appContext = ctx
+        _showInNotificationPanel.value = isShowNotificationInPanel(ctx)
 
         discoveryEngine = LanDiscoveryEngine(ctx)
         transferManager = SocketTransferManager(ctx, discoveryEngine.friendlyDeviceName)
@@ -165,6 +170,25 @@ object LanBridgeRuntime {
 
     fun consumePendingOpenPeer() {
         _pendingOpenPeer.value = null
+    }
+
+    fun isShowNotificationInPanel(context: Context): Boolean {
+        return context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SHOW_NOTIFICATION_PANEL, false)
+    }
+
+    fun setShowNotificationInPanel(context: Context, show: Boolean) {
+        val ctx = context.applicationContext
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SHOW_NOTIFICATION_PANEL, show)
+            .apply()
+        _showInNotificationPanel.value = show
+        val activeRoom = _pairedRoomCode.value
+        if (!activeRoom.isNullOrBlank() || hasActiveTransfers()) {
+            LanBridgeSessionService.refreshNotificationVisibility(ctx, show, activeRoom)
+        }
     }
 
     fun addStagedUris(added: List<Uri>) {

@@ -111,6 +111,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -238,11 +240,13 @@ class MainActivity : ComponentActivity() {
                     stagedUrisFlow = LanBridgeRuntime.stagedShareUris,
                     realtimePopupFlow = LanBridgeRuntime.realtimePopup,
                     pendingOpenPeerFlow = LanBridgeRuntime.pendingOpenPeer,
+                    showInNotificationPanelFlow = LanBridgeRuntime.showInNotificationPanel,
                     onConsumePendingOpenPeer = { LanBridgeRuntime.consumePendingOpenPeer() },
                     onDismissPopup = { LanBridgeRuntime.dismissPopup() },
                     onUpdateDeviceName = { newName -> LanBridgeRuntime.updateDeviceName(newName) },
                     onPairingScanned = { payload -> LanBridgeRuntime.activatePairedSession(this, payload) },
                     onCreateNewSession = { LanBridgeRuntime.createNewSession(this) },
+                    onToggleShowInNotificationPanel = { show -> LanBridgeRuntime.setShowNotificationInPanel(this, show) },
                     onReconnectPairedRoom = { LanBridgeRuntime.webBridgeEngine.reconnectActiveRoom() },
                     onDisconnectPairedRoom = { LanBridgeRuntime.disconnectPairedRoom(this) },
                     onAddStagedUris = { added -> LanBridgeRuntime.addStagedUris(added) },
@@ -361,11 +365,13 @@ private fun LanBridgeMessagingApp(
     stagedUrisFlow: kotlinx.coroutines.flow.StateFlow<List<Uri>>,
     realtimePopupFlow: kotlinx.coroutines.flow.StateFlow<RealtimePopupData?>,
     pendingOpenPeerFlow: kotlinx.coroutines.flow.StateFlow<Pair<String?, String?>?>,
+    showInNotificationPanelFlow: kotlinx.coroutines.flow.StateFlow<Boolean>,
     onConsumePendingOpenPeer: () -> Unit,
     onDismissPopup: () -> Unit,
     onUpdateDeviceName: (String) -> Unit,
     onPairingScanned: (ScannedPairingPayload) -> Unit,
     onCreateNewSession: () -> String,
+    onToggleShowInNotificationPanel: (Boolean) -> Unit,
     onReconnectPairedRoom: () -> Unit,
     onDisconnectPairedRoom: () -> Unit,
     onAddStagedUris: (List<Uri>) -> Unit,
@@ -390,6 +396,7 @@ private fun LanBridgeMessagingApp(
     val stagedUris by stagedUrisFlow.collectAsState()
     val activePopup by realtimePopupFlow.collectAsState()
     val pendingOpenPeer by pendingOpenPeerFlow.collectAsState()
+    val showInNotificationPanel by showInNotificationPanelFlow.collectAsState()
 
     // Extra UI-level guarantee: never display self device
     val lanDevices = remember(rawLanDevices, localIp, discoveryEngine.stableDeviceKey) {
@@ -1369,6 +1376,28 @@ private fun LanBridgeMessagingApp(
                                         } else {
                                             launchQrScanner()
                                         }
+                                    }
+                                )
+                            }
+
+                            // Show or Hide Ongoing Session in Android Notification Panel
+                            item {
+                                SettingsToggleRow(
+                                    icon = Icons.Rounded.NotificationsActive,
+                                    title = "Show in Notification Panel",
+                                    subtitle = if (showInNotificationPanel) {
+                                        "Active background status shown in notification panel · Incoming messages also pop up"
+                                    } else {
+                                        "Hidden from notification panel · Runs silently in background (incoming messages still pop up)"
+                                    },
+                                    checked = showInNotificationPanel,
+                                    onCheckedChange = { enabled ->
+                                        onToggleShowInNotificationPanel(enabled)
+                                        Toast.makeText(
+                                            context,
+                                            if (enabled) "Shown in notification panel" else "Hidden from notification panel",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
                                     }
                                 )
                             }
@@ -3286,6 +3315,64 @@ private fun SettingsActionRow(
                     }
                 }
             }
+        }
+        HorizontalDivider(
+            modifier = Modifier.padding(start = 70.dp, end = 16.dp),
+            thickness = 0.5.dp,
+            color = WaCardBorder
+        )
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Column {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onCheckedChange(!checked) }
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(WaHeader),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(icon, contentDescription = null, tint = WaAccent, modifier = Modifier.size(20.dp))
+            }
+            Spacer(modifier = Modifier.width(14.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(text = title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    fontSize = 12.5.sp,
+                    color = WaSubText,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Switch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color(0xFF041C16),
+                    checkedTrackColor = WaAccent,
+                    uncheckedThumbColor = WaSubText,
+                    uncheckedTrackColor = WaSurface,
+                    uncheckedBorderColor = WaCardBorder
+                )
+            )
         }
         HorizontalDivider(
             modifier = Modifier.padding(start = 70.dp, end = 16.dp),

@@ -19,66 +19,98 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
 /**
- * Persistent foreground keep-alive service that keeps LANBridge connected continuously
+ * Persistent background service that keeps LANBridge connected continuously
  * (well past 1 hour and even when the user closes/swipes the app away) so incoming
  * messages and files arrive instantaneously and pop up like WhatsApp.
  *
- * Includes:
- * - Periodic WakeLock renewal (every 45 min) + Wi-Fi Low-Latency Lock
- * - Periodic relay connection watchdog (every 45 sec)
- * - ConnectivityManager.NetworkCallback to auto-reconnect when Wi-Fi/cellular changes
- * - START_STICKY restoration if Android reclaims and restarts the process
+ * Notification panel visibility is controlled by the user's "Show in Notification Panel"
+ * setting (default OFF — runs silently in the background without any Disconnect notification).
  */
 class LanBridgeSessionService : Service() {
 
     companion object {
         const val ACTION_START_KEEPALIVE = "com.lanbridge.share.START_KEEPALIVE"
         const val ACTION_STOP_KEEPALIVE = "com.lanbridge.share.STOP_KEEPALIVE"
-        const val ACTION_DISCONNECT_SESSION = "com.lanbridge.share.DISCONNECT_SESSION"
+        const val ACTION_REFRESH_NOTIFICATION = "com.lanbridge.share.REFRESH_NOTIFICATION"
         const val ACTION_BACKGROUND_TRANSFER = "com.lanbridge.share.BACKGROUND_TRANSFER"
         const val EXTRA_ROOM_CODE = "room_code"
         const val EXTRA_TRANSFER_SUMMARY = "transfer_summary"
+        const val EXTRA_STARTED_AS_FGS = "started_as_fgs"
         private const val WAKELOCK_SLICE_MS = 55L * 60L * 1000L // Renew every 45 min with 55 min slice
         private const val WAKELOCK_RENEW_INTERVAL_MS = 45L * 60L * 1000L
         private const val RECONNECT_WATCHDOG_INTERVAL_MS = 45_000L
         private const val NOTIFICATION_ID = 4096
 
         fun startSession(context: Context, roomCode: String) {
+            val showInPanel = LanBridgeRuntime.isShowNotificationInPanel(context)
             val intent = Intent(context, LanBridgeSessionService::class.java).apply {
                 action = ACTION_START_KEEPALIVE
                 putExtra(EXTRA_ROOM_CODE, roomCode)
             }
-            runCatching {
-                ContextCompat.startForegroundService(context, intent)
-            }
+            launchServiceRespectingPreference(context, intent, showInPanel)
         }
 
         fun startBackgroundTransfer(context: Context, summary: String) {
+            val showInPanel = LanBridgeRuntime.isShowNotificationInPanel(context)
             val intent = Intent(context, LanBridgeSessionService::class.java).apply {
                 action = ACTION_BACKGROUND_TRANSFER
                 putExtra(EXTRA_TRANSFER_SUMMARY, summary)
             }
-            runCatching {
-                ContextCompat.startForegroundService(context, intent)
-            }
+            launchServiceRespectingPreference(context, intent, showInPanel)
         }
 
         fun updateBackgroundTransfer(context: Context, summary: String) {
             val intent = Intent(context, LanBridgeSessionService::class.java).apply {
                 action = ACTION_BACKGROUND_TRANSFER
                 putExtra(EXTRA_TRANSFER_SUMMARY, summary)
+                putExtra(EXTRA_STARTED_AS_FGS, false)
             }
             runCatching {
                 context.startService(intent)
             }
         }
 
+        fun refreshNotificationVisibility(context: Context, showInPanel: Boolean, roomCode: String?) {
+            val intent = Intent(context, LanBridgeSessionService::class.java).apply {
+                action = ACTION_REFRESH_NOTIFICATION
+                if (!roomCode.isNullOrBlank()) putExtra(EXTRA_ROOM_CODE, roomCode)
+            }
+            launchServiceRespectingPreference(context, intent, showInPanel)
+        }
+
         fun stopSession(context: Context) {
             val intent = Intent(context, LanBridgeSessionService::class.java).apply {
                 action = ACTION_STOP_KEEPALIVE
+                putExtra(EXTRA_STARTED_AS_FGS, false)
             }
             runCatching {
                 context.startService(intent)
+            }
+        }
+
+        private fun launchServiceRespectingPreference(
+            context: Context,
+            intent: Intent,
+            showInPanel: Boolean
+        ) {
+            if (showInPanel) {
+                intent.putExtra(EXTRA_STARTED_AS_FGS, true)
+                runCatching {
+                    ContextCompat.startForegroundService(context, intent)
+                }
+                return
+            }
+            // User prefers hidden notification panel: start directly as background service when allowed,
+            // falling back to FGS + immediate demotion only if Android blocks background startService().
+            intent.putExtra(EXTRA_STARTED_AS_FGS, false)
+            val startedDirectly = runCatching {
+                context.startService(intent)
+            }.isSuccess
+            if (!startedDirectly) {
+                intent.putExtra(EXTRA_STARTED_AS_FGS, true)
+                runCatching {
+                    ContextCompat.startForegroundService(context, intent)
+                }
             }
         }
     }
@@ -88,6 +120,7 @@ class LanBridgeSessionService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var activeRoomCode: String = "ACTIVE"
+    private var activeTransferSummary: String? = null
 
     private val wakeLockRenewRunnable = object : Runnable {
         override fun run() {
@@ -110,36 +143,41 @@ class LanBridgeSessionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val startedAsFgs = intent?.getBooleanExtra(EXTRA_STARTED_AS_FGS, false) ?: false
+
         when (intent?.action) {
-            ACTION_DISCONNECT_SESSION -> {
+            ACTION_STOP_KEEPALIVE -> {
+                activeTransferSummary = null
                 stopWatchdogs()
-                if (LanBridgeRuntime.isInitialized()) {
-                    LanBridgeRuntime.disconnectPairedRoom(applicationContext)
-                }
                 releaseLocks()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_STOP_KEEPALIVE -> {
-                stopWatchdogs()
-                releaseLocks()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return START_NOT_STICKY
+            ACTION_REFRESH_NOTIFICATION -> {
+                intent.getStringExtra(EXTRA_ROOM_CODE)?.trim()?.takeIf { it.isNotBlank() }?.let {
+                    activeRoomCode = it
+                }
+                TransferNotificationHelper(this).ensureChannels()
+                val notification = activeTransferSummary?.let { buildBackgroundTransferNotification(it) }
+                    ?: buildOngoingNotification(activeRoomCode)
+                applyNotificationPreference(notification, startedAsFgs)
+                return START_STICKY
             }
             ACTION_BACKGROUND_TRANSFER -> {
                 val summary = intent.getStringExtra(EXTRA_TRANSFER_SUMMARY)
                     ?: "Completing file transfer in background..."
+                activeTransferSummary = summary
                 TransferNotificationHelper(this).ensureChannels()
                 acquireLocks()
                 startWatchdogs()
                 registerNetworkCallback()
                 val notification = buildBackgroundTransferNotification(summary)
-                promoteToForeground(notification)
+                applyNotificationPreference(notification, startedAsFgs)
                 return START_STICKY
             }
             else -> {
+                activeTransferSummary = null
                 val explicitRoom = intent?.getStringExtra(EXTRA_ROOM_CODE)?.trim()
                 val restoredRoom = if (!explicitRoom.isNullOrBlank()) {
                     explicitRoom
@@ -162,7 +200,7 @@ class LanBridgeSessionService : Service() {
                 startWatchdogs()
                 registerNetworkCallback()
                 val notification = buildOngoingNotification(activeRoomCode)
-                promoteToForeground(notification)
+                applyNotificationPreference(notification, startedAsFgs)
                 return START_STICKY
             }
         }
@@ -190,6 +228,27 @@ class LanBridgeSessionService : Service() {
         unregisterNetworkCallback()
         releaseLocks()
         super.onDestroy()
+    }
+
+    /**
+     * Honors the user's "Show in Notification Panel" setting:
+     * - When ON: keeps the clean passive status notification in the shade (no Disconnect button).
+     * - When OFF: removes the notification from the panel completely while keeping the background
+     *   service, WakeLock, Wi-Fi lock, and relay watchdog running. If started via startForegroundService(),
+     *   briefly satisfies Android's FGS contract before removing the notification so Android never crashes.
+     */
+    private fun applyNotificationPreference(notification: android.app.Notification, startedAsFgs: Boolean) {
+        val showInPanel = LanBridgeRuntime.isShowNotificationInPanel(applicationContext)
+        if (showInPanel) {
+            promoteToForeground(notification)
+        } else {
+            if (startedAsFgs) {
+                promoteToForeground(notification)
+            }
+            runCatching {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            }
+        }
     }
 
     private fun promoteToForeground(notification: android.app.Notification) {
@@ -261,6 +320,7 @@ class LanBridgeSessionService : Service() {
             .setContentText(summary)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setSilent(true)
             .setContentIntent(pendingIntent)
             .build()
     }
@@ -276,24 +336,14 @@ class LanBridgeSessionService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val disconnectIntent = Intent(this, LanBridgeSessionService::class.java).apply {
-            action = ACTION_DISCONNECT_SESSION
-        }
-        val disconnectPending = PendingIntent.getService(
-            this,
-            NOTIFICATION_ID + 1,
-            disconnectIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
         NotificationCompat.Builder(this, TransferNotificationHelper.CHANNEL_SESSION)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("LANBridge Active · Room $roomCode")
-            .setContentText("Running in background · Incoming messages & files will pop up")
+            .setContentTitle("LANBridge · Session $roomCode")
+            .setContentText("Running in background")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setSilent(true)
             .setContentIntent(pendingIntent)
-            .addAction(0, "Disconnect", disconnectPending)
             .build()
     }
 
