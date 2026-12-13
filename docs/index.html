@@ -16,7 +16,7 @@
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
-    <link rel="stylesheet" href="./style.css?v=20261213c" />
+    <link rel="stylesheet" href="./style.css?v=20261213a" />
     <script src="./qrcode-local.js"></script>
   </head>
   <body>
@@ -233,17 +233,6 @@
           </button>
         </div>
 
-        <!-- GitHub Actions APK Source Setup Notice (only shown if Worker has no GITHUB_REPO yet) -->
-        <div id="apkConfigBanner" class="wa-offline-banner" hidden>
-          <div class="wa-offline-banner__left">
-            <span class="wa-offline-dot" aria-hidden="true"></span>
-            <span>QR APK download needs your GitHub Actions repository (owner/repo) once.</span>
-          </div>
-          <button id="apkConfigOpenBtn" type="button" class="btn btn--amber btn--sm">
-            Link GitHub Repo
-          </button>
-        </div>
-
         <!-- Local DB History Filter Bar -->
         <div class="wa-filter-bar">
           <div class="tab-group" role="tablist" aria-label="Transfer history filter">
@@ -420,29 +409,7 @@
                 New QR Room
               </button>
             </div>
-            <p class="settings-hint mono">Bridge v2.3 · Cloudflare Workers DO + MQTT WSS + HTTPS SSE</p>
-          </section>
-
-          <!-- Cloudflare Workers Edge Relay -->
-          <section class="settings-card">
-            <div class="wa-field-label">Cloudflare Workers Relay (Fast Edge WS)</div>
-            <p id="cfRelayStatus" class="settings-value mono">Public relays active · Optional CF Worker</p>
-            <form id="cfRelayForm" class="wa-device-name-form">
-              <input
-                id="cfRelayInput"
-                type="text"
-                class="wa-name-input mono"
-                placeholder="https://lanbridge.your-name.workers.dev"
-                autocomplete="off"
-              />
-              <button id="cfRelaySaveBtn" type="submit" class="btn btn--cyan btn--sm">Save</button>
-            </form>
-            <div class="settings-btn-row">
-              <button id="cfRelayClearBtn" type="button" class="btn btn--ghost btn--sm" hidden>
-                Clear Worker URL
-              </button>
-            </div>
-            <p class="settings-hint">Self-host with <code>npx wrangler deploy</code>. When set, QR codes automatically pass your Worker URL to Android.</p>
+            <p class="settings-hint mono">Bridge v2.2 · MQTT WSS + HTTPS SSE replay</p>
           </section>
 
           <!-- Local Database -->
@@ -493,34 +460,19 @@
             <p class="settings-hint">No internet? Connect PC &amp; phone to the same Wi-Fi or hotspot, enter the Offline LAN IP shown in the Android app, and transfer with zero internet.</p>
           </section>
 
-          <!-- Android APK Download & GitHub Actions Source -->
+          <!-- Android APK Download -->
           <section class="settings-card">
-            <div class="wa-field-label">Android App (GitHub Actions APK)</div>
-            <p id="githubRepoHint" class="settings-value mono">GitHub repo not configured yet</p>
-            <form id="githubRepoForm" class="wa-device-name-form">
-              <input
-                id="githubRepoInput"
-                type="text"
-                class="wa-name-input mono"
-                placeholder="your-github-user/your-repo"
-                autocomplete="off"
-              />
-              <button type="submit" class="btn btn--cyan btn--sm">Save</button>
-            </form>
-            <div class="settings-btn-row" style="margin-top: 10px;">
+            <div class="wa-field-label">Android App</div>
+            <div class="settings-btn-row">
               <a
                 id="apkLink"
                 class="btn btn--primary btn--sm"
-                href="#"
+                href="https://github.com/lanbridge-dev/lanbridge-share/releases/latest/download/app-release.apk"
                 download
               >
                 Download APK <span id="apkVersionLabel" class="mono">v1.1.0</span>
               </a>
-              <button id="githubRepoClearBtn" type="button" class="btn btn--ghost btn--sm" hidden>
-                Reset Repo
-              </button>
             </div>
-            <p class="settings-hint">APK always comes from your GitHub Actions Releases (proxied automatically via Cloudflare Worker when hosted on Workers).</p>
           </section>
         </div>
       </aside>
@@ -539,17 +491,6 @@
           <span class="wa-room-label">ROOM CODE</span>
           <strong id="androidPairRoomCode" class="wa-hero-room-code mono">--------</strong>
         </div>
-        <p id="androidPairSourceStatus" class="android-pair-status mono"></p>
-        <form id="androidPairRepoForm" class="wa-device-name-form android-pair-repo-form" hidden>
-          <input
-            id="androidPairRepoInput"
-            type="text"
-            class="wa-name-input mono"
-            placeholder="GitHub repo: owner/repo"
-            autocomplete="off"
-          />
-          <button type="submit" class="btn btn--amber btn--sm">Link</button>
-        </form>
         <div class="android-pair-actions">
           <a id="androidPairOpenAppBtn" class="btn btn--primary android-pair-cta" href="#">
             Open LANBridge App &amp; Connect
@@ -569,6 +510,6 @@
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <script src="./app.js?v=20261213c"></script>
+    <script src="./app.js?v=20261213a"></script>
   </body>
 </html>

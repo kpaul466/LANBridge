@@ -7,7 +7,6 @@ import {
   Check,
   CheckCheck,
   CheckCircle2,
-  Cloud,
   Copy,
   Database,
   Download,
@@ -33,14 +32,12 @@ import {
   IncomingChatMessage,
   IncomingFileMeta,
   LanBridgeTransport,
-  normalizeCloudflareRelayUrl,
 } from '../utils/lanBridgeTransport';
 
 const ANDROID_PACKAGE_ID = 'com.lanbridge.share';
 const LEGACY_HISTORY_KEY = 'lanbridge_file_history_v1';
 const DEVICE_NAME_KEY = 'lanbridge_device_name_v1';
 const SESSION_STORAGE_KEY = 'lanbridge_active_session_v1';
-const CF_RELAY_STORAGE_KEY = 'lanbridge_cf_relay_v1';
 const ONE_HOUR_MS = 60 * 60 * 1000;
 const DEFAULT_VERSION = { versionCode: 2, versionName: '1.1.0' };
 const DB_NAME = 'LANBridgeLocalDB';
@@ -240,10 +237,7 @@ function dbPutTransfer(db: IDBDatabase | null, record: HistoryItem): Promise<voi
       const tx = db.transaction('transfers', 'readwrite');
       tx.objectStore('transfers').put({
         id: record.id,
-        kind: record.kind || 'file',
         name: record.name,
-        text: record.text || '',
-        caption: record.caption || '',
         size: record.size,
         direction: record.direction,
         peerId: record.peerId || null,
@@ -366,27 +360,6 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
       return '';
     }
   });
-  const [cfRelayUrl, setCfRelayUrl] = useState<string>(() => {
-    try {
-      const q = new URLSearchParams(window.location.search).get('relay');
-      if (q) {
-        const norm = normalizeCloudflareRelayUrl(q);
-        if (norm) {
-          localStorage.setItem(CF_RELAY_STORAGE_KEY, norm);
-          return norm;
-        }
-      }
-      const saved = localStorage.getItem(CF_RELAY_STORAGE_KEY);
-      if (saved) return normalizeCloudflareRelayUrl(saved) || '';
-      if (window.location.hostname.endsWith('.workers.dev')) {
-        return `${window.location.protocol === 'https:' ? 'wss://' : 'ws://'}${window.location.host}/ws`;
-      }
-    } catch {
-      // ignore storage errors
-    }
-    return '';
-  });
-  const [cfRelayDraft, setCfRelayDraft] = useState<string>(cfRelayUrl);
   const [soundEnabled, setSoundEnabled] = useState(() => {
     try {
       return localStorage.getItem('lanbridge_popup_sound') !== 'off';
@@ -410,7 +383,6 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
   const outputDirHandleRef = useRef<DirectoryHandleLike | null>(null);
   const deviceNameRef = useRef<string>(deviceName);
   const soundEnabledRef = useRef<boolean>(soundEnabled);
-  const cfRelayUrlRef = useRef<string>(cfRelayUrl);
   const qrSidebarCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const qrHeroCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -427,44 +399,14 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     >
   >(new Map());
 
-  const [cfHttpOrigin, setCfHttpOrigin] = useState<string>(() => {
-    try {
-      if (window.location.hostname.endsWith('.workers.dev')) {
-        return window.location.origin;
-      }
-    } catch {
-      // ignore
-    }
-    return '';
-  });
-
   latestReleaseRef.current = latestRelease;
   deviceNameRef.current = deviceName;
   outputDirHandleRef.current = outputDirHandle;
   soundEnabledRef.current = soundEnabled;
-  cfRelayUrlRef.current = cfRelayUrl;
 
   const isPlaceholderRepo = githubUser === 'lanbridge-dev' && githubRepo === 'lanbridge-share';
   const isAndroidBrowser = /Android/i.test(navigator.userAgent);
   const isPairScanLanding = new URLSearchParams(window.location.search).get('pair') === '1';
-
-  const resolvedCfHttpOrigin = (() => {
-    if (cfHttpOrigin) return cfHttpOrigin;
-    if (cfRelayUrl) {
-      try {
-        const httpUrl = cfRelayUrl.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://');
-        return new URL(httpUrl).origin;
-      } catch {
-        return '';
-      }
-    }
-    return '';
-  })();
-
-  const effectiveApkDownloadUrl =
-    resolvedCfHttpOrigin && !isPlaceholderRepo
-      ? `${resolvedCfHttpOrigin}/api/apk?repo=${encodeURIComponent(`${githubUser}/${githubRepo}`)}`
-      : latestRelease.apkUrl || apkDownloadUrl;
 
   useEffect(() => {
     setUserDraft(githubUser);
@@ -518,52 +460,6 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     return () => window.clearInterval(id);
   }, []);
 
-  // Auto-detect same-origin Cloudflare Worker (/api/health -> relay: 'durable-objects-ws' + githubRepo) and static repo-config.json
-  useEffect(() => {
-    let cancelled = false;
-    Promise.all([
-      fetch('./api/health', { cache: 'no-store' })
-        .then((res) => (res.ok ? res.json() : null))
-        .catch(() => null),
-      fetch('./repo-config.json', { cache: 'no-store' })
-        .then((res) => (res.ok ? res.json() : null))
-        .catch(() => null),
-    ]).then(([healthData, staticConfig]) => {
-      if (cancelled) return;
-      if (healthData && healthData.relay === 'durable-objects-ws') {
-        setCfHttpOrigin(window.location.origin);
-        if (!cfRelayUrlRef.current) {
-          const autoUrl = `${window.location.protocol === 'https:' ? 'wss://' : 'ws://'}${window.location.host}/ws`;
-          setCfRelayUrl(autoUrl);
-          setCfRelayDraft(autoUrl);
-          try {
-            localStorage.setItem(CF_RELAY_STORAGE_KEY, autoUrl);
-          } catch {
-            // ignore
-          }
-        }
-      }
-      const detectedRepo =
-        (typeof healthData?.githubRepo === 'string' && healthData.githubRepo) ||
-        (typeof staticConfig?.githubRepo === 'string' && staticConfig.githubRepo) ||
-        '';
-      if (detectedRepo.includes('/') && isPlaceholderRepo) {
-        const [u, r] = detectedRepo.split('/');
-        if (u && r && !(u === 'lanbridge-dev' && r === 'lanbridge-share')) {
-          onUpdateRepoConfig(u.trim(), r.trim());
-        }
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [isPlaceholderRepo, onUpdateRepoConfig]);
-
-  // Dynamically apply Cloudflare Worker relay URL changes without dropping room session
-  useEffect(() => {
-    transportRef.current?.setCloudflareRelayUrl(cfRelayUrl || null);
-  }, [cfRelayUrl]);
-
   // Close Settings drawer with Escape key
   useEffect(() => {
     if (!showSettingsDrawer) return;
@@ -592,91 +488,63 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     }
   }, [peers.length]);
 
-  // Fetch authoritative latest GitHub Actions Release version (via Cloudflare Worker /api/release when available, fallback to GitHub API)
+  // Fetch authoritative latest GitHub Release version for post-scan update checks
   useEffect(() => {
-    const baseApkUrl =
-      resolvedCfHttpOrigin && !isPlaceholderRepo
-        ? `${resolvedCfHttpOrigin}/api/apk?repo=${encodeURIComponent(`${githubUser}/${githubRepo}`)}`
-        : apkDownloadUrl;
-    setLatestRelease((prev) => ({ ...prev, apkUrl: baseApkUrl }));
+    setLatestRelease((prev) => ({ ...prev, apkUrl: apkDownloadUrl }));
     if (isPlaceholderRepo) return;
 
     let cancelled = false;
-    const slug = `${githubUser}/${githubRepo}`;
-    const cfFetch = resolvedCfHttpOrigin
-      ? fetch(`${resolvedCfHttpOrigin}/api/release?repo=${encodeURIComponent(slug)}`, { cache: 'no-store' })
-          .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
-          .then((data) => {
-            if (cancelled || !Number(data?.versionCode)) return;
-            setLatestRelease({
-              versionCode: Number(data.versionCode),
-              versionName: String(data.versionName || DEFAULT_VERSION.versionName),
-              apkUrl: baseApkUrl,
-            });
-          })
-      : Promise.reject(new Error('No CF origin'));
-
-    cfFetch.catch(() => {
-      fetch(`https://api.github.com/repos/${githubUser}/${githubRepo}/releases/latest`, {
-        headers: { Accept: 'application/vnd.github+json' },
+    fetch(`https://api.github.com/repos/${githubUser}/${githubRepo}/releases/latest`, {
+      headers: { Accept: 'application/vnd.github+json' },
+    })
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((data) => {
+        if (cancelled) return;
+        const body = String(data.body || '');
+        const match = body.match(/<!--\s*LANBRIDGE_VERSION:(\{.*?\})\s*-->/);
+        let versionCode = DEFAULT_VERSION.versionCode;
+        let versionName = DEFAULT_VERSION.versionName;
+        if (match?.[1]) {
+          try {
+            const parsed = JSON.parse(match[1]);
+            if (Number(parsed.versionCode) > 0) versionCode = Number(parsed.versionCode);
+            if (parsed.versionName) versionName = String(parsed.versionName);
+          } catch {
+            // ignore malformed tag
+          }
+        }
+        let resolvedApkUrl = apkDownloadUrl;
+        if (Array.isArray(data.assets)) {
+          const apkAsset = data.assets.find((a: { name?: string }) => a.name?.endsWith('.apk'));
+          if (apkAsset?.browser_download_url) resolvedApkUrl = apkAsset.browser_download_url;
+        }
+        setLatestRelease({ versionCode, versionName, apkUrl: resolvedApkUrl });
       })
-        .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
-        .then((data) => {
-          if (cancelled) return;
-          const body = String(data.body || '');
-          const match = body.match(/<!--\s*LANBRIDGE_VERSION:(\{.*?\})\s*-->/);
-          let versionCode = DEFAULT_VERSION.versionCode;
-          let versionName = DEFAULT_VERSION.versionName;
-          if (match?.[1]) {
-            try {
-              const parsed = JSON.parse(match[1]);
-              if (Number(parsed.versionCode) > 0) versionCode = Number(parsed.versionCode);
-              if (parsed.versionName) versionName = String(parsed.versionName);
-            } catch {
-              // ignore malformed tag
-            }
-          }
-          let resolvedApkUrl = baseApkUrl;
-          if (!resolvedCfHttpOrigin && Array.isArray(data.assets)) {
-            const apkAsset = data.assets.find((a: { name?: string }) => a.name?.endsWith('.apk'));
-            if (apkAsset?.browser_download_url) resolvedApkUrl = apkAsset.browser_download_url;
-          }
-          setLatestRelease({ versionCode, versionName, apkUrl: resolvedApkUrl });
-        })
-        .catch(() => {});
-    });
+      .catch(() => {});
 
     return () => {
       cancelled = true;
     };
-  }, [githubUser, githubRepo, apkDownloadUrl, isPlaceholderRepo, resolvedCfHttpOrigin]);
+  }, [githubUser, githubRepo, apkDownloadUrl, isPlaceholderRepo]);
 
   const androidIntentUri = (() => {
     const params = new URLSearchParams();
     params.set('room', roomId);
-    if (!isPlaceholderRepo) {
-      params.set('gh', `${githubUser}/${githubRepo}`);
-      params.set('apkUrl', effectiveApkDownloadUrl);
-    }
+    params.set('gh', `${githubUser}/${githubRepo}`);
     params.set('latestCode', String(latestRelease.versionCode));
     params.set('latestName', latestRelease.versionName);
-    if (cfRelayUrl) params.set('relay', cfRelayUrl);
-    const fallbackUrl = !isPlaceholderRepo ? effectiveApkDownloadUrl : window.location.href;
-    return `intent://pair?${params.toString()}#Intent;scheme=lanbridge;package=${ANDROID_PACKAGE_ID};S.browser_fallback_url=${encodeURIComponent(fallbackUrl)};end`;
+    params.set('apkUrl', latestRelease.apkUrl);
+    return `intent://pair?${params.toString()}#Intent;scheme=lanbridge;package=${ANDROID_PACKAGE_ID};S.browser_fallback_url=${encodeURIComponent(latestRelease.apkUrl)};end`;
   })();
-
-  const isSameOriginWorker = Boolean(resolvedCfHttpOrigin && resolvedCfHttpOrigin === window.location.origin);
 
   const pairingUrl = (() => {
     const url = new URL(window.location.href);
-    url.search = '';
-    url.hash = '';
     url.searchParams.set('room', roomId);
+    url.searchParams.delete('pair');
     if (!isPlaceholderRepo) {
       url.searchParams.set('gh', `${githubUser}/${githubRepo}`);
-    }
-    if (cfRelayUrl && !isSameOriginWorker) {
-      url.searchParams.set('relay', cfRelayUrl);
+    } else {
+      url.searchParams.delete('gh');
     }
     return url.toString();
   })();
@@ -685,9 +553,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     const url = new URL(pairingUrl);
     url.searchParams.set('pair', '1');
     url.searchParams.set('v', String(latestRelease.versionCode));
-    if (latestRelease.versionName) {
-      url.searchParams.set('latestName', latestRelease.versionName);
-    }
+    url.searchParams.set('latestName', latestRelease.versionName);
     return url.toString();
   })();
 
@@ -822,13 +688,13 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
       transportRef.current.sendUpdatePush(peer.id, {
         versionCode: rel.versionCode,
         versionName: rel.versionName,
-        apkUrl: isPlaceholderRepo ? '' : rel.apkUrl,
-        githubRepo: isPlaceholderRepo ? '' : `${githubUser}/${githubRepo}`,
+        apkUrl: rel.apkUrl,
+        githubRepo: `${githubUser}/${githubRepo}`,
       });
       transportRef.current.markPeerUpdatePushed(peer.id);
       onNotify(`Update v${rel.versionName} pushed to ${peer.name}`);
     },
-    [onNotify, githubUser, githubRepo, isPlaceholderRepo]
+    [onNotify, githubUser, githubRepo]
   );
 
   // Keep transport release advertisement in sync & push updates to already-connected outdated Android peers
@@ -836,8 +702,8 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
     transportRef.current?.updateReleaseInfo({
       versionCode: latestRelease.versionCode,
       versionName: latestRelease.versionName,
-      apkUrl: isPlaceholderRepo ? '' : latestRelease.apkUrl,
-      githubRepo: isPlaceholderRepo ? '' : `${githubUser}/${githubRepo}`,
+      apkUrl: latestRelease.apkUrl,
+      githubRepo: `${githubUser}/${githubRepo}`,
     });
     peers.forEach((peer) => {
       if (
@@ -849,7 +715,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
         pushUpdateToPeer(peer);
       }
     });
-  }, [latestRelease, peers, pushUpdateToPeer, githubUser, githubRepo, isPlaceholderRepo]);
+  }, [latestRelease, peers, pushUpdateToPeer, githubUser, githubRepo]);
 
   // Core room connection: Dual-Broker MQTT-over-WSS + Native WebRTC P2P + Relay Fallback + BroadcastChannel
   useEffect(() => {
@@ -1054,23 +920,15 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
           void handleIncomingDone(transferId);
         },
         onIncomingMessage: handleIncomingMessage,
-        onPeerGithubRepo: (repoSlug) => {
-          if (!isPlaceholderRepo) return;
-          const [u, r] = repoSlug.split('/');
-          if (u && r && !(u === 'lanbridge-dev' && r === 'lanbridge-share')) {
-            onUpdateRepoConfig(u.trim(), r.trim());
-          }
-        },
-      },
-      cfRelayUrlRef.current || null
+      }
     );
 
     transportRef.current = transport;
     transport.updateReleaseInfo({
       versionCode: latestReleaseRef.current.versionCode,
       versionName: latestReleaseRef.current.versionName,
-      apkUrl: isPlaceholderRepo ? '' : latestReleaseRef.current.apkUrl,
-      githubRepo: isPlaceholderRepo ? '' : `${githubUser}/${githubRepo}`,
+      apkUrl: latestReleaseRef.current.apkUrl,
+      githubRepo: `${githubUser}/${githubRepo}`,
     });
 
     const handleVisibility = () => {
@@ -1328,7 +1186,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                 {peers.length > 0
                   ? `${peers.length} ${peers.length === 1 ? 'device' : 'devices'} detected · ${remainingMinutes}m`
                   : brokerCount > 0
-                    ? `Room ${roomId} · Ready (${brokerCount}/${cfRelayUrl ? 5 : 4})`
+                    ? `Room ${roomId} · Ready (${brokerCount}/4)`
                     : `Room ${roomId} · Connecting...`}
               </div>
             </div>
@@ -1416,7 +1274,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                   Open App / APK
                 </a>
                 <a
-                  href={effectiveApkDownloadUrl}
+                  href={latestRelease.apkUrl}
                   download
                   className="inline-flex h-8 items-center justify-center rounded-lg border border-white/10 bg-white/[0.05] px-3 text-[11px] font-medium text-slate-200"
                 >
@@ -2177,7 +2035,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                   <div className="flex justify-between">
                     <span className="text-slate-500">Signaling Relays</span>
                     <span className={brokerCount > 0 ? 'text-emerald-400' : 'text-amber-400'}>
-                      {brokerCount}/{cfRelayUrl ? 5 : 4} connected
+                      {brokerCount}/4 connected
                     </span>
                   </div>
                   <div className="flex justify-between">
@@ -2222,75 +2080,9 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                   </button>
                 </div>
                 <p className="mt-2 font-mono text-[10px] text-slate-500">
-                  Bridge v2.3 · Cloudflare Workers DO + MQTT WSS + HTTPS SSE
+                  Bridge v2.2 · MQTT WSS + HTTPS SSE replay
                 </p>
               </div>
-
-              {/* 3b. Cloudflare Workers Durable Objects Relay */}
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const normalized = normalizeCloudflareRelayUrl(cfRelayDraft) || '';
-                  setCfRelayUrl(normalized);
-                  setCfRelayDraft(normalized);
-                  try {
-                    if (normalized) localStorage.setItem(CF_RELAY_STORAGE_KEY, normalized);
-                    else localStorage.removeItem(CF_RELAY_STORAGE_KEY);
-                  } catch {
-                    // ignore
-                  }
-                  onNotify(
-                    normalized
-                      ? 'Cloudflare Workers relay saved & embedded in QR'
-                      : 'Cloudflare Workers relay cleared'
-                  );
-                }}
-                className="rounded-2xl border border-sky-400/25 bg-[#111827]/75 p-4"
-              >
-                <div className="flex items-center gap-2 text-xs font-bold text-slate-100">
-                  <Cloud className="h-4 w-4 text-sky-400" />
-                  <span>Cloudflare Workers Relay</span>
-                </div>
-                <p className="mt-1 text-[11px] text-slate-400">
-                  Deploy with <code className="font-mono text-sky-300">npx wrangler deploy</code> for a private, ultra-fast Durable Objects relay. Automatically embedded in the QR code for Android.
-                </p>
-                <div className="mt-3 flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={cfRelayDraft}
-                    onChange={(e) => setCfRelayDraft(e.target.value)}
-                    placeholder="https://lanbridge.your-name.workers.dev"
-                    className="h-9 min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-[#090D16] px-2.5 font-mono text-[11px] text-slate-100 outline-none focus:border-sky-400/60"
-                  />
-                  <button
-                    type="submit"
-                    className="h-9 shrink-0 rounded-lg border border-sky-400/35 bg-sky-400/15 px-3 text-xs font-bold text-sky-300 hover:bg-sky-400/25"
-                  >
-                    Save
-                  </button>
-                </div>
-                {cfRelayUrl && (
-                  <div className="mt-2 flex items-center justify-between gap-2">
-                    <span className="truncate font-mono text-[10px] text-emerald-400">{cfRelayUrl}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCfRelayUrl('');
-                        setCfRelayDraft('');
-                        try {
-                          localStorage.removeItem(CF_RELAY_STORAGE_KEY);
-                        } catch {
-                          // ignore
-                        }
-                        onNotify('Cloudflare Workers relay cleared');
-                      }}
-                      className="shrink-0 text-[10px] font-semibold text-slate-400 hover:text-rose-400"
-                    >
-                      Clear
-                    </button>
-                  </div>
-                )}
-              </form>
 
               {/* 4. GitHub APK Target */}
               <form
@@ -2328,7 +2120,7 @@ export const TransferBridgeView: React.FC<TransferBridgeViewProps> = ({
                     Save Target
                   </button>
                   <a
-                    href={effectiveApkDownloadUrl}
+                    href={latestRelease.apkUrl}
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 text-[11px] font-semibold text-slate-200 hover:border-sky-400/40"

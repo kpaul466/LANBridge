@@ -70,8 +70,7 @@ data class ScannedPairingPayload(
     val githubRepo: String? = null,
     val latestVersionCode: Int? = null,
     val latestVersionName: String? = null,
-    val apkUrl: String? = null,
-    val relayUrl: String? = null
+    val apkUrl: String? = null
 )
 
 @Composable
@@ -288,61 +287,20 @@ fun parseQrPairingPayload(raw: String): ScannedPairingPayload? {
         val cleanRoom = queryRoom.uppercase().filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(16)
         if (cleanRoom.length < 4) return null
 
-        val ghParam = uri.getQueryParameter("gh")?.trim()
-            ?.takeIf { it.contains("/") && it != "lanbridge-dev/lanbridge-share" }
+        val ghParam = uri.getQueryParameter("gh")?.takeIf { it.contains("/") }
             ?: inferGitHubRepoFromUrl(uri)
         val latestCode = uri.getQueryParameter("latestCode")?.toIntOrNull()
             ?: uri.getQueryParameter("v")?.toIntOrNull()
         val latestName = uri.getQueryParameter("latestName")?.takeIf { it.isNotBlank() }
-        val explicitRelay = uri.getQueryParameter("relay")?.trim()?.takeIf {
-            it.startsWith("wss://") || it.startsWith("ws://") || it.startsWith("https://") || it.startsWith("http://")
-        }
-        val uriHost = uri.host?.lowercase()?.takeIf { it.isNotBlank() }
-        val isHttpsWorkerLikeHost = uriHost != null && (
-            uriHost.endsWith(".workers.dev") ||
-                (uri.scheme.equals("https", ignoreCase = true) &&
-                    uri.getQueryParameter("pair") == "1" &&
-                    !uriHost.endsWith(".github.io") &&
-                    uriHost != "localhost")
-            )
-        val uriPortSuffix = if (uri.port > 0) ":${uri.port}" else ""
-        val inferredCfRelay = if (isHttpsWorkerLikeHost && uriHost != null) {
-            val wsScheme = if (uri.scheme.equals("http", ignoreCase = true)) "ws" else "wss"
-            "$wsScheme://$uriHost$uriPortSuffix/ws"
-        } else {
-            null
-        }
-        val resolvedRelay = explicitRelay ?: inferredCfRelay
-        val explicitApkUrl = uri.getQueryParameter("apkUrl")?.trim()?.takeIf {
-            (it.startsWith("https://") || it.startsWith("http://")) &&
-                !it.contains("lanbridge-dev/lanbridge-share")
-        }
-        val inferredWorkerOrigin = resolvedRelay?.let { relay ->
-            runCatching {
-                val httpRelay = relay
-                    .replaceFirst("wss://", "https://", ignoreCase = true)
-                    .replaceFirst("ws://", "http://", ignoreCase = true)
-                val parsedRelay = Uri.parse(httpRelay)
-                val host = parsedRelay.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
-                val scheme = parsedRelay.scheme ?: "https"
-                val port = if (parsedRelay.port > 0) ":${parsedRelay.port}" else ""
-                "$scheme://$host$port"
-            }.getOrNull()
-        }
-        val apkUrl = explicitApkUrl
-            ?: if (inferredWorkerOrigin != null && ghParam != null) {
-                "$inferredWorkerOrigin/api/apk?repo=${Uri.encode(ghParam)}"
-            } else {
-                ghParam?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
-            }
+        val apkUrl = uri.getQueryParameter("apkUrl")?.takeIf { it.startsWith("https://") }
+            ?: ghParam?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
 
         return ScannedPairingPayload(
             roomCode = cleanRoom,
             githubRepo = ghParam,
             latestVersionCode = latestCode,
             latestVersionName = latestName,
-            apkUrl = apkUrl,
-            relayUrl = resolvedRelay
+            apkUrl = apkUrl
         )
     }
 

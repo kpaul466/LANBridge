@@ -26,10 +26,9 @@ jobs:
           VERSION_NAME="1.1.${GITHUB_RUN_NUMBER}"
           echo "LANBRIDGE_VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
           echo "LANBRIDGE_VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
-          echo "LANBRIDGE_GITHUB_REPO=${{ github.repository }}" >> "$GITHUB_ENV"
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "Building LANBridge v${VERSION_NAME} (code ${VERSION_CODE}) for ${{ github.repository }}"
+          echo "Building LANBridge v${VERSION_NAME} (code ${VERSION_CODE})"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4

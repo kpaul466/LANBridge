@@ -1,7 +1,5 @@
 import buildApkYml from '../../.github/workflows/build-apk.yml?raw';
 import deployPagesYml from '../../.github/workflows/deploy-pages.yml?raw';
-import wranglerToml from '../../wrangler.toml?raw';
-import cloudflareWorkerJs from '../../cloudflare/worker.js?raw';
 import docsIndexHtml from '../../docs/index.html?raw';
 import docsStyleCss from '../../docs/style.css?raw';
 import docsAppJs from '../../docs/app.js?raw';
@@ -60,24 +58,10 @@ export const REPO_FILES: RepoFileEntry[] = [
     content: deployPagesYml,
   },
   {
-    path: 'wrangler.toml',
-    category: 'CI/CD & Docs',
-    language: 'toml',
-    summary: 'Cloudflare Workers configuration serving /docs static PWA assets + free-tier SQLite Durable Objects WebSocket relay.',
-    content: wranglerToml,
-  },
-  {
-    path: 'cloudflare/worker.js',
-    category: 'CI/CD & Docs',
-    language: 'javascript',
-    summary: 'Hibernatable Durable Objects RoomRelay WebSocket hub (/ws?room=XXXX) + /api/health auto-detection + static PWA edge server.',
-    content: cloudflareWorkerJs,
-  },
-  {
     path: 'README.md',
     category: 'CI/CD & Docs',
     language: 'markdown',
-    summary: 'Deployment instructions for GitHub Pages, Cloudflare Workers, and automated APK releases.',
+    summary: 'Deployment instructions for GitHub Pages and automated APK releases.',
     content: readmeMd,
   },
   {

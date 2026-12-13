@@ -18,7 +18,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -53,7 +52,6 @@ import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -347,7 +345,7 @@ class MainActivity : ComponentActivity() {
             .putLong("paired_room_expires_at", expiresAt)
             .apply()
         _pairedRoomCode.value = room
-        webBridgeEngine.connectToRoom(room, forceReconnect = true, relayUrl = payload.relayUrl)
+        webBridgeEngine.connectToRoom(room, forceReconnect = true)
         LanBridgeSessionService.startSession(this, room)
         updateManager.checkAndPushUpdate(
             githubRepo = payload.githubRepo ?: updateManager.getSavedGitHubRepo(),
@@ -366,40 +364,19 @@ class MainActivity : ComponentActivity() {
         if (dataUri != null && dataUri.scheme == "lanbridge" && dataUri.host == "pair") {
             val room = dataUri.getQueryParameter("room")
             if (!room.isNullOrBlank()) {
-                val gh = dataUri.getQueryParameter("gh")?.trim()
-                    ?.takeIf { it.contains("/") && it != "lanbridge-dev/lanbridge-share" }
+                val gh = dataUri.getQueryParameter("gh")?.takeIf { it.contains("/") }
                 val latestCode = dataUri.getQueryParameter("latestCode")?.toIntOrNull()
                     ?: dataUri.getQueryParameter("v")?.toIntOrNull()
                 val latestName = dataUri.getQueryParameter("latestName")?.takeIf { it.isNotBlank() }
-                val relay = dataUri.getQueryParameter("relay")?.trim()?.takeIf { it.isNotBlank() }
-                val inferredWorkerOrigin = relay?.let { r ->
-                    runCatching {
-                        val httpRelay = r
-                            .replaceFirst("wss://", "https://", ignoreCase = true)
-                            .replaceFirst("ws://", "http://", ignoreCase = true)
-                        val parsed = Uri.parse(httpRelay)
-                        val host = parsed.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
-                        val scheme = parsed.scheme ?: "https"
-                        val port = if (parsed.port > 0) ":${parsed.port}" else ""
-                        "$scheme://$host$port"
-                    }.getOrNull()
-                }
-                val apkUrl = dataUri.getQueryParameter("apkUrl")?.trim()?.takeIf {
-                    (it.startsWith("https://") || it.startsWith("http://")) &&
-                        !it.contains("lanbridge-dev/lanbridge-share")
-                } ?: if (inferredWorkerOrigin != null && gh != null) {
-                    "$inferredWorkerOrigin/api/apk?repo=${Uri.encode(gh)}"
-                } else {
-                    gh?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
-                }
+                val apkUrl = dataUri.getQueryParameter("apkUrl")?.takeIf { it.startsWith("https://") }
+                    ?: gh?.let { "https://github.com/$it/releases/latest/download/app-release.apk" }
                 activatePairedSession(
                     ScannedPairingPayload(
                         roomCode = room.uppercase(),
                         githubRepo = gh,
                         latestVersionCode = latestCode,
                         latestVersionName = latestName,
-                        apkUrl = apkUrl,
-                        relayUrl = relay
+                        apkUrl = apkUrl
                     )
                 )
             }
@@ -466,7 +443,6 @@ private fun LanBridgeMessagingApp(
     val receiveFolderUri by transferManager.receiveFolderUri.collectAsState()
     val rawWebPeers by webBridgeEngine.webPeers.collectAsState()
     val webStatus by webBridgeEngine.connectionState.collectAsState()
-    val cloudflareRelayUrl by webBridgeEngine.cloudflareRelayUrl.collectAsState()
     val offlineLanUrl by lanHttpServer.lanUrl.collectAsState()
     val offlinePcCount by lanHttpServer.connectedPcCount.collectAsState()
     val updateState by updateManager.state.collectAsState()
@@ -495,11 +471,9 @@ private fun LanBridgeMessagingApp(
     var showQrScanner by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showRoomCodeDialog by remember { mutableStateOf(false) }
-    var showCfRelayDialog by remember { mutableStateOf(false) }
     var isSearchingChats by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var roomCodeDraft by remember { mutableStateOf("") }
-    var cfRelayDraft by remember(cloudflareRelayUrl) { mutableStateOf(cloudflareRelayUrl.orEmpty()) }
     var deviceNameDraft by remember(deviceName) { mutableStateOf(deviceName) }
     var historyFilterIndex by remember { mutableIntStateOf(0) } // 0=All, 1=Files, 2=Messages, 3=Received, 4=Sent
 
@@ -787,7 +761,6 @@ private fun LanBridgeMessagingApp(
                                             state = updateState,
                                             onDownloadNow = { updateManager.startDownloadNow() },
                                             onInstallNow = { updateManager.launchApkInstaller() },
-                                            onOpenInBrowser = { updateManager.openDownloadInBrowser() },
                                             onDismiss = { updateManager.dismissNotice() }
                                         )
                                     }
@@ -1086,23 +1059,6 @@ private fun LanBridgeMessagingApp(
                                 )
                             }
 
-                            // Cloudflare Workers Custom Relay Setting
-                            item {
-                                SettingsActionRow(
-                                    icon = Icons.Rounded.Cloud,
-                                    title = "Cloudflare Workers Relay",
-                                    subtitle = cloudflareRelayUrl
-                                        ?: "Auto-detected from QR scan, or enter your *.workers.dev URL for ultra-fast port 443 WebSocket relay",
-                                    actionLabel = if (cloudflareRelayUrl != null) "Edit URL" else "Set Worker URL",
-                                    secondaryLabel = if (cloudflareRelayUrl != null) "Clear" else null,
-                                    onAction = {
-                                        cfRelayDraft = cloudflareRelayUrl.orEmpty()
-                                        showCfRelayDialog = true
-                                    },
-                                    onSecondary = { webBridgeEngine.setCloudflareRelayUrl(null) }
-                                )
-                            }
-
                             // Linked PC QR Session (1h Hold)
                             item {
                                 SettingsActionRow(
@@ -1138,21 +1094,6 @@ private fun LanBridgeMessagingApp(
                                         actionLabel = "Grant",
                                         onAction = { permissionLauncher.launch(missingPermissions.toTypedArray()) }
                                     )
-                                }
-                            }
-
-                            // Live Update Banner inside Settings tab so tapping "Check Update" shows instant progress/retry
-                            if (updateState.status != UpdateStateStatus.IDLE) {
-                                item {
-                                    Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
-                                        AppUpdateBannerCard(
-                                            state = updateState,
-                                            onDownloadNow = { updateManager.startDownloadNow() },
-                                            onInstallNow = { updateManager.launchApkInstaller() },
-                                            onOpenInBrowser = { updateManager.openDownloadInBrowser() },
-                                            onDismiss = { updateManager.dismissNotice() }
-                                        )
-                                    }
                                 }
                             }
 
@@ -1244,39 +1185,6 @@ private fun LanBridgeMessagingApp(
                 },
                 dismissButton = {
                     TextButton(onClick = { showRoomCodeDialog = false }) {
-                        Text("Cancel", color = WaSubText)
-                    }
-                }
-            )
-        }
-
-        // Cloudflare Workers Relay URL Dialog
-        if (showCfRelayDialog) {
-            AlertDialog(
-                onDismissRequest = { showCfRelayDialog = false },
-                containerColor = WaHeader,
-                title = { Text(text = "Cloudflare Worker Relay", color = TextPrimary) },
-                text = {
-                    OutlinedTextField(
-                        value = cfRelayDraft,
-                        onValueChange = { cfRelayDraft = it.trim() },
-                        singleLine = true,
-                        label = { Text("https://your-worker.workers.dev") }
-                    )
-                },
-                confirmButton = {
-                    Button(
-                        onClick = {
-                            webBridgeEngine.setCloudflareRelayUrl(cfRelayDraft.takeIf { it.isNotBlank() })
-                            showCfRelayDialog = false
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = WaAccent, contentColor = Color(0xFF041C16))
-                    ) {
-                        Text("Save", fontWeight = FontWeight.Bold)
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showCfRelayDialog = false }) {
                         Text("Cancel", color = WaSubText)
                     }
                 }
@@ -2598,12 +2506,11 @@ private fun AppUpdateBannerCard(
     state: AppUpdateState,
     onDownloadNow: () -> Unit,
     onInstallNow: () -> Unit,
-    onOpenInBrowser: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val accent = when (state.status) {
         UpdateStateStatus.ERROR -> RoseError
-        UpdateStateStatus.READY_TO_INSTALL, UpdateStateStatus.UP_TO_DATE -> EmeraldSuccess
+        UpdateStateStatus.READY_TO_INSTALL -> EmeraldSuccess
         else -> AmberScanning
     }
 
@@ -2628,7 +2535,7 @@ private fun AppUpdateBannerCard(
                             UpdateStateStatus.DOWNLOADING -> "Downloading Update v${state.latestVersionName} (${state.downloadProgress}%)"
                             UpdateStateStatus.READY_TO_INSTALL -> "Update Ready · v${state.latestVersionName}"
                             UpdateStateStatus.ERROR -> "Update Check Failed"
-                            else -> "Up to date · v${state.installedVersionName}"
+                            else -> "Up to date"
                         },
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
@@ -2665,64 +2572,23 @@ private fun AppUpdateBannerCard(
 
             if (state.status == UpdateStateStatus.UPDATE_AVAILABLE || state.status == UpdateStateStatus.READY_TO_INSTALL) {
                 Spacer(modifier = Modifier.height(10.dp))
-                Row(
+                Button(
+                    onClick = if (state.status == UpdateStateStatus.READY_TO_INSTALL) onInstallNow else onDownloadNow,
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (state.status == UpdateStateStatus.READY_TO_INSTALL) WaAccent else AmberScanning,
+                        contentColor = Color(0xFF041C16)
+                    )
                 ) {
-                    Button(
-                        onClick = if (state.status == UpdateStateStatus.READY_TO_INSTALL) onInstallNow else onDownloadNow,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (state.status == UpdateStateStatus.READY_TO_INSTALL) WaAccent else AmberScanning,
-                            contentColor = Color(0xFF041C16)
-                        )
-                    ) {
-                        Text(
-                            text = if (state.status == UpdateStateStatus.READY_TO_INSTALL) {
-                                "Install v${state.latestVersionName}"
-                            } else {
-                                "Download & Install"
-                            },
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                    if (state.status == UpdateStateStatus.UPDATE_AVAILABLE && !state.apkUrl.isNullOrBlank()) {
-                        OutlinedButton(
-                            onClick = onOpenInBrowser,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, WaCardBorder)
-                        ) {
-                            Text(text = "Browser", color = TextPrimary, fontSize = 12.sp)
-                        }
-                    }
-                }
-            } else if (state.status == UpdateStateStatus.ERROR) {
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = onDownloadNow,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = AmberScanning,
-                            contentColor = Color(0xFF041C16)
-                        )
-                    ) {
-                        Text(text = "Retry Update", fontWeight = FontWeight.Bold)
-                    }
-                    if (!state.apkUrl.isNullOrBlank()) {
-                        OutlinedButton(
-                            onClick = onOpenInBrowser,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, WaCardBorder)
-                        ) {
-                            Text(text = "Open Browser", color = TextPrimary, fontSize = 12.sp)
-                        }
-                    }
+                    Text(
+                        text = if (state.status == UpdateStateStatus.READY_TO_INSTALL) {
+                            "Install Update v${state.latestVersionName}"
+                        } else {
+                            "Download & Install v${state.latestVersionName}"
+                        },
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }
