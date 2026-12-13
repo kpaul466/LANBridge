@@ -154,7 +154,7 @@ private val TgBlue = Color(0xFF38BDF8)
 private val WaTickBlue = Color(0xFF53BDEB)
 private val WaSubText = Color(0xFF8696A0)
 
-internal data class RealtimePopupData(
+data class RealtimePopupData(
     val id: String = UUID.randomUUID().toString(),
     val senderName: String,
     val kindLabel: String,
