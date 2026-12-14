@@ -544,9 +544,19 @@
           <a id="androidPairOpenAppBtn" class="btn btn--primary android-pair-cta" href="#">
             Open LANBridge App / Install APK
           </a>
-          <a id="androidPairApkBtn" class="btn btn--cyan android-pair-cta" href="#" target="_blank" rel="noopener noreferrer">
+          <a id="androidPairApkBtn" class="btn btn--cyan android-pair-cta" href="#" download="LANBridge-app-release.apk">
             Download APK from GitHub <span id="androidPairApkVersion" class="mono">v1.1.0</span>
           </a>
+          <form id="androidPairRepoForm" class="wa-device-name-form" hidden>
+            <input
+              id="androidPairRepoInput"
+              type="text"
+              class="wa-name-input mono"
+              placeholder="owner/LANBridge"
+              autocomplete="off"
+            />
+            <button type="submit" class="btn btn--primary btn--sm">Download</button>
+          </form>
           <button id="androidPairWebBtn" type="button" class="wa-link-btn android-pair-web-link">
             Continue in Mobile Browser instead
           </button>
@@ -629,6 +639,6 @@
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <script src="./app.js?v=20261213h"></script>
+    <script src="./app.js?v=20261214a"></script>
   </body>
 </html>

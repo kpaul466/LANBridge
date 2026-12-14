@@ -96,6 +96,8 @@
     androidPairOpenAppBtn: document.getElementById('androidPairOpenAppBtn'),
     androidPairApkBtn: document.getElementById('androidPairApkBtn'),
     androidPairApkVersion: document.getElementById('androidPairApkVersion'),
+    androidPairRepoForm: document.getElementById('androidPairRepoForm'),
+    androidPairRepoInput: document.getElementById('androidPairRepoInput'),
     androidPairWebBtn: document.getElementById('androidPairWebBtn'),
     deviceSearchInput: document.getElementById('deviceSearchInput'),
     peerCountMeta: document.getElementById('peerCountMeta'),
@@ -1004,25 +1006,50 @@
     return { user: FALLBACK_GITHUB_USER, repo: FALLBACK_GITHUB_REPO };
   }
 
+  function isCloudflareWorkerHost() {
+    var host = (window.location.hostname || '').toLowerCase();
+    return host.endsWith('.workers.dev');
+  }
+
+  function getBrowserApkDownloadUrl() {
+    var repo = detectGitHubRepo();
+    var directGitHubApk = state.latestRelease.apkUrl || getApkDownloadUrl();
+    if (isFallbackGitHubRepo(repo)) {
+      return directGitHubApk;
+    }
+    if (isCloudflareWorkerHost()) {
+      return (
+        window.location.origin +
+        '/download/app-release.apk?gh=' +
+        encodeURIComponent(repo.user + '/' + repo.repo)
+      );
+    }
+    return directGitHubApk;
+  }
+
   function syncApkAndQrLinks() {
     var repo = detectGitHubRepo();
+    var isFallback = isFallbackGitHubRepo(repo);
     var apkUrl = state.latestRelease.apkUrl || getApkDownloadUrl();
     if (apkUrl.indexOf('/' + FALLBACK_GITHUB_USER + '/' + FALLBACK_GITHUB_REPO + '/') !== -1) {
       apkUrl = getApkDownloadUrl();
       state.latestRelease.apkUrl = apkUrl;
     }
-    el.apkLink.href = apkUrl;
+    var browserApkUrl = getBrowserApkDownloadUrl();
+    el.apkLink.href = browserApkUrl;
     if (el.githubRepoInput) {
-      var isFallback = repo.user === FALLBACK_GITHUB_USER && repo.repo === FALLBACK_GITHUB_REPO;
       el.githubRepoInput.value = isFallback ? '' : repo.user + '/' + repo.repo;
+    }
+    if (el.androidPairRepoForm) {
+      el.androidPairRepoForm.hidden = !isFallback;
     }
     if (state.roomId) {
       drawAllQrCanvases(buildQrScanUrl(state.roomId));
       var updatedIntent = buildAndroidIntentUri(state.roomId);
       el.androidIntentBtn.href = updatedIntent;
-      el.androidDirectApkBtn.href = apkUrl;
+      el.androidDirectApkBtn.href = browserApkUrl;
       el.androidPairOpenAppBtn.href = updatedIntent;
-      el.androidPairApkBtn.href = apkUrl;
+      el.androidPairApkBtn.href = browserApkUrl;
     }
   }
 
@@ -1095,16 +1122,17 @@
           }
         }
         state.latestRelease = { versionCode: vCode, versionName: vName, apkUrl: apkUrl };
-        el.apkLink.href = apkUrl;
+        var browserApkUrl = getBrowserApkDownloadUrl();
+        el.apkLink.href = browserApkUrl;
         el.apkVersionLabel.textContent = 'v' + vName;
         el.androidPairApkVersion.textContent = 'v' + vName;
         if (state.roomId) {
           drawAllQrCanvases(buildQrScanUrl(state.roomId));
           var updatedIntent = buildAndroidIntentUri(state.roomId);
           el.androidIntentBtn.href = updatedIntent;
-          el.androidDirectApkBtn.href = apkUrl;
+          el.androidDirectApkBtn.href = browserApkUrl;
           el.androidPairOpenAppBtn.href = updatedIntent;
-          el.androidPairApkBtn.href = apkUrl;
+          el.androidPairApkBtn.href = browserApkUrl;
         }
         checkAllConnectedPeersForUpdates();
         if (state.topic && !state.androidPairDeferred) {
@@ -1134,9 +1162,10 @@
   function buildAndroidIntentUri(roomId) {
     var repo = detectGitHubRepo();
     var hasRealRepo = !isFallbackGitHubRepo(repo);
-    var apkUrl = state.latestRelease.apkUrl || getApkDownloadUrl();
+    var githubApkUrl = state.latestRelease.apkUrl || getApkDownloadUrl();
+    var browserApkUrl = getBrowserApkDownloadUrl();
     var fallbackUrl = hasRealRepo
-      ? apkUrl
+      ? browserApkUrl
       : window.location.origin +
         window.location.pathname +
         '?room=' +
@@ -1146,7 +1175,7 @@
     params.set('room', roomId);
     if (hasRealRepo) {
       params.set('gh', repo.user + '/' + repo.repo);
-      params.set('apkUrl', apkUrl);
+      params.set('apkUrl', githubApkUrl);
     }
     params.set('latestCode', String(state.latestRelease.versionCode));
     params.set('latestName', state.latestRelease.versionName);
@@ -1322,7 +1351,7 @@
   function launchAndroidAppWithFallback(roomId, fromUserGesture) {
     var intentUri = buildAndroidIntentUri(roomId);
     var customUri = buildLanBridgeCustomUri(roomId);
-    var apkUrl = state.latestRelease.apkUrl || getApkDownloadUrl();
+    var apkUrl = getBrowserApkDownloadUrl();
     var hasRealRepo = !isFallbackGitHubRepo();
     var nonChromeWebView = isInAppWebViewOrNonChrome();
 
@@ -1404,15 +1433,18 @@
     var forceWeb = params.get('web') === '1' || state.userChoseMobileWeb;
     var notInstalledFallback = params.get('notinstalled') === '1';
     var intentUri = buildAndroidIntentUri(roomId);
-    var apkUrl = state.latestRelease.apkUrl || getApkDownloadUrl();
+    var browserApkUrl = getBrowserApkDownloadUrl();
     var hasRealRepo = !isFallbackGitHubRepo();
 
     el.androidIntentBtn.href = intentUri;
-    el.androidDirectApkBtn.href = apkUrl;
+    el.androidDirectApkBtn.href = browserApkUrl;
     el.androidPairRoomCode.textContent = roomId;
     el.androidPairOpenAppBtn.href = intentUri;
-    el.androidPairApkBtn.href = apkUrl;
+    el.androidPairApkBtn.href = browserApkUrl;
     el.androidPairApkVersion.textContent = 'v' + state.latestRelease.versionName;
+    if (el.androidPairRepoForm) {
+      el.androidPairRepoForm.hidden = hasRealRepo;
+    }
 
     if (isAndroid) {
       el.androidHandoff.hidden = false;
@@ -4187,6 +4219,20 @@
         showToast('GitHub release repo set to ' + parsed.user + '/' + parsed.repo);
       });
     }
+    if (el.apkLink) {
+      el.apkLink.addEventListener('click', function (e) {
+        if (isFallbackGitHubRepo()) {
+          e.preventDefault();
+          setSettingsOpen(true);
+          if (el.githubRepoInput) el.githubRepoInput.focus();
+          showToast('Enter your GitHub repo (e.g. owner/LANBridge) and click Save first');
+        }
+      });
+    }
+    if (earlyParams.get('setup_repo') === '1' && isFallbackGitHubRepo()) {
+      setSettingsOpen(true);
+      if (el.githubRepoInput) el.githubRepoInput.focus();
+    }
 
     function setSessionMenuOpen(open) {
       if (!el.sessionMenuDropdown) return;
@@ -4252,12 +4298,35 @@
     });
     el.androidPairApkBtn.addEventListener('click', function (e) {
       clearAndroidHandoffTimers();
-      state.autoApkDownloadTriggered = true;
       if (isFallbackGitHubRepo()) {
         e.preventDefault();
-        showToast('Set your GitHub repo in Settings (or Cloudflare env LANBRIDGE_GITHUB_REPO) first');
+        state.autoApkDownloadTriggered = false;
+        if (el.androidPairRepoForm) {
+          el.androidPairRepoForm.hidden = false;
+          if (el.androidPairRepoInput) el.androidPairRepoInput.focus();
+        }
+        showToast('Enter your GitHub repo (owner/LANBridge) below to download the APK');
+        return;
       }
+      state.autoApkDownloadTriggered = true;
     });
+    if (el.androidPairRepoForm) {
+      el.androidPairRepoForm.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var parsed = parseGitHubRepoSpec(el.androidPairRepoInput && el.androidPairRepoInput.value);
+        if (!parsed) {
+          showToast('Enter a valid GitHub repo like owner/LANBridge');
+          return;
+        }
+        saveConfiguredGitHubRepo(parsed);
+        state.latestRelease.apkUrl =
+          'https://github.com/' + parsed.user + '/' + parsed.repo + '/releases/latest/download/app-release.apk';
+        syncApkAndQrLinks();
+        fetchLatestReleaseInfo();
+        state.autoApkDownloadTriggered = false;
+        triggerGitHubApkDownload(getBrowserApkDownloadUrl(), state.roomId || '');
+      });
+    }
     el.androidPairWebBtn.addEventListener('click', function () {
       clearAndroidHandoffTimers();
       state.userChoseMobileWeb = true;

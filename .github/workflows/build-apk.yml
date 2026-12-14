@@ -146,3 +146,22 @@ jobs:
             dist/app-release.apk
             dist/version.json
             dist/assetlinks.json
+
+      - name: Sync GitHub Release Metadata for Cloudflare Workers
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          GITHUB_REPOSITORY="${{ github.repository }}" node scripts/sync-github-repo.mjs
+          if [ -f "dist/assetlinks.json" ]; then
+            mkdir -p docs/.well-known
+            cp dist/assetlinks.json docs/.well-known/assetlinks.json
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/release-config.json docs/index.html docs/.well-known/assetlinks.json 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: sync GitHub release config & Android App Links for Cloudflare"
+            git push origin HEAD:main || true
+          else
+            echo "Release metadata already up to date."
+          fi
