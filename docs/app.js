@@ -1006,25 +1006,8 @@
     return { user: FALLBACK_GITHUB_USER, repo: FALLBACK_GITHUB_REPO };
   }
 
-  function isCloudflareWorkerHost() {
-    var host = (window.location.hostname || '').toLowerCase();
-    return host.endsWith('.workers.dev');
-  }
-
   function getBrowserApkDownloadUrl() {
-    var repo = detectGitHubRepo();
-    var directGitHubApk = state.latestRelease.apkUrl || getApkDownloadUrl();
-    if (isFallbackGitHubRepo(repo)) {
-      return directGitHubApk;
-    }
-    if (isCloudflareWorkerHost()) {
-      return (
-        window.location.origin +
-        '/download/app-release.apk?gh=' +
-        encodeURIComponent(repo.user + '/' + repo.repo)
-      );
-    }
-    return directGitHubApk;
+    return state.latestRelease.apkUrl || getApkDownloadUrl();
   }
 
   function syncApkAndQrLinks() {
@@ -1036,7 +1019,9 @@
       state.latestRelease.apkUrl = apkUrl;
     }
     var browserApkUrl = getBrowserApkDownloadUrl();
-    el.apkLink.href = browserApkUrl;
+    if (el.apkLink) el.apkLink.href = browserApkUrl;
+    if (el.androidDirectApkBtn) el.androidDirectApkBtn.href = browserApkUrl;
+    if (el.androidPairApkBtn) el.androidPairApkBtn.href = browserApkUrl;
     if (el.githubRepoInput) {
       el.githubRepoInput.value = isFallback ? '' : repo.user + '/' + repo.repo;
     }
@@ -1046,10 +1031,8 @@
     if (state.roomId) {
       drawAllQrCanvases(buildQrScanUrl(state.roomId));
       var updatedIntent = buildAndroidIntentUri(state.roomId);
-      el.androidIntentBtn.href = updatedIntent;
-      el.androidDirectApkBtn.href = browserApkUrl;
-      el.androidPairOpenAppBtn.href = updatedIntent;
-      el.androidPairApkBtn.href = browserApkUrl;
+      if (el.androidIntentBtn) el.androidIntentBtn.href = updatedIntent;
+      if (el.androidPairOpenAppBtn) el.androidPairOpenAppBtn.href = updatedIntent;
     }
   }
 
@@ -1123,16 +1106,16 @@
         }
         state.latestRelease = { versionCode: vCode, versionName: vName, apkUrl: apkUrl };
         var browserApkUrl = getBrowserApkDownloadUrl();
-        el.apkLink.href = browserApkUrl;
-        el.apkVersionLabel.textContent = 'v' + vName;
-        el.androidPairApkVersion.textContent = 'v' + vName;
+        if (el.apkLink) el.apkLink.href = browserApkUrl;
+        if (el.apkVersionLabel) el.apkVersionLabel.textContent = 'v' + vName;
+        if (el.androidPairApkVersion) el.androidPairApkVersion.textContent = 'v' + vName;
+        if (el.androidDirectApkBtn) el.androidDirectApkBtn.href = browserApkUrl;
+        if (el.androidPairApkBtn) el.androidPairApkBtn.href = browserApkUrl;
         if (state.roomId) {
           drawAllQrCanvases(buildQrScanUrl(state.roomId));
           var updatedIntent = buildAndroidIntentUri(state.roomId);
-          el.androidIntentBtn.href = updatedIntent;
-          el.androidDirectApkBtn.href = browserApkUrl;
-          el.androidPairOpenAppBtn.href = updatedIntent;
-          el.androidPairApkBtn.href = browserApkUrl;
+          if (el.androidIntentBtn) el.androidIntentBtn.href = updatedIntent;
+          if (el.androidPairOpenAppBtn) el.androidPairOpenAppBtn.href = updatedIntent;
         }
         checkAllConnectedPeersForUpdates();
         if (state.topic && !state.androidPairDeferred) {
@@ -1429,52 +1412,66 @@
     var params = new URLSearchParams(window.location.search);
     var isAndroid = /Android/i.test(navigator.userAgent);
     var urlRoom = sanitizeRoomCode(params.get('room'));
-    var isPairScan = params.get('pair') === '1' || urlRoom.length >= 4;
+    var isQrPairParam = params.get('pair') === '1';
+    var isPairScan = isQrPairParam || (isAndroid && urlRoom.length >= 4);
     var forceWeb = params.get('web') === '1' || state.userChoseMobileWeb;
     var notInstalledFallback = params.get('notinstalled') === '1';
     var intentUri = buildAndroidIntentUri(roomId);
     var browserApkUrl = getBrowserApkDownloadUrl();
     var hasRealRepo = !isFallbackGitHubRepo();
 
-    el.androidIntentBtn.href = intentUri;
-    el.androidDirectApkBtn.href = browserApkUrl;
-    el.androidPairRoomCode.textContent = roomId;
-    el.androidPairOpenAppBtn.href = intentUri;
-    el.androidPairApkBtn.href = browserApkUrl;
-    el.androidPairApkVersion.textContent = 'v' + state.latestRelease.versionName;
+    if (el.androidIntentBtn) el.androidIntentBtn.href = intentUri;
+    if (el.androidDirectApkBtn) el.androidDirectApkBtn.href = browserApkUrl;
+    if (el.androidPairRoomCode) el.androidPairRoomCode.textContent = roomId;
+    if (el.androidPairOpenAppBtn) {
+      el.androidPairOpenAppBtn.href = intentUri;
+      el.androidPairOpenAppBtn.hidden = !isAndroid;
+    }
+    if (el.androidPairApkBtn) el.androidPairApkBtn.href = browserApkUrl;
+    if (el.androidPairApkVersion) el.androidPairApkVersion.textContent = 'v' + state.latestRelease.versionName;
     if (el.androidPairRepoForm) {
       el.androidPairRepoForm.hidden = hasRealRepo;
     }
 
-    if (isAndroid) {
+    if (isAndroid && el.androidHandoff) {
       el.androidHandoff.hidden = false;
-      if (isPairScan && !forceWeb) {
-        state.androidPairDeferred = true;
-        el.androidPairOverlay.hidden = false;
+    }
 
-        if (notInstalledFallback) {
-          if (el.androidPairStatus) {
-            el.androidPairStatus.textContent = hasRealRepo
-              ? 'LANBridge app is not installed on this phone. Tap "Download / Update APK" below to install from GitHub.'
-              : 'LANBridge app is not installed yet. Configure your GitHub repository in PC Settings (or Cloudflare env LANBRIDGE_GITHUB_REPO) to download the APK directly.';
-          }
-          return true;
-        }
+    if (isPairScan && !forceWeb && el.androidPairOverlay) {
+      state.androidPairDeferred = true;
+      el.androidPairOverlay.hidden = false;
 
-        if (state.androidHandoffAttemptedRoom !== roomId) {
-          state.androidHandoffAttemptedRoom = roomId;
-          if (el.androidPairStatus) {
-            el.androidPairStatus.textContent =
-              'Checking if LANBridge app is installed... If Google Lens pauses redirection, tap the button below once.';
-          }
-          launchAndroidAppWithFallback(roomId, false);
+      if (!isAndroid) {
+        if (el.androidPairStatus) {
+          el.androidPairStatus.textContent =
+            'QR session detected. Download the latest LANBridge Android APK from GitHub below, or continue directly in your browser.';
         }
         return true;
       }
+
+      if (notInstalledFallback) {
+        if (el.androidPairStatus) {
+          el.androidPairStatus.textContent = hasRealRepo
+            ? 'LANBridge app is not installed on this phone. Tap "Download APK (GitHub)" below to install it.'
+            : 'LANBridge app is not installed yet. Enter your GitHub repository below to download the APK.';
+        }
+        return true;
+      }
+
+      if (state.androidHandoffAttemptedRoom !== roomId) {
+        state.androidHandoffAttemptedRoom = roomId;
+        if (el.androidPairStatus) {
+          el.androidPairStatus.textContent =
+            'Tap "Open LANBridge App" if installed, or tap "Download APK (GitHub)" below to install the Android app.';
+        }
+        launchAndroidAppWithFallback(roomId, false);
+      }
+      return true;
     }
+
     clearAndroidHandoffTimers();
     state.androidPairDeferred = false;
-    el.androidPairOverlay.hidden = true;
+    if (el.androidPairOverlay) el.androidPairOverlay.hidden = true;
     return false;
   }
 
@@ -4183,12 +4180,12 @@
     syncApkAndQrLinks();
     el.apkVersionLabel.textContent = 'v' + state.latestRelease.versionName;
 
-    // Fast-path Android QR scan handoff BEFORE waiting on IndexedDB
+    // Fast-path QR scan handoff BEFORE waiting on IndexedDB
     var earlyParams = new URLSearchParams(window.location.search);
     var earlyUrlRoom = sanitizeRoomCode(earlyParams.get('room'));
     if (
-      /Android/i.test(navigator.userAgent) &&
       earlyUrlRoom.length >= 4 &&
+      (earlyParams.get('pair') === '1' || /Android/i.test(navigator.userAgent)) &&
       earlyParams.get('web') !== '1'
     ) {
       state.roomId = earlyUrlRoom;

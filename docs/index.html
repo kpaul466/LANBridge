@@ -91,7 +91,8 @@
         <p class="wa-android-banner__title">Open in LANBridge Android App</p>
         <div class="wa-android-banner__actions">
           <a id="androidIntentBtn" class="btn btn--primary btn--sm" href="#">Open App / Install APK</a>
-          <a id="androidDirectApkBtn" class="btn btn--ghost btn--sm" href="#" download>Direct APK</a>
+          <a id="androidDirectApkBtn" class="btn btn--ghost btn--sm"
+            href="https://github.com/kpaul466/LANBridge/releases/latest/download/app-release.apk">Download APK</a>
         </div>
       </section>
 
@@ -489,11 +490,17 @@
         <a id="androidPairOpenAppBtn" class="btn btn--primary android-pair-cta" href="#">
           Open LANBridge App
         </a>
-        <a id="androidPairApkBtn" class="btn btn--cyan android-pair-cta" href="#" download="LANBridge-app-release.apk">
-          Download APK
+        <a id="androidPairApkBtn" class="btn btn--cyan android-pair-cta"
+          href="https://github.com/kpaul466/LANBridge/releases/latest/download/app-release.apk">
+          Download APK (GitHub) <span id="androidPairApkVersion" class="mono">v1.1.0</span>
         </a>
+        <form id="androidPairRepoForm" class="wa-device-name-form" hidden>
+          <input id="androidPairRepoInput" type="text" class="wa-name-input mono"
+            placeholder="owner/LANBridge" autocomplete="off" />
+          <button type="submit" class="btn btn--primary btn--sm">Download</button>
+        </form>
         <button id="androidPairWebBtn" type="button" class="wa-link-btn android-pair-web-link">
-          Continue in Mobile Browser instead
+          Continue in Browser instead
         </button>
       </div>
     </div>
@@ -501,15 +508,14 @@
   <script>
     (function () {
       try {
-        if (/Android/i.test(navigator.userAgent)) {
-          var p = new URLSearchParams(window.location.search);
-          var r = (p.get('room') || '').trim();
-          if (r.length >= 4 && p.get('web') !== '1') {
-            var ov = document.getElementById('androidPairOverlay');
-            var rc = document.getElementById('androidPairRoomCode');
-            if (ov) ov.hidden = false;
-            if (rc) rc.textContent = r.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 16);
-          }
+        var p = new URLSearchParams(window.location.search);
+        var r = (p.get('room') || '').trim();
+        var isQrScan = p.get('pair') === '1' || (/Android/i.test(navigator.userAgent) && r.length >= 4);
+        if (isQrScan && r.length >= 4 && p.get('web') !== '1') {
+          var ov = document.getElementById('androidPairOverlay');
+          var rc = document.getElementById('androidPairRoomCode');
+          if (ov) ov.hidden = false;
+          if (rc) rc.textContent = r.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 16);
         }
       } catch (e) { }
     })();
@@ -574,7 +580,7 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <script src="./app.js?v=20261214a"></script>
+  <script src="./app.js?v=20261214b"></script>
 </body>
 
 </html>

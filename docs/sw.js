@@ -1,5 +1,5 @@
 /* LANBridge Offline-First Service Worker (GitHub Pages & Cloudflare Workers PWA) */
-const CACHE_NAME = 'lanbridge-pwa-v11';
+const CACHE_NAME = 'lanbridge-pwa-v12';
 const PRECACHE_ASSETS = [
   './',
   './index.html',
